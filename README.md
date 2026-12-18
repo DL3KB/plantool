@@ -54,8 +54,8 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   a commit that changes goldens lists them in its message.
 - Known defects of the baseline are tests marked `@unittest.expectedFailure`, each naming the step that fixes it;
   that step removes the marker (an unexpected success fails the suite).
-- `tests/local/` (git-ignored) may hold a real project's data for local regression tests; they skip when it is
-  missing. Nothing from a real project is committed.
+- `tests/local/` (git-ignored) holds a real project's data and the tests that assert its facts (below). Without it
+  those tests do not exist and `tests/test_local.py` reports one skip. Nothing from a real project is committed.
 
 `tests/fixtures/` holds synthetic plan folders in the baseline layout, each with the `plan.toml` v1 will read:
 
@@ -76,3 +76,31 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `minor-look` | wrong values in `look`, `scenes` and `stop_rules` | only `stop_rules` is checked |
 | `minor-notes` | a malformed notes.json | every command crashes |
 | `rich-sample` | five steps, eight decisions, one stage, project fields, scanned files; invented content | a valid plan (0 errors, 0 warnings) for goldens |
+
+## Local data: tests/local/
+
+    python3 -I tools/fill_local.py [SRC] [--dest DIR]
+
+fills the git-ignored `tests/local/` from a source folder (default `handoff/src`, read only). SRC holds one
+`<x>/plan/` folder (with `decisions.toml`), one `<x>/tools/plan.py` (the baseline tool, v0), one commit log (a `*.txt`
+of `@@commit` records, as `git log --name-status` gives them; its `#` header says how it was made) and one folder of
+run scripts named `<prefix>-run<N>.js`. `--plan-dir`, `--tool`, `--log` and `--scripts` name them instead; `--runs`
+picks the run scripts by number (default `3,5,6,7`). It writes only these paths, and a second run gives identical
+bytes; exit 0, or 2 when SRC is not as described (then it writes nothing):
+
+| Path | Holds |
+| --- | --- |
+| `real-plan/` | the plan folder without `history.md`, `.history/`, `archive/`, `graph/`, `.git/` and `.DS_Store` (mirrored: stale files go) |
+| `real-commits.txt` | the commit log, verbatim |
+| `run-scripts/` | the picked run scripts, verbatim |
+| `v0/plan.py` | the baseline tool, verbatim |
+| `v0-golden/` | v0's output on `real-plan/` (mirrored): `index.json` lists each call's arguments, exit code, stderr and stdout file; the calls are `check`, `ready`, `ready --all`, `brief` of every step file, `run` of every run and `who` of every distinct `may_change` entry |
+| `__init__.py` | written only when missing: it makes the folder a package, so `discover` runs its tests |
+
+Written by hand and never touched by the tool: `real.plan.toml` (the real plan's configuration for v1),
+`real-plan.expected` (the findings v1 must report on `real-plan/`; one line per finding, each with its reason) and
+the local test modules (`test_*.py`), which assert the real plan's facts. In `tests/plantest.py`: the paths
+(`REAL_PLAN`, `REAL_COMMITS`, `RUN_SCRIPTS`, `V0_PY`, `V0_GOLDEN`, `REAL_TOML`, `REAL_EXPECTED`),
+`requires_local(name, ...)` (skip unless those parts exist), `read_goldens()` and `load_module(path)`. v0 makes its
+goldens in one process (`run_tool` in `fill_local.py`: the plan is loaded once for the read commands); they equal
+separate command-line runs. Never run a writing command on `real-plan/`: use a temporary copy.

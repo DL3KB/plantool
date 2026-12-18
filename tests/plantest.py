@@ -7,8 +7,12 @@
 - PlanTestCase.assertGolden: compare with tests/golden/<rel>; PLAN_UPDATE_GOLDEN=1 rewrites the golden instead.
 - findings / counts / naming / ready_marks / who_steps: read the text output of check, ready and who.
 - tree_bytes, read_front_matter, make_repo, commit_files: byte-identical checks, step files, scratch git repos.
+- tests/local/ (git-ignored; tools/fill_local.py fills it): the REAL_* and V0_* paths, requires_local (skip unless
+  a part of it exists), read_goldens (the baseline's outputs kept in v0-golden/), load_module (import a tools/ file).
 """
 import difflib
+import importlib.util
+import json
 import os
 import re
 import shutil
@@ -26,11 +30,30 @@ PLAN_PY = ROOT / 'plan.py'
 FIXTURES = TESTS / 'fixtures'
 GOLDEN = TESTS / 'golden'
 LOCAL = TESTS / 'local'          # git-ignored local data; tests that need it skip when it is missing
+# Written by tools/fill_local.py (python3 -I tools/fill_local.py refreshes them; the same bytes every time):
+REAL_PLAN = LOCAL / 'real-plan'             # a real plan folder, without history.md, .history/, archive/, graph/
+REAL_COMMITS = LOCAL / 'real-commits.txt'   # its project's commit log: '@@commit' records (format in its header)
+RUN_SCRIPTS = LOCAL / 'run-scripts'         # some of its run scripts, under their own names
+V0_PY = LOCAL / 'v0' / 'plan.py'            # the baseline tool (v0) exactly as it was frozen
+V0_GOLDEN = LOCAL / 'v0-golden'             # v0's output on real-plan/: index.json and one stdout file per call
+# Written by hand, never touched by tools/fill_local.py (and so are the local test modules, tests/local/test_*.py):
+REAL_TOML = LOCAL / 'real.plan.toml'        # the real plan's plan.toml for v1
+REAL_EXPECTED = LOCAL / 'real-plan.expected'    # the findings v1 must report on real-plan/
+FILL_LOCAL = ROOT / 'tools' / 'fill_local.py'
 UPDATE_GOLDEN = os.environ.get('PLAN_UPDATE_GOLDEN') == '1'
 TIMEOUT = 60
 GIT_DATE = '2026-01-01T12:00:00+00:00'
 
 requires_git = unittest.skipUnless(shutil.which('git'), 'git not found')
+
+
+def requires_local(*names, base=None):
+    """Skip a test or a class unless every <base>/<name> exists (base: tests/local/, filled by tools/fill_local.py)."""
+    base = Path(base) if base is not None else LOCAL
+    missing = [name for name in names if not (base / name).exists()]
+    where = base.relative_to(ROOT).as_posix() if base.is_relative_to(ROOT) else str(base)
+    return unittest.skipIf(bool(missing), f'{where}/{missing[0]} is missing (python3 -I tools/fill_local.py fills '
+                                          f'tests/local/)' if missing else '')
 
 
 class Result(NamedTuple):
@@ -140,6 +163,45 @@ def write_atomic(path, text):
     tmp = path.with_name(path.name + '.tmp')
     tmp.write_text(text, encoding='utf-8', newline='\n')
     os.replace(tmp, path)
+
+
+class Golden(NamedTuple):
+    args: tuple     # the command line after --plan <folder>, such as ('brief', 'T-1')
+    code: int
+    out: str
+    err: str
+
+
+def read_goldens(folder=None):
+    """The calls kept in a golden folder that tools/fill_local.py wrote (default: tests/local/v0-golden/), in
+    call order."""
+    folder = Path(folder) if folder is not None else V0_GOLDEN
+    index = json.loads((folder / 'index.json').read_text(encoding='utf-8'))
+    return [Golden(tuple(c['args']), c['exit'], (folder / c['stdout']).read_text(encoding='utf-8'), c['stderr'])
+            for c in index['calls']]
+
+
+def load_module(path):
+    """Import a Python file that is not on sys.path, such as tools/fill_local.py, as a module of its own (once per
+    file), without writing bytecode next to it."""
+    path = Path(path).resolve()
+    name = '_plantest_' + re.sub(r'\W', '_', path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT)
+                                 else path.as_posix())
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    saved = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    finally:
+        sys.dont_write_bytecode = saved
+    return module
 
 
 # ---------------------------------------------------------------- scratch git repositories
