@@ -1,0 +1,26 @@
+# Brief for T-2: Three lantern models  (stage S1, run 1, build, status open)
+
+Hours: [1.0, 2.0]
+Gate: model-blue is open: Approval of the blue lantern model
+
+## Depends on
+- T-1 Lantern frames: done at 1a2b3c4
+
+## Decisions this step relies on (binding values)
+- Q1 = b (binding, 2026-02-02): The lanterns are brass (b), not tin (a).
+
+## May change
+- src/lanterns/**
+
+## Tests
+- none listed
+
+## Stop rules
+- none
+
+## The step
+Builds the red, blue and green lantern models on the frames. Each model's approval is a gate: a model that is
+not approved yet holds back only itself, never the step.
+
+## Later steps that depend on this one (edit their text directly if your work changes what they need)
+PACK

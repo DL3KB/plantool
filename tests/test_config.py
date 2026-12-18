@@ -286,10 +286,13 @@ class Schema(ConfigCase):
         self.assertEqual(bad_hours, ['E-FIELD-TYPE'])
 
     def test_every_fixed_step_status_and_the_optional_core_fields_are_known(self):
+        """(PT-5 on: a gate names an external, so the plan gets an externals.toml entry for g4.)"""
         for status in ('open', 'in_progress', 'waits', 'dropped'):
             with self.subTest(status=status):
                 self.assertEqual(self.codes(self.plan_with(status=status)), [])
         plan = self.plan_with(gates=['g4'], replaced_by='T-1', wait={'on': 'Q1', 'note': 'until the answer'})
+        (plan / 'externals.toml').write_text('[[external]]\nid = "g4"\ntitle = "An approval"\nkind = "approval"\n'
+                                             'status = "open"\nmode = "gate"\n', encoding='utf-8')
         self.assertEqual(self.codes(plan), [])
         self.assertEqual(self.codes(self.plan_with(replaced_by='T-9')), ['E-FIELD-REF'])
 

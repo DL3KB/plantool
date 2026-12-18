@@ -6,8 +6,8 @@ schedule, says what is ready and why, and verifies "done" against git.
 
 **Status:** version 1 is being built step by step. Built so far: `plan.toml` with its schema, the finding record and
 exit codes, the version gate, and the conversion helper moved to `convert/notes.py` (PT-3); the decision register and
-the mention grammar (PT-4). The other commands still behave as in the baseline (v0) until their steps; this file grows
-with every step.
+the mention grammar (PT-4); readiness with typed blockers, the externals registry, gates and the schedule checks
+(PT-5). The other commands still behave as in the baseline (v0) until their steps; this file grows with every step.
 
 ## Run it
 
@@ -28,15 +28,23 @@ Python 3.11 or newer (`tomllib`); nothing to install. Under an older Python, `pl
 | --- | --- |
 | `plan.toml` | the project's configuration (below); the minimal one is two lines |
 | `decisions.toml` | `[[decision]]`: `id`, `value`, `status` (names from `[decisions] status`), `meaning`, `date`; optional `aliases` (other names of the decision), `superseded_by` (required for a replaced status), `decided_by`; the register's rules are below |
+| `externals.toml` | optional: `[[external]]` entries for what the plan waits for outside itself (below) |
 | `steps/<id>.md` | one step: TOML front matter between `+++` lines (core and project fields, below), then its text |
-| `stages/*.toml` | `[[stage]]` and `[[run]]` tables (a run lists its steps in order; optional `review` lenses and a `look` note); `order = [...]` orders the stages |
+| `stages/*.toml` | `[[stage]]` tables (`id`, `title`; optional `needs` and `gates`, external ids that count for every step of the stage) and `[[run]]` tables (a run lists its steps in order; optional `review` lenses and a `look` note); `order = [...]` orders the stages |
 | `done.toml` | `[[step]]` entries for steps finished before the plan folder existed (the name is `[files] done`) |
 | the files of `[files] scan` and `[[sections]]` | text that `check` scans; numbered sections that steps name |
 
 **Step fields.** Core: `id`, `title`, `stage`, `run` (int), `kind`, `status` (`open`, `in_progress`, `waits`, `done`,
-`dropped`: fixed), `commit`, `hours` (`[low, high]`), `depends_on` (step ids), `needs`, `decisions` (decision ids),
-`may_change`, `tests`, `stop_rules`, all required; optional `gates`, `replaced_by` (a step id), `wait` (a table).
-Project fields come from `[fields]`. A field the schema does not know is a warning.
+`dropped`: fixed), `commit`, `hours` (`[low, high]`), `depends_on` (step ids), `needs` (external ids in mode start),
+`decisions` (decision ids), `may_change`, `tests`, `stop_rules`, all required; optional `gates` (external ids in mode
+gate), `replaced_by` (a dropped step's successor, a step id), `wait` (a table: `on`, `note`). Project fields come
+from `[fields]`. A field the schema does not know is a warning.
+
+**externals.toml.** `[[external]]` entries: `id` (one word, no spaces), `title`, `kind` (`plan`, `approval`,
+`resource`, `other`), `status` (`open`, `met`, `dropped`: fixed), `mode` (`start`, the default: it blocks the steps
+that need it until it is met; `gate`: listed in brief, ready and run, never blocking); optional `since`, `met_on`,
+`note`. Another plan's stage, a resource or a delivery is a start external; an approval that holds back only one item
+(a model, an install, a measurement) is a gate.
 
 ## plan.toml
 
@@ -53,7 +61,8 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `[ids] step` | list of regexes, required | step id patterns: every step id must match one; a text mention of a matching id that is no step is a warning |
 | `[steps] kinds` | list, `[]` | the allowed step kinds; empty: any kind |
 | `[steps] need_may_change` | list of kinds, `[]` | an open step of these kinds without `may_change` is a warning |
-| `[steps] proceed_past_waits`, `close_without_commit` | lists of kinds, `[]` | kinds a waiting dependency does not block, kinds that may close without a commit (used from PT-5 and PT-10) |
+| `[steps] proceed_past_waits` | list of kinds, `[]` | kinds that proceed past a waiting dependency: for them it is a note, not a blocker (such as `["review", "docs"]`) |
+| `[steps] close_without_commit` | list of kinds, `[]` | kinds that may close without a commit (from PT-10) |
 | `[fields] <name>` | inline table | a project field: `type` (`str`, `int`, `float`, `bool`, `list[str]`, `list[int]`, `list[float]`, `table`; required), `required` (false), `enum` (allowed values), `ref` (`step`, `decision` or a `[[sections]]` id: every value must exist), `text` (`check` reads it for mentions, ids and forbidden lines, like the body), `brief` (a label: shown on the brief's `Hours:` line), `brief_section` (a heading: shown as a brief section), `run` (shown in `run <n>` unless empty or `none`) |
 | `[[sections]]` | `id`, `file`, `heading` required | numbered sections of a plan file: `heading` is a regex (multi-line) whose group 1 is the number; `name` (messages and the check summary; default: the id), `title` (the brief's heading), `prefix` (how `affects` and the graph name one, such as `S-3`), `mention` (a regex whose groups are numbers named in texts; each must exist) |
 | `[decisions] letters` | string, `"abcde"` | answer letters; a choice value is letters joined by `+` |
@@ -78,16 +87,43 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | Command | Does |
 | --- | --- |
 | `check [--stage S] [--scan FILE ...]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`) |
-| `ready [--all]` | open steps whose dependencies are done, in run order; `--all` adds the blocked ones |
-| `brief <step>` | what a build agent reads: the step, its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr) |
+| `ready [--all]` | the open steps without a blocker (`READY`), in plan order; `--all` adds the blocked ones. The step line keeps the baseline's layout (`waits for:` names the dependencies that block, `needs:` the raw needs); indented lines below it name the other blockers (`blocked by:`), the notes and the gates, each a list joined by `; ` |
+| `brief <step>` | what a build agent reads: the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr) |
 | `done <step> <sha>` | marks a step done (front matter and change log) |
 | `who <path>` | the steps whose `may_change` covers a path (relative to the repository; an absolute path under `[project] repo` works too) |
-| `affects <id>`, `deps <step>`, `run <n>` | queries over decisions (the steps that name one or mention it in any text field), sections, dependencies and runs |
+| `affects <id>`, `deps <step>`, `run <n>` | queries over decisions (the steps that name one or mention it in any text field), sections, dependencies and runs; `run` lists below each step that is not done or dropped its blockers (all of them), notes and gates |
 | `graph [--out DIR]` | writes graph.json and graph.md |
 | `snapshot <label>` | copies the plan into `.history/` |
 
 **Exit codes:** 0 ok; 1 findings (check found an error; brief or affects met an ambiguous alias), or an unknown step
 or run (until PT-8); 2 usage or configuration error; 3 refused state change; 4 environment (Python below 3.11).
+
+## Readiness: blockers, notes and gates
+
+One function (`Plan.readiness`) answers for `ready`, `brief` and `run`, and `check` applies the same rules to report
+what is wrong in the plan. An open step is **READY** when it has no blocker. Each blocker is typed (`dep`, `decision`,
+`external`, `waits`), names its id and gives a reason:
+
+- `dep`: a dependency that is not done (open, in progress, unknown). A dropped dependency counts as the step its
+  `replaced_by` leads to (and that one's, and so on); when a dropped step names no `replaced_by`, or the chain loops
+  or reaches an unknown id, the dependency blocks and `check` reports `E-DEP-DROPPED`.
+- `waits`: a dependency whose status is `waits`. For a step whose kind is in `[steps] proceed_past_waits` it is a
+  **note** instead (listed, never blocking): a review goes ahead and leaves the waiting step to a later run.
+- `decision`: a decision the step names in `decisions` (directly or by an alias) whose status means `open`; and a
+  decision name the step uses that is ambiguous (`E-DECISION-ALIAS`: `brief` refuses that step too).
+- `external`: a need of the step or of its stage that names an external in mode `start` that is not `met`, or that
+  names no external at all: a prerequisite without status, which `check` warns about once per need (`W-NEED-TEXT`,
+  saying how to convert it).
+
+**Gates** are listed, never blocking: the step's and its stage's `gates`, and any external in mode `gate`, while it
+is neither `met` nor `dropped`; a gate that names no external is listed too (`W-GATE-TEXT`). The mode of an external
+decides; listing a gate external in `needs`, or a start external in `gates`, is `E-EXTERNAL-MODE`. A need on a
+dropped external blocks for good (`E-NEED-DROPPED`). A name counts once, where it first blocks or is listed.
+
+**Schedule checks** (`check`), for a step that is not done or dropped: a dependency that is not done may not come later
+in the plan, in a later run or later in the same run (`E-DEP-ORDER`; a dropped dependency counts by its replacement).
+`depends_on` may not form a cycle (`E-DEP-CYCLE`, found with `graphlib`; one error per cycle, with its path, such as
+`T-1 → T-2 → T-1`).
 
 ## Decisions and their mentions
 
@@ -129,8 +165,10 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | configuration | `W-CONFIG-KEY` |
 | loading | `E-TOML`, `E-DECISION-ID`, `E-DECISION-DUP`, `E-DONE-DUP`, `E-STAGE-DUP`, `E-RUN-DUP`, `E-FRONT-MATTER`, `E-STEP-ID`, `E-STEP-DUP`, `E-SECTION-DUP` |
 | decisions and done entries | `E-DECISION-ALIAS`, `E-DECISION-FIELD` (also `aliases` and `decided_by`), `E-DECISION-STATUS`, `E-DECISION-SUPERSEDED-BY`, `E-DECISION-CHAIN`, `E-DONE-STATUS`, `E-DONE-TWICE` |
-| stages and runs | `W-ORDER-MISSING`, `E-RUN-STAGE`, `E-RUN-STEP`, `E-RUN-TWICE`, `W-DONE-NO-RUN`, `E-RUN-MISMATCH`, `E-STAGE-MISMATCH` |
-| step fields (the schema) | `E-STEP-ID-PATTERN`, `E-FIELD-MISSING`, `E-FIELD-TYPE`, `E-FIELD-ENUM`, `E-FIELD-REF`, `W-FIELD-UNKNOWN`, `E-KIND`, `E-STATUS`, `E-HOURS`, `E-DONE-NO-COMMIT`, `W-SCOPE-MISSING`, `E-DEP-UNKNOWN`, `E-DEP-CYCLE`, `E-DECISION-UNKNOWN`, `E-DECISION-REPLACED`, `E-DECISION-ALIAS` |
+| stages and runs | `W-ORDER-MISSING`, `E-RUN-STAGE`, `E-RUN-STEP`, `E-RUN-TWICE`, `W-DONE-NO-RUN`, `E-RUN-MISMATCH`, `E-STAGE-MISMATCH`, `E-STAGE-FIELD` (a stage's `needs` or `gates` is not a list of strings) |
+| step fields (the schema) | `E-STEP-ID-PATTERN`, `E-FIELD-MISSING`, `E-FIELD-TYPE`, `E-FIELD-ENUM`, `E-FIELD-REF`, `W-FIELD-UNKNOWN`, `E-KIND`, `E-STATUS`, `E-HOURS`, `E-DONE-NO-COMMIT`, `W-SCOPE-MISSING`, `E-DEP-UNKNOWN`, `E-DECISION-UNKNOWN`, `E-DECISION-REPLACED`, `E-DECISION-ALIAS` |
+| externals.toml | `E-EXTERNAL-ID` (no id, or one with spaces), `E-EXTERNAL-DUP`, `E-EXTERNAL-FIELD` (title, kind, mode, since, met_on, note; or not an array of tables), `E-EXTERNAL-STATUS`, `W-EXTERNAL-KEY` |
+| readiness and schedule | `E-DEP-DROPPED`, `E-DEP-ORDER`, `E-DEP-CYCLE`, `W-NEED-TEXT`, `W-GATE-TEXT`, `E-EXTERNAL-MODE`, `E-NEED-DROPPED` |
 | texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
 
 ## Converting an old single-file plan: convert/notes.py
@@ -155,7 +193,9 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   test process (a fresh load each time; for bulk comparisons), `assertGolden(rel, text)` compares with
   `tests/golden/<rel>`; also readers for check, ready and who output and scratch git repositories.
 - `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_mentions.py` (the decision
-  register, the mention grammar, ignore directives, text fields), `test_python.py` (the version gate under
+  register, the mention grammar, ignore directives, text fields), `test_blockers.py` (readiness, externals, gates,
+  notes, the schedule checks, cycles, and `ready` against a brute-force definition on 200 seeded random plans),
+  `test_python.py` (the version gate under
   the Command Line Tools' Python 3.9 when present, no API newer than 3.11, no project words in `plan.py`),
   `test_convert_notes.py`; the other modules hold the defect tests by area.
 - `tests/golden/`: expected outputs. `PLAN_UPDATE_GOLDEN=1 python3 -I -m unittest discover -s tests` rewrites them;
@@ -170,12 +210,12 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | Fixture | Holds | Shows (baseline) |
 | --- | --- | --- |
 | `two-step` | a valid plan: T-1 done in done.toml, T-2 open with a kind of its own and no Unity-style fields; a two-line plan.toml | 5 errors and 5 warnings on a valid plan (v1: 0 and 0) |
-| `d1` | an open decision, an open external need, a free-text need | the blocked steps are listed as READY |
+| `d1` | an open decision, an open external need, a free-text need | the blocked steps are listed as READY (v1: blocked, with typed reasons) |
 | `d2` | wrong values after `=`, `:`, `( )`, `„ “`, `→`; "D8 a short clip"; "LC2 Q1 b" against "Q1 a, Q2 a" | only the plain form is checked |
 | `d3` | an alias equal to another decision's id; an alias used twice | no error; brief prints another decision's value |
 | `d4` | done with a sha that does not exist | accepted |
-| `d5` | a dependency on a dropped step (and one on a dropped step that names its replacement) | no error |
-| `d6` | dependencies in a later run and later in the same run; a done step | no error |
+| `d5` | a dependency on a dropped step (and one on a dropped step that names its replacement) | no error (v1: `E-DEP-DROPPED`; the other waits for the replacement) |
+| `d6` | dependencies in a later run and later in the same run; a done step | no error (v1: `E-DEP-ORDER` twice; the done step is exempt) |
 | `d7` | `Assets/**/Foo.cs` and `**/Bar.cs` | they match `Assets/BarFoo.cs` and `Lib/FooBar.cs` |
 | `d8` | a need, file globs and tests | dangling graph edges; `graph` writes into the plan |
 | `d9` | two snapshots in one second | the second one crashes |
@@ -183,6 +223,7 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `minor-ids` | a mention of a step id that does not exist | not reported (v0 knew one fixed id style; v1 reports it) |
 | `minor-look` | wrong values in `look`, `scenes` and `stop_rules` | only `stop_rules` is checked |
 | `minor-notes` | a malformed notes.json | every command crashes (v1: only `convert/notes.py` reads it) |
+| `gates` | three model approvals as gates (one open), a final package step whose stage lists two approval gates, a review whose dependency waits, a build step behind the same wait; invented content | (v1) the model step and the review are READY, with the open gate and the note listed; the package waits for its dependencies only |
 | `rich-sample` | five steps, eight decisions, one stage, project fields, a numbered-sections file, scanned files, a brief preamble; invented content | a valid plan (0 errors, 0 warnings) for goldens |
 
 ## Local data: tests/local/

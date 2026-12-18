@@ -1,0 +1,8 @@
+READY   T-2          run 1  Three lantern models  (1.0-2.0 h)
+        gates: model-blue is open
+blocked T-5          run 2  Blue lantern hook cover  (1.0-2.0 h)  waits for: T-3
+        blocked by: dependency T-3 waits (on Q2)
+READY   REV-1        run 2  Run 2 review and fix  (1.0-2.0 h)
+        notes: dependency T-3 waits (on Q2); review steps proceed past waits
+blocked PACK         run 3  The package  (1.0-2.0 h)  waits for: T-2, REV-1
+        gates: checklist-signed of stage S2 is open; field-measure of stage S2 is open

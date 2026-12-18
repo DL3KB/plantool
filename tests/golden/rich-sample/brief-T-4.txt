@@ -2,6 +2,7 @@
 
 Read rules.md first: the brief and rules.md beat every other note.
 Hours: [0.5, 1.0]   Scenes: none   PlayMode classes needed: False
+Blocked by: dependency T-3 is open
 
 ## Depends on
 - T-3 Gulls on the pier: open

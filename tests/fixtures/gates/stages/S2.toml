@@ -1,0 +1,10 @@
+[[stage]]
+id = "S2"
+title = "The package"
+gates = ["checklist-signed", "field-measure"]
+
+[[run]]
+id = 3
+stage = "S2"
+title = "One package after the lanterns"
+steps = ["PACK"]

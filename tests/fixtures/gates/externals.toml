@@ -1,0 +1,48 @@
+# What the plan waits for outside itself (the orchestrator keeps it). mode start (the default) blocks the steps that
+# need it until it is met; mode gate is only listed (brief, ready, run) and never blocks.
+
+[[external]]
+id = "workshop-ready"
+title = "The workshop's bench and tools"
+kind = "resource"
+status = "met"
+mode = "start"
+since = "2026-02-01"
+met_on = "2026-02-02"
+
+[[external]]
+id = "model-red"
+title = "Approval of the red lantern model"
+kind = "approval"
+status = "met"
+mode = "gate"
+
+[[external]]
+id = "model-blue"
+title = "Approval of the blue lantern model"
+kind = "approval"
+status = "open"
+mode = "gate"
+since = "2026-02-03"
+
+[[external]]
+id = "model-green"
+title = "Approval of the green lantern model"
+kind = "approval"
+status = "met"
+mode = "gate"
+
+[[external]]
+id = "checklist-signed"
+title = "The package checklist answered, or the developer's word"
+kind = "approval"
+status = "open"
+mode = "gate"
+
+[[external]]
+id = "field-measure"
+title = "The developer's go for the field measurement"
+kind = "approval"
+status = "open"
+mode = "gate"
+note = "asked once the package is built"

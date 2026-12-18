@@ -1,0 +1,9 @@
+Run 2 (S1): Glass and hooks
+  T-3          waits       build     1.0-2.0 h  Blue lantern glass
+               blocked by: decision Q2 is open (since 2026-02-03)
+  T-4          done        build     1.0-2.0 h  Lantern hooks
+  T-5          open        build     1.0-2.0 h  Blue lantern hook cover
+               blocked by: dependency T-3 waits (on Q2)
+  REV-1        open        review    1.0-2.0 h  Run 2 review and fix
+               notes: dependency T-3 waits (on Q2); review steps proceed past waits
+  hours 4-8

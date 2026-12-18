@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """plan.py: check a plan of small step files, ask it what is ready, brief a step; one file, standard library only.
 
-A plan folder holds plan.toml (the project's configuration), decisions.toml, stages/*.toml, steps/<id>.md and the
-files its plan.toml names. README.md describes the format, every plan.toml key, the commands and the exit codes.
+A plan folder holds plan.toml (the project's configuration), decisions.toml, externals.toml (optional),
+stages/*.toml, steps/<id>.md and the files its plan.toml names. README.md describes the format, every plan.toml key,
+the commands and the exit codes.
 
 Commands (python3 -I plan.py <command> -h for details):
   check [--stage S] [--scan FILE ...]   validate everything; exit 1 on errors
-  ready [--all]                         open steps whose dependencies are done, in run order
+  ready [--all]                         open steps without a blocker, in run order; --all adds the blocked ones
   brief <step>                          what a build agent reads: the step, its decisions' binding values, its sections
   done <step> <sha>                     mark a step done (front matter + change log)
   who <path>                            steps allowed to change a repository path
@@ -33,6 +34,7 @@ import argparse  # noqa: E402  (after the version gate on purpose)
 import copy  # noqa: E402
 import datetime  # noqa: E402
 import glob  # noqa: E402
+import graphlib  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
@@ -100,6 +102,7 @@ class Fatal(Exception):
 
 REQUIRED = None                    # a key without a default
 STEP_STATUS = ('open', 'in_progress', 'waits', 'done', 'dropped')     # fixed
+CLOSED = ('done', 'dropped')                                          # step statuses that need no more work
 DONE_STATUS = ('done', 'in_progress', 'dropped')                      # entries of the done file
 DECISION_MEANINGS = ('in_force', 'open', 'replaced', 'not_ours')      # what a decision status means to the tool
 HISTORY_VCS = ('nested-git', 'project-git', 'none')
@@ -293,7 +296,7 @@ class Config:
 
     def meaning(self, status):
         """What a decision status means: in_force, open, replaced, not_ours, or None for an unknown status."""
-        return self.decisions['status'].get(status)
+        return self.decisions['status'].get(status) if isinstance(status, str) else None
 
 
 def find_plan_dir(flag):
@@ -596,6 +599,44 @@ def check_step_fields(plan, sid, e, where):
         plan.warn('W-SCOPE-MISSING', where, f'an open {kind} step without may_change', sid)
 
 
+def str_list(e, field):
+    """e[field] when it is a list of strings, else [] (a wrong type is check's E-FIELD-TYPE)."""
+    v = e.get(field)
+    return v if is_type('list[str]', v) else []
+
+
+# ---------------------------------------------------------------- externals and readiness
+
+EXTERNALS_FILE = 'externals.toml'
+EXTERNAL_KINDS = ('plan', 'approval', 'resource', 'other')
+EXTERNAL_STATUS = ('open', 'met', 'dropped')                          # fixed
+EXTERNAL_MODES = ('start', 'gate')                                    # fixed; start is the default
+EXTERNAL_KEYS = ('id', 'title', 'kind', 'status', 'mode', 'since', 'met_on', 'note')
+
+
+class Blocker(NamedTuple):
+    """One entry of a step's readiness (Plan.readiness).
+
+    kind: 'dep' (a dependency that is not done), 'decision' (a decision the step relies on is open, or a decision name
+    it uses is ambiguous), 'external' (a start external that is not met, or a need without status: no external),
+    'waits' (a dependency waits); the entries that never block use 'waits' (a note: the step's kind proceeds past
+    waits) and 'gate' (a gate that is not met). id: the step, decision or external id, or the text of a need or gate
+    without status. reason: the text the commands print."""
+    kind: str
+    id: str
+    reason: str
+
+    def as_dict(self):
+        return {'kind': self.kind, 'id': self.id, 'reason': self.reason}
+
+
+class Readiness(NamedTuple):
+    """A step is READY when it has no blocker; notes and gates are listed and never block."""
+    blockers: tuple
+    notes: tuple
+    gates: tuple
+
+
 # ---------------------------------------------------------------- loading
 
 FM_RE = re.compile(r'\A\+\+\+[ \t]*\n(.*?)\n\+\+\+[ \t]*\n?(.*)\Z', re.S)
@@ -607,12 +648,14 @@ class Plan:
         self.findings = []
         self.decisions, self.aliases = {}, {}
         self.bad_names = {}            # an alias that is also a decision id, or that two decisions claim -> message
+        self.externals = {}            # externals.toml: id -> [[external]] entry
         self.steps, self.done = {}, {}
         self.stages, self.runs, self.order = {}, {}, []
         self.sections = {}             # [[sections]] id -> {number: text}
         self.mentions = []             # what check read: (where, Mention) of every decision mention it compared
         self.suppressions = 0          # ignore directives in the texts check read
         self._values, self._names_rx = {}, None
+        self._ids, self._readiness = None, {}
         self._load()
 
     def err(self, code, where, msg, step=''):
@@ -664,8 +707,29 @@ class Plan:
         for msg in self.bad_names.values():
             self.err('E-DECISION-ALIAS', 'decisions.toml', msg)
 
+    def _load_externals(self):
+        """externals.toml (optional): [[external]] entries, each with an id of one word (no spaces). check_externals
+        checks their other fields."""
+        x = self._toml(self.path(EXTERNALS_FILE)) or {}
+        entries = x.get('external', [])
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            self.err('E-EXTERNAL-FIELD', EXTERNALS_FILE, 'external must be an array of tables: [[external]]')
+            return
+        for k in x:
+            if k != 'external':
+                self.warn('W-EXTERNAL-KEY', EXTERNALS_FILE, f'unknown key {k}')
+        for e in entries:
+            i = e.get('id')
+            if not isinstance(i, str) or not i or re.search(r'\s', i):
+                self.err('E-EXTERNAL-ID', EXTERNALS_FILE, f'an entry without an id of one word (no spaces): {e}')
+                continue
+            if i in self.externals:
+                self.err('E-EXTERNAL-DUP', EXTERNALS_FILE, f'duplicate id {i}')
+            self.externals[i] = e
+
     def _load(self):
         self._load_decisions()
+        self._load_externals()
         done_file = self.cfg.files['done']
         dn = self._toml(self.path(done_file)) or {}
         for e in dn.get('step', []):
@@ -731,7 +795,14 @@ class Plan:
     # ------------------------------------------------------------ helpers
 
     def all_ids(self):
-        return set(self.steps) | set(self.done)
+        """Every step id: the step files and the done file's entries (the plan does not change once loaded)."""
+        if self._ids is None:
+            self._ids = frozenset(self.steps) | frozenset(self.done)
+        return self._ids
+
+    def entry(self, sid):
+        """A step's front matter, else its done-file entry, else {}."""
+        return self.steps.get(sid) or self.done.get(sid) or {}
 
     def is_done(self, sid):
         if sid in self.steps:
@@ -911,6 +982,108 @@ class Plan:
             todo.extend(rev.get(x, []))
         return out
 
+    # ------------------------------------------------------------ readiness
+
+    def stage_of(self, sid):
+        """The [[stage]] table of a step's stage, or {}."""
+        st = self.entry(sid).get('stage')
+        return self.stages.get(st, {}) if isinstance(st, str) else {}
+
+    def resolve_dep(self, d):
+        """Where a dependency leads: a dropped step stands for its replaced_by, that one for its own, and so on.
+        Returns (the step reached, the ids passed on the way); the step is None when a dropped step names no
+        replaced_by, or the chain loops or reaches an unknown id."""
+        path = [d]
+        while self.status(path[-1]) == 'dropped':
+            nxt = self.entry(path[-1]).get('replaced_by')
+            if not isinstance(nxt, str) or nxt in path or nxt not in self.all_ids():
+                return None, path
+            path.append(nxt)
+        return path[-1], path
+
+    def readiness(self, sid):
+        """What stands between a step and its start, as Blocker entries in the order of the fields they come from:
+        - depends_on: a dependency that is not done ('dep'; a dropped one stands for its replaced_by), or that waits
+          ('waits'; a note instead when the step's kind is in [steps] proceed_past_waits);
+        - decisions: a decision whose status means open, and an ambiguous decision name the step uses ('decision');
+        - the needs of the step and of its stage, then their gates ('external'): an external in mode start that is
+          not met, and a need that names no external (a prerequisite without status). An external in mode gate is
+          listed among the gates until it is met or dropped, and so is a gate that names no external; gates never
+          block. A name counts once, where it first blocks or is first listed.
+        READY means no blocker. The plan does not change once loaded, so the answer is kept."""
+        if sid in self._readiness:
+            return self._readiness[sid]
+        e = self.entry(sid)
+        kind = e.get('kind')
+        blockers, notes, gates = [], [], []
+        for d in str_list(e, 'depends_on'):
+            end, path = self.resolve_dep(d)
+            if end is None:
+                why = 'names no replaced_by' if len(path) == 1 else \
+                    f'its replacements lead nowhere ({" → ".join(path)})'
+                blockers.append(Blocker('dep', d, f'dependency {d} is dropped and {why}'))
+                continue
+            st = self.status(end)
+            if st == 'done':
+                continue
+            dep = d if end == d else f'{d} is dropped; its replacement {end}'
+            if st == 'waits':
+                w = self.entry(end).get('wait')
+                on = f' (on {w["on"]})' if isinstance(w, dict) and w.get('on') else ''
+                if kind in self.cfg.steps['proceed_past_waits']:
+                    notes.append(Blocker('waits', end, f'dependency {dep} waits{on}; {kind} steps proceed past waits'))
+                else:
+                    blockers.append(Blocker('waits', end, f'dependency {dep} waits{on}'))
+                continue
+            state = {'open': 'is open', 'in_progress': 'is in progress', 'unknown': 'is unknown'}.get(st, f'is {st}')
+            blockers.append(Blocker('dep', end, f'dependency {dep} {state}'))
+        named = set()
+        for x in str_list(e, 'decisions'):
+            did = self.aliases.get(x, x)
+            d = self.decisions.get(did)
+            if x in self.bad_names or d is None or did in named or self.cfg.meaning(d.get('status')) != 'open':
+                continue
+            named.add(did)
+            since = f' (since {d["date"]})' if d.get('date') else ''
+            blockers.append(Blocker('decision', did, f'decision {did} is open{since}'))
+        if sid in self.steps:
+            for name in self.bad_names_in(sid):
+                blockers.append(Blocker('decision', name, f'decision name {name} is ambiguous '
+                                                          f'({self.bad_names[name]})'))
+        stage, blocking, listed = self.stage_of(sid), set(), set()
+        for src, field in ((e, 'needs'), (stage, 'needs'), (e, 'gates'), (stage, 'gates')):
+            of = '' if src is e else f' of stage {stage.get("id")}'
+            for name in str_list(src, field):
+                x = self.externals.get(name)
+                if x is None:
+                    blocks, text = field == 'needs', f'„{name}“{of} has no status'
+                elif x.get('mode', 'start') == 'gate':
+                    if x.get('status') in ('met', 'dropped'):
+                        continue
+                    blocks, text = False, f'{name}{of} is {x.get("status")}'
+                elif x.get('status') == 'met':
+                    continue
+                else:                  # mode start (also a wrong mode: check reports it)
+                    blocks, text = True, f'external {name}{of} is {x.get("status")}'
+                if blocks and name not in blocking:
+                    blocking.add(name)
+                    blockers.append(Blocker('external', name, text if x is not None else 'prerequisite ' + text))
+                elif not blocks and name not in blocking and name not in listed:
+                    listed.add(name)
+                    gates.append(Blocker('gate', name, text))
+        r = self._readiness[sid] = Readiness(tuple(blockers), tuple(notes), tuple(gates))
+        return r
+
+    def blockers(self, sid):
+        """The Blocker entries of a step: READY means none (see readiness)."""
+        return self.readiness(sid).blockers
+
+    def external_title(self, b):
+        """': <title>' of the external a blocker or gate names, else ''."""
+        x = self.externals.get(b.id) if b.kind in ('external', 'gate') else None
+        title = x.get('title') if x else None
+        return f': {title}' if isinstance(title, str) and title else ''
+
 
 # ---------------------------------------------------------------- check
 
@@ -1013,10 +1186,130 @@ def check_decisions(plan):
                                                            f'not in force')
 
 
+def check_externals(plan):
+    """externals.toml: every [[external]] has a title, a kind (plan, approval, resource, other), a status (open, met,
+    dropped) and a mode (start, the default, or gate); since, met_on and note are optional; unknown keys warn."""
+    for xid, x in plan.externals.items():
+        for k in x:
+            if k not in EXTERNAL_KEYS:
+                plan.warn('W-EXTERNAL-KEY', EXTERNALS_FILE, f'{xid}: unknown key {k}')
+        if not isinstance(x.get('title'), str) or not x['title'].strip():
+            plan.err('E-EXTERNAL-FIELD', EXTERNALS_FILE, f'{xid}: missing title')
+        if x.get('kind') not in EXTERNAL_KINDS:
+            plan.err('E-EXTERNAL-FIELD', EXTERNALS_FILE, f'{xid}: kind {x.get("kind")!r} not in '
+                                                         f'{list(EXTERNAL_KINDS)}')
+        if x.get('status') not in EXTERNAL_STATUS:
+            plan.err('E-EXTERNAL-STATUS', EXTERNALS_FILE, f'{xid}: status {x.get("status")!r} not in '
+                                                          f'{list(EXTERNAL_STATUS)}')
+        if x.get('mode', 'start') not in EXTERNAL_MODES:
+            plan.err('E-EXTERNAL-FIELD', EXTERNALS_FILE, f'{xid}: mode {x.get("mode")!r} not in '
+                                                         f'{list(EXTERNAL_MODES)}')
+        for k in ('since', 'met_on', 'note'):
+            if k in x and not isinstance(x[k], (str, datetime.date)):
+                plan.err('E-EXTERNAL-FIELD', EXTERNALS_FILE, f'{xid}: {k} must be a string or a date')
+
+
+def check_needs(plan, src, where, sid, active):
+    """The needs and gates of a step or a stage must name externals: a need without status blocks (a warning says how
+    to convert it), a gate without status is only listed; a gate external belongs in gates and a start external in
+    needs. active (a step that is not closed, or a stage): a need on a dropped external is an error, because it
+    blocks for good."""
+    for field in ('needs', 'gates'):
+        if field in src and not is_type('list[str]', src[field]):
+            if not sid:                # a step's field types are the schema's (E-FIELD-TYPE)
+                plan.err('E-STAGE-FIELD', where, f'stage {src.get("id")}: {field} must be a list of strings')
+            continue
+        for name in str_list(src, field):
+            x = plan.externals.get(name)
+            if x is None:
+                if field == 'needs':
+                    plan.warn('W-NEED-TEXT', where, f'needs „{name}“, a prerequisite without status (a blocker): '
+                                                    f'add it to {EXTERNALS_FILE} as an [[external]] (id, title, kind, '
+                                                    f'status, mode) and name its id here', sid)
+                else:
+                    plan.warn('W-GATE-TEXT', where, f'gates „{name}“, a gate without status: add it to '
+                                                    f'{EXTERNALS_FILE} as an [[external]] with mode = "gate" and name '
+                                                    f'its id here', sid)
+                continue
+            mode = x.get('mode', 'start')
+            if field == 'needs' and mode == 'gate':
+                plan.err('E-EXTERNAL-MODE', where, f'needs {name}, a gate (mode gate never blocks): list it in gates',
+                         sid)
+            elif field == 'gates' and mode == 'start':
+                plan.err('E-EXTERNAL-MODE', where, f'gates {name}, a prerequisite (mode start blocks until met): '
+                                                   f'list it in needs', sid)
+            elif field == 'needs' and active and x.get('status') == 'dropped' and mode == 'start':
+                plan.err('E-NEED-DROPPED', where, f'needs {name}, which is dropped and so blocks for good: remove '
+                                                  f'the need, or drop the step', sid)
+
+
+def dependency_cycles(plan):
+    """The cycles of depends_on (graphlib), each as a path that starts and ends at the same step and reads 'depends
+    on' (T-1 → T-2 → T-1), starting at its step that comes first in the plan. Cycles that share a step are reported
+    as one."""
+    order = plan.ordered_step_ids()
+    pos = {s: i for i, s in enumerate(order)}
+    graph = {s: str_list(plan.entry(s), 'depends_on') for s in order}
+    cycles = []
+    while True:
+        try:
+            graphlib.TopologicalSorter(graph).prepare()
+            return cycles
+        except graphlib.CycleError as e:
+            path = list(reversed(e.args[1]))[:-1]          # graphlib walks from a step to the steps that need it
+            i = min(range(len(path)), key=lambda k: pos.get(path[k], len(pos)))
+            path = path[i:] + path[:i]
+            cycles.append(path + path[:1])
+            graph = {s: [d for d in ds if d not in path] for s, ds in graph.items() if s not in path}
+
+
+def check_schedule(plan, only, run_of):
+    """Dependencies, needs and gates (the readiness rules). For a step that is not closed (done or dropped): a
+    dependency on a dropped step that names no replaced_by is an error, and so is a dependency that is not done and
+    comes later in the plan (a later run, or later in the same run; a dropped dependency counts by its replacement).
+    The needs and gates of every step and stage (check_needs); the cycles of depends_on."""
+    pos = {}                           # step -> (its run's place in the plan, its place in the run)
+    for i, r in enumerate(plan.runs_in_order()):
+        for j, s in enumerate(r.get('steps', [])):
+            if isinstance(s, str):
+                pos.setdefault(s, (i, j))
+    for sid, e in plan.steps.items():
+        if only and e.get('stage') not in only:
+            continue
+        where = f'steps/{e["_file"]}'
+        active = e.get('status') not in CLOSED
+        check_needs(plan, e, where, sid, active)
+        if not active:
+            continue
+        for d in str_list(e, 'depends_on'):
+            end, path = plan.resolve_dep(d)
+            if end is None:
+                why = 'names no replaced_by' if len(path) == 1 else \
+                    f'whose replacements lead nowhere ({" → ".join(path)})'
+                plan.err('E-DEP-DROPPED', where, f'depends on {d}, which is dropped and {why}', sid)
+            elif not plan.is_done(end) and sid in pos and end in pos and pos[end] > pos[sid]:
+                dep = d if end == d else f'{d} (dropped; its replacement {end})'
+                if pos[end][0] == pos[sid][0]:
+                    plan.err('E-DEP-ORDER', where, f'depends on {dep}, which comes later in run {run_of.get(end)}',
+                             sid)
+                else:
+                    plan.err('E-DEP-ORDER', where, f'depends on {dep}, which comes later: run {run_of.get(end)}, '
+                                                   f'after this step\'s run {run_of.get(sid)}', sid)
+    for st in plan.stages.values():
+        if not only or st.get('id') in only:
+            check_needs(plan, st, f'stages/{st["_file"]}', '', True)
+    for path in dependency_cycles(plan):
+        steps = [s for s in path[:-1] if s in plan.steps]
+        if steps and (not only or any(plan.steps[s].get('stage') in only for s in steps)):
+            plan.err('E-DEP-CYCLE', f'steps/{plan.steps[steps[0]]["_file"]}', f'depends on itself through a cycle: '
+                                                                              f'{" → ".join(path)}', steps[0])
+
+
 def cmd_check(plan, args):
     cfg = plan.cfg
     done_file = cfg.files['done']
     check_decisions(plan)
+    check_externals(plan)
     # the done file
     for sid, e in plan.done.items():
         if e.get('status', 'done') not in DONE_STATUS:
@@ -1058,8 +1351,6 @@ def cmd_check(plan, args):
         if r and r.get('stage') != e.get('stage'):
             plan.err('E-STAGE-MISMATCH', where, f'stage {e.get("stage")} but run {e.get("run")} belongs to '
                                                 f'{r.get("stage")}', sid)
-        if sid in plan.upstream(sid):
-            plan.err('E-DEP-CYCLE', where, 'depends on itself through a cycle', sid)
         used = set()
         for field, text in plan.step_texts(e):
             scan_text(plan, f'{where} ({field})' if field else where, text, used, sid)
@@ -1068,6 +1359,8 @@ def cmd_check(plan, args):
         if missing:
             plan.warn('W-DECISION-UNNAMED', where, f'the text names {", ".join(missing)}; add to front matter '
                                                    f'decisions', sid)
+    # dependencies, needs and gates: the readiness rules
+    check_schedule(plan, only, run_of)
     # the scanned files ([files] scan) and the section files
     reported = set()
     for pat in cfg.files['scan']:
@@ -1100,23 +1393,42 @@ def cmd_check(plan, args):
 
 # ---------------------------------------------------------------- queries
 
+def readiness_lines(plan, sid, indent, blockers=None):
+    """The lines ready and run print under a step: 'blocked by', 'notes' and 'gates', each a list joined by '; '."""
+    r = plan.readiness(sid)
+    out = []
+    for word, items in (('blocked by', r.blockers if blockers is None else blockers), ('notes', r.notes),
+                        ('gates', r.gates)):
+        if items:
+            out.append(f'{"":{indent}}{word}: ' + '; '.join(b.reason for b in items))
+    return out
+
+
 def cmd_ready(plan, args):
+    """The open steps without a blocker (READY), in plan order; --all adds the blocked ones. The step line keeps v0's
+    layout ('waits for' names the dependencies that block); the lines below it name every other blocker, the notes
+    and the gates."""
     shown = 0
     for sid in plan.ordered_step_ids():
         e = plan.steps.get(sid)
         if not e or e.get('status') != 'open':
             continue
-        blockers = [d for d in e.get('depends_on', []) if not plan.is_done(d)]
+        blockers = plan.blockers(sid)
         if blockers and not args.all:
             continue
         mark = 'READY  ' if not blockers else 'blocked'
         hours = e.get('hours', ['?', '?'])
         line = f'{mark} {sid:12} run {e.get("run")}  {e.get("title")}  ({hours[0]}-{hours[-1]} h)'
-        if blockers:
-            line += f'  waits for: {", ".join(blockers)}'
+        waits = [b.id for b in blockers if b.kind in ('dep', 'waits')]
+        if waits:
+            line += f'  waits for: {", ".join(waits)}'
         if e.get('needs'):
             line += f'  needs: {"; ".join(e["needs"])}'
         print(line)
+        plain = {f'dependency {d} is open' for d in waits} | {f'dependency {d} is in progress' for d in waits}
+        more = [b for b in blockers if b.reason not in plain]      # 'waits for' says all there is about these
+        for x in readiness_lines(plan, sid, 8, more):
+            print(x)
         shown += 1
     if not shown:
         print('nothing ready')
@@ -1146,6 +1458,11 @@ def cmd_brief(plan, args):
                                                for f, spec in cfg.fields.items() if spec['brief']))
     if e.get('needs'):
         print('Outside prerequisites: ' + '; '.join(e['needs']))
+    if e.get('status') not in CLOSED:
+        r = plan.readiness(args.step)
+        for label, items in (('Blocked by', r.blockers), ('Note', r.notes), ('Gate', r.gates)):
+            for b in items:
+                print(f'{label}: {b.reason}{plan.external_title(b)}')
     empty = cfg.brief_empty
     print('\n## Depends on')
     deps = e.get('depends_on', []) or []
@@ -1335,6 +1652,9 @@ def cmd_run(plan, args):
         lo, hi = lo + h[0], hi + h[1]
         extra = ''.join(f'  {f}: {e[f]}' for f in shown if e.get(f) and e.get(f) != 'none')
         print(f'  {s:12} {plan.status(s):11} {e.get("kind", ""):9} {h[0]}-{h[1]} h  {e.get("title", "")}{extra}')
+        if e and plan.status(s) not in CLOSED:
+            for x in readiness_lines(plan, s, 15):
+                print(x)
     print(f'  hours {lo:g}-{hi:g}')
     for i, lens in enumerate(r.get('review', []), 1):
         print(f'  review lens {i}: {lens}')
@@ -1483,7 +1803,7 @@ def parser():
     p.add_argument('--stage', action='append', help='only check the steps of this stage; repeatable')
     p.add_argument('--scan', nargs='*', help='more files to scan for decision mentions (e.g. a run script)')
     p = sub.add_parser('ready')
-    p.add_argument('--all', action='store_true', help='also list blocked open steps')
+    p.add_argument('--all', action='store_true', help='also list the blocked open steps, with their blockers')
     p = sub.add_parser('brief')
     p.add_argument('step')
     p = sub.add_parser('done')

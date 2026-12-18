@@ -1,0 +1,5 @@
+READY   T-4          run 1  Bell frame  (1.0-2.0 h)
+blocked T-2          run 2  Lamp on the mount  (1.0-2.0 h)  waits for: T-1
+        blocked by: dependency T-1 is dropped and names no replaced_by
+blocked T-5          run 2  Bell in the frame  (1.0-2.0 h)  waits for: T-4
+        blocked by: dependency T-3 is dropped; its replacement T-4 is open

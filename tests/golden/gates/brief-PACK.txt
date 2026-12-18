@@ -1,0 +1,27 @@
+# Brief for PACK: The package  (stage S2, run 3, package, status open)
+
+Hours: [1.0, 2.0]
+Blocked by: dependency T-2 is open
+Blocked by: dependency REV-1 is open
+Gate: checklist-signed of stage S2 is open: The package checklist answered, or the developer's word
+Gate: field-measure of stage S2 is open: The developer's go for the field measurement
+
+## Depends on
+- T-2 Three lantern models: open
+- REV-1 Run 2 review and fix: open
+
+## Decisions this step relies on (binding values)
+- none named
+
+## May change
+- src/lanterns/**
+
+## Tests
+- none listed
+
+## Stop rules
+- none
+
+## The step
+Builds the one package after the lanterns. Installing it waits for the checklist, measuring it for the
+developer's go: both are gates, listed here, and neither holds back the build.

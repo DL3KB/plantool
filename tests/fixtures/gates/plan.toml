@@ -1,0 +1,8 @@
+# plantool configuration of this fixture: gates that never block (three model approvals, two approvals before the
+# final package) and a review that proceeds past a waiting dependency. Read by plan.py v1 (see README.md).
+[ids]
+step = ['T-\d+', 'REV-\d+', 'PACK']
+
+[steps]
+kinds = ["build", "review", "package"]
+proceed_past_waits = ["review"]    # a waiting dependency is a note for a review, not a blocker

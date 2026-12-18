@@ -1,0 +1,7 @@
+READY   T-1          run 1  Lamp body  (1.0-2.0 h)
+blocked T-2          run 1  Lamp colour  (1.0-2.0 h)
+        blocked by: decision Q2 is open (since 2026-01-06)
+blocked T-3          run 1  Lamp wiring  (1.0-2.0 h)  needs: parts-delivery
+        blocked by: external parts-delivery is open
+blocked T-4          run 1  Lamp stand  (1.0-2.0 h)  needs: the stand drawings from the other team
+        blocked by: prerequisite „the stand drawings from the other team“ has no status

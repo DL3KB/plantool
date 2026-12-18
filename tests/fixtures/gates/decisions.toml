@@ -1,0 +1,13 @@
+[[decision]]
+id = "Q1"
+value = "b"
+status = "binding"
+meaning = "The lanterns are brass (b), not tin (a)."
+date = "2026-02-02"
+
+[[decision]]
+id = "Q2"
+value = "not answered yet"
+status = "open"
+meaning = "Asked: the blue lantern's glass is frosted (a) or clear (b)."
+date = "2026-02-03"
