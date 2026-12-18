@@ -353,13 +353,22 @@ class ExternalsAndNeeds(PlanTestCase):
             'E-EXTERNAL-ID': [self.GOOD.replace('id = "parts-delivery"', 'id = "parts delivery"'),
                               self.GOOD.replace('id = "parts-delivery"\n', '')],
             'W-EXTERNAL-KEY': [self.GOOD + 'owner = "me"\n', 'version = 1\n' + self.GOOD],
-            'E-TOML': [self.GOOD + 'title = = 3\n'],
         }
         for code, texts in cases.items():
             for text in texts:
                 with self.subTest(code=code, text=text):
                     found = [c for c, where, _ in check_codes(self.plan_with(text))[0] if where == 'externals.toml']
                     self.assertEqual(found, [code])
+
+    def test_a_malformed_externals_file_stops_with_its_place(self):
+        """PT-7: malformed TOML is no finding any more (it was E-TOML on externals.toml): every command stops with
+        one line '<file>:<line>:<col>: <message>' and exit 2."""
+        plan = self.plan_with(self.GOOD + 'title = = 3\n')
+        for args in (('check',), ('ready',)):
+            with self.subTest(args=args):
+                res = self.plan(plan, *args)
+                self.assertEqual((res.code, res.out), (2, ''), res.text)
+                self.assertRegex(res.err, r'\Aexternals\.toml:7:9: not valid TOML: \S[^\n]*\n\Z')
 
     def test_a_valid_entry_with_its_optional_keys_is_clean(self):
         text = self.GOOD + 'since = 2026-01-02\nmet_on = "2026-01-09"\nnote = "the supplier said Friday"\n'

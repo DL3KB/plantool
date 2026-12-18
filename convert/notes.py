@@ -14,7 +14,9 @@ A note belongs to the last owner above it: a step line ('- **<step id> ...', --s
 heading sets it back to 'global'. Notes are collected from the first line that starts with --from-heading (default:
 the top); owners and stages are tracked from the top. A note's id is '<owner>#<n>' (a heading owner that starts with
 a step id: that id).
-Options: --plan DIR (default: the working directory). Python 3.11+, standard library only.
+Options: --plan DIR (default: the working directory). Python 3.11+, standard library only. A file that is not valid
+UTF-8, JSON (notes.json) or TOML (a step's front matter) stops the command with one line '<file>:<line>:<col>:
+<message>' on stderr and exit 2; a file that cannot be read exits 2 too.
 """
 import sys
 
@@ -26,7 +28,7 @@ import argparse  # noqa: E402  (after the version gate on purpose)
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
-import tempfile  # noqa: E402
+import stat  # noqa: E402
 import tomllib  # noqa: E402
 
 NOTE_RE = re.compile(r'^(\s*)- (?:\*\*)?From\s+([^:]{1,80}?)(?:\*\*)?:')
@@ -37,25 +39,99 @@ OWNER_LINE = r'^- \*\*((?:Stage|Run) \S+ review)'
 STAGE_HEADING = r'^### Stage (\S+)'
 
 
-def write_atomic(path, text):
-    """Write text to path through a temporary file in the same folder and os.replace."""
-    folder = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(prefix='.notes-', suffix='.tmp', dir=folder)
+TOML_PLACE = re.compile(r'(.*) \(at (?:line (\d+), column (\d+)|end of document)\)', re.S)
+
+
+class Malformed(Exception):
+    """A file that cannot be read, or is not valid UTF-8, JSON or TOML: main() prints line on stderr, exit 2."""
+
+    def __init__(self, line):
+        super().__init__(line)
+        self.line = line
+
+
+def read_text(path, rel):
+    """A file's text (UTF-8); Malformed with the place of the first byte that is not UTF-8."""
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            f.write(text)
+        with open(path, 'rb') as f:
+            data = f.read()
+    except OSError as e:
+        raise Malformed(f'notes.py: {rel}: cannot read it ({e.strerror})') from None
+    try:
+        return data.decode('utf-8')
+    except UnicodeDecodeError as e:
+        start = data.rfind(b'\n', 0, e.start) + 1
+        line, col = data.count(b'\n', 0, e.start) + 1, len(data[start:e.start].decode()) + 1
+        raise Malformed(f'{rel}:{line}:{col}: not valid UTF-8 (byte 0x{data[e.start]:02x})') from None
+
+
+def parse_json(text, rel):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        raise Malformed(f'{rel}:{e.lineno}:{e.colno}: not valid JSON: {e.msg}') from None
+
+
+def parse_toml(text, rel, first_line=1):
+    """tomllib.loads(text), or Malformed with the line and column of the error (plan.py's parse_toml)."""
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        msg, line, col = getattr(e, 'msg', None), getattr(e, 'lineno', None), getattr(e, 'colno', None)   # 3.14+
+        m = TOML_PLACE.fullmatch(str(e))
+        if m and line is None:
+            if m.group(2):
+                line, col = int(m.group(2)), int(m.group(3))
+            else:
+                src = text.replace('\r\n', '\n')
+                line, col = src.count('\n') + 1, len(src) - src.rfind('\n')
+        if not isinstance(msg, str):
+            msg = m.group(1) if m else str(e)
+        raise Malformed(f'{rel}:{(line or 1) + first_line - 1}:{col or 1}: not valid TOML: {msg}') from None
+
+
+def write_text_atomic(path, text):
+    """Write text (UTF-8) to path through a temporary file in the same folder: written, flushed and fsynced, then
+    os.replace (plan.py's write_text_atomic). The new file keeps the old one's permissions."""
+    data = text.encode('utf-8')
+    folder, name = os.path.split(os.path.abspath(path))
+    while True:
+        tmp = os.path.join(folder, f'.{name}.{os.urandom(6).hex()}.tmp')
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            break
+        except FileExistsError:
+            continue
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode))
+        except FileNotFoundError:
+            pass
         os.replace(tmp, path)
     except BaseException:
-        if os.path.exists(tmp):
+        try:
             os.unlink(tmp)
+        except OSError:
+            pass
         raise
+    try:
+        dfd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
 
 
 def cmd_notes(args):
-    with open(args.old, encoding='utf-8') as f:
-        lines = f.read().splitlines()
+    lines = read_text(args.old, args.old).splitlines()
     start = 0
     if args.from_heading:
         for i, line in enumerate(lines):
@@ -107,7 +183,7 @@ def cmd_notes(args):
             continue
         i += 1
     dst = args.out or os.path.join(args.plan, 'notes.json')
-    write_atomic(dst, json.dumps(out, ensure_ascii=False, indent=1))
+    write_text_atomic(dst, json.dumps(out, ensure_ascii=False, indent=1))
     print(f'{len(out)} notes from line {start + 1} -> {dst}')
     for n in out:
         print(f'  {n["id"]:28} {n["stage"]:6} line {n["line"]:5} {n["source"]}')
@@ -115,37 +191,35 @@ def cmd_notes(args):
 
 
 def load(plan):
-    """(notes, dropped, steps, errors) of a plan folder: notes.json, the dropped*.md files and the step files."""
+    """(notes, dropped, steps, errors) of a plan folder: notes.json, the dropped*.md files and the step files.
+    Malformed for the first file that is not valid UTF-8, JSON or TOML, and for a notes.json that is not an array of
+    notes (objects with an id, a source and a line)."""
     errors, notes, dropped, steps = [], [], {}, {}
     nj = os.path.join(plan, 'notes.json')
     if os.path.exists(nj):
-        with open(nj, encoding='utf-8') as f:
-            notes = json.load(f)
+        notes = parse_json(read_text(nj, 'notes.json'), 'notes.json')
+        if not isinstance(notes, list) or not all(isinstance(n, dict) and isinstance(n.get('id'), str)
+                                                  and 'source' in n and 'line' in n for n in notes):
+            raise Malformed('notes.json:1:1: not an array of notes (objects with an id, a source and a line)')
     st = os.path.join(plan, 'steps')
     for fn in sorted(os.listdir(st)) if os.path.isdir(st) else []:
         if not fn.endswith('.md'):
             continue
-        with open(os.path.join(st, fn), encoding='utf-8') as f:
-            m = FM_RE.match(f.read())
+        m = FM_RE.match(read_text(os.path.join(st, fn), f'steps/{fn}'))
         if not m:
             errors.append(f'steps/{fn}: no +++ front matter at the top')
             continue
-        try:
-            fm = tomllib.loads(m.group(1))
-        except tomllib.TOMLDecodeError as e:
-            errors.append(f'steps/{fn}: front matter TOML error: {e}')
-            continue
+        fm = parse_toml(m.group(1), f'steps/{fn}', 2)
         steps[fm.get('id')] = dict(fm, _file=fn)
     for fn in sorted(os.listdir(plan)) if os.path.isdir(plan) else []:
         if not (fn.startswith('dropped') and fn.endswith('.md')):
             continue
-        with open(os.path.join(plan, fn), encoding='utf-8') as f:
-            for line in f:
-                m = DROPPED_RE.match(line.strip())
-                if m:
-                    if m.group(1) in dropped:
-                        errors.append(f'{fn}: note {m.group(1)} dropped twice')
-                    dropped[m.group(1)] = m.group(2)
+        for line in read_text(os.path.join(plan, fn), fn).splitlines():
+            m = DROPPED_RE.match(line.strip())
+            if m:
+                if m.group(1) in dropped:
+                    errors.append(f'{fn}: note {m.group(1)} dropped twice')
+                dropped[m.group(1)] = m.group(2)
     return notes, dropped, steps, errors
 
 
@@ -197,7 +271,11 @@ def main(argv=None):
     p.add_argument('--field', default='merged_notes', help='the step field that lists merged notes '
                                                            '(default: %(default)s)')
     args = ap.parse_args(argv)
-    return cmd_notes(args) if args.cmd == 'notes' else cmd_check(args)
+    try:
+        return cmd_notes(args) if args.cmd == 'notes' else cmd_check(args)
+    except Malformed as e:
+        print(e.line, file=sys.stderr)
+        return 2
 
 
 if __name__ == '__main__':

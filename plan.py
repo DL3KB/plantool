@@ -9,17 +9,18 @@ Commands (python3 -I plan.py <command> -h for details):
   check [--stage S] [--scan FILE ...]   validate everything; exit 1 on errors
   ready [--all]                         open steps without a blocker, in run order; --all adds the blocked ones
   brief <step>                          what a build agent reads: the step, its decisions' binding values, its sections
-  done <step> <sha>                     mark a step done (front matter + change log)
+  done <step> <sha> [--force REASON]    mark a step done (front matter + change log); the same sha again: no-op
   who <path>                            steps whose may_change matches a repository path (git's glob rules)
   affects <id>                          steps that use a decision or a numbered section, or depend on a step
   deps <step>                           upstream and downstream steps
   run <n>                               the steps of a run in order
   graph [--out DIR]                     graph.json + graph.md (Mermaid per stage, indexes, hours)
-  snapshot <label>                      copy the plan into .history/ before edits
+  snapshot <label>                      copy the plan into .history/ before edits (a unique name)
 The plan folder: --plan DIR, else $PLAN_DIR, else the nearest folder upwards from the working directory that holds a
 plan.toml, else ../plan next to this file. The configuration: --config FILE, else $PLAN_CONFIG, else
 <plan folder>/plan.toml.
-Exit codes: 0 ok; 1 findings; 2 usage or configuration error; 3 refused state change; 4 environment.
+Exit codes: 0 ok; 1 findings; 2 usage or configuration error, or a malformed file ('<file>:<line>:<col>: <message>'
+on stderr); 3 refused state change; 4 environment. Every write is atomic; read commands write nothing.
 """
 import sys
 
@@ -33,12 +34,15 @@ if sys.version_info < (3, 11):
 import argparse  # noqa: E402  (after the version gate on purpose)
 import copy  # noqa: E402
 import datetime  # noqa: E402
+import errno  # noqa: E402
 import glob  # noqa: E402
 import graphlib  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import stat  # noqa: E402
+import tempfile  # noqa: E402
 import tomllib  # noqa: E402
 from typing import NamedTuple  # noqa: E402
 
@@ -91,11 +95,134 @@ def exit_code(findings, strict=False):
 
 
 class Fatal(Exception):
-    """Stops a command: main() prints msg on stderr and exits with code (EXIT_USAGE, EXIT_REFUSED or EXIT_ENV)."""
+    """Stops a command: main() prints 'plan.py: <msg>' (with plain: msg as it is) on stderr and exits with code
+    (EXIT_USAGE, EXIT_REFUSED or EXIT_ENV)."""
 
-    def __init__(self, code, msg):
+    def __init__(self, code, msg, plain=False):
         super().__init__(msg)
-        self.code, self.msg = code, msg
+        self.code, self.msg, self.plain = code, msg, plain
+
+
+# ---------------------------------------------------------------- files: reading, malformed files, safe writes
+#
+# Every file the tool reads is decoded and parsed here. A file that is not valid UTF-8, TOML (a TOML file or a step's
+# front matter) or JSON stops the command with one line per such file on stderr, '<file>:<line>:<col>: <message>',
+# and exit 2 (Malformed). Every file the tool writes goes through write_text_atomic: a temporary file in the same
+# folder, flushed and fsynced, then os.replace, so a reader, or a crash, sees the old file or the new one and never a
+# part. There is no plan-wide lock: one writer at a time. Read commands write nothing.
+
+
+class Malformed(Fatal):
+    """A file that is not valid UTF-8, TOML or JSON: '<file>:<line>:<col>: <message>' (line and column from 1; the
+    file plan-relative, or as the command line named it), exit 2."""
+
+    def __init__(self, rel, line, col, msg):
+        super().__init__(EXIT_USAGE, f'{rel}:{line}:{col}: {msg}', plain=True)
+
+
+TOML_PLACE = re.compile(r'(.*) \(at (?:line (\d+), column (\d+)|end of document)\)', re.S)
+
+
+def decode_text(data, rel):
+    """The text of a file's bytes; Malformed at the first byte that is not UTF-8."""
+    try:
+        return data.decode('utf-8')
+    except UnicodeDecodeError as e:
+        start = data.rfind(b'\n', 0, e.start) + 1
+        col = len(data[start:e.start].decode('utf-8')) + 1
+        raise Malformed(rel, data.count(b'\n', 0, e.start) + 1, col,
+                        f'not valid UTF-8 (byte 0x{data[e.start]:02x})') from None
+
+
+def read_text(path, rel=None):
+    """A file's text: Malformed when it is not UTF-8, Fatal (exit 2) when it cannot be read; rel names it in messages
+    (default: path)."""
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+    except OSError as e:
+        raise Fatal(EXIT_USAGE, f'{rel or path}: cannot read it ({e.strerror})') from None
+    return decode_text(data, rel or path)
+
+
+def parse_toml(text, rel, first_line=1):
+    """tomllib.loads(text), or Malformed with the line and column of the error. first_line: the file's line on which
+    text starts (a step's front matter starts on line 2)."""
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        msg, line, col = getattr(e, 'msg', None), getattr(e, 'lineno', None), getattr(e, 'colno', None)   # 3.14+
+        m = TOML_PLACE.fullmatch(str(e))
+        if m and line is None:
+            if m.group(2):
+                line, col = int(m.group(2)), int(m.group(3))
+            else:                      # at the end of the document
+                src = text.replace('\r\n', '\n')
+                line, col = src.count('\n') + 1, len(src) - src.rfind('\n')
+        if not isinstance(msg, str):
+            msg = m.group(1) if m else str(e)
+        raise Malformed(rel, (line or 1) + first_line - 1, col or 1, f'not valid TOML: {msg}') from None
+
+
+def parse_json(text, rel, lines=False):
+    """json.loads(text); with lines, the values of a JSON Lines text (one per line; blank lines are skipped). Malformed
+    with the line and column of the error."""
+    if not lines:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as e:
+            raise Malformed(rel, e.lineno, e.colno, f'not valid JSON: {e.msg}') from None
+    out = []
+    for n, line in enumerate(text.split('\n'), 1):
+        if line.strip():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                raise Malformed(rel, n, e.colno, f'not valid JSON: {e.msg}') from None
+    return out
+
+
+def write_text_atomic(path, text):
+    """Write text (UTF-8) to path through a temporary file in the same folder ('.<name>.<random>.tmp', which no
+    plan file pattern matches): written, flushed and fsynced, then os.replace over path, and the folder fsynced where
+    the system allows it. A reader, or a crash, sees the old file or the new one, never a part. The new file keeps the
+    old one's permissions (a new file gets the usual ones). On an error the temporary file goes and the old file
+    stays."""
+    data = text.encode('utf-8')
+    folder, name = os.path.split(os.path.abspath(path))
+    while True:
+        tmp = os.path.join(folder, f'.{name}.{os.urandom(6).hex()}.tmp')
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            break
+        except FileExistsError:
+            continue
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode))
+        except FileNotFoundError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dfd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
 
 
 # ---------------------------------------------------------------- configuration: plan.toml
@@ -336,14 +463,7 @@ def load_config(flag, plan_dir):
         if not os.path.isfile(path):
             raise Fatal(EXIT_USAGE, f'{plan_dir}: no plan.toml (the minimal one is two lines: [ids] and '
                                     f"step = ['<id pattern>']; see README.md)")
-    try:
-        with open(path, 'rb') as f:
-            data = tomllib.load(f)
-    except OSError as e:
-        raise Fatal(EXIT_USAGE, f'{name}: cannot read it ({e.strerror})') from None
-    except tomllib.TOMLDecodeError as e:
-        raise Fatal(EXIT_USAGE, f'{name}: not valid TOML: {e}') from None
-    return Config(data, name)
+    return Config(parse_toml(read_text(path, name), name), name)
 
 
 # ---------------------------------------------------------------- decisions: values and the mention grammar
@@ -841,7 +961,10 @@ class Plan:
         self.suppressions = 0          # ignore directives in the texts check read
         self._values, self._names_rx = {}, None
         self._ids, self._readiness = None, {}
+        self._malformed = []           # the Malformed lines of the files that do not parse
         self._load()
+        if self._malformed:
+            raise Fatal(EXIT_USAGE, '\n'.join(self._malformed), plain=True)
 
     def err(self, code, where, msg, step=''):
         self.findings.append(error(code, where, msg, step))
@@ -852,24 +975,45 @@ class Plan:
     def path(self, *p):
         return os.path.join(self.root, *p)
 
-    def _toml(self, path):
+    def _text(self, rel):
+        """A plan file's text, or None when it is missing or malformed (not UTF-8: kept for the end of loading, which
+        stops the command with one line per malformed file)."""
+        p = self.path(rel)
+        if not os.path.isfile(p):
+            return None
         try:
-            with open(path, 'rb') as f:
-                return tomllib.load(f)
-        except FileNotFoundError:
+            return read_text(p, rel)
+        except Malformed as e:
+            self._malformed.append(e.msg)
             return None
-        except tomllib.TOMLDecodeError as e:
-            self.err('E-TOML', os.path.relpath(path, self.root), f'TOML error: {e}')
+
+    def _toml(self, rel):
+        """A plan file's TOML as a dict, or None when it is missing or malformed (see _text)."""
+        text = self._text(rel)
+        if text is None:
             return None
+        try:
+            return parse_toml(text, rel)
+        except Malformed as e:
+            self._malformed.append(e.msg)
+            return None
+
+    def _tables(self, data, key, rel, code):
+        """data[key] when it is an array of tables ([[key]] entries), else [] and an error with code."""
+        entries = data.get(key, [])
+        if isinstance(entries, list) and all(isinstance(e, dict) for e in entries):
+            return entries
+        self.err(code, rel, f'{key} must be an array of tables: [[{key}]]')
+        return []
 
     def _load_decisions(self):
         """decisions.toml. An alias that equals a decision id, or that two decisions claim, is an error here and
         resolves to nothing (bad_names): check reports it, and brief stops for a step that names it."""
-        d = self._toml(self.path('decisions.toml')) or {}
+        d = self._toml('decisions.toml') or {}
         owners = {}                    # alias -> the decisions that list it, in file order
-        for e in d.get('decision', []):
+        for e in self._tables(d, 'decision', 'decisions.toml', 'E-DECISION-FIELD'):
             i = e.get('id')
-            if not i:
+            if not isinstance(i, str) or not i:
                 self.err('E-DECISION-ID', 'decisions.toml', f'an entry without id: {e}')
                 continue
             if i in self.decisions:
@@ -895,7 +1039,7 @@ class Plan:
     def _load_externals(self):
         """externals.toml (optional): [[external]] entries, each with an id of one word (no spaces). check_externals
         checks their other fields."""
-        x = self._toml(self.path(EXTERNALS_FILE)) or {}
+        x = self._toml(EXTERNALS_FILE) or {}
         entries = x.get('external', [])
         if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
             self.err('E-EXTERNAL-FIELD', EXTERNALS_FILE, 'external must be an array of tables: [[external]]')
@@ -916,59 +1060,67 @@ class Plan:
         self._load_decisions()
         self._load_externals()
         done_file = self.cfg.files['done']
-        dn = self._toml(self.path(done_file)) or {}
-        for e in dn.get('step', []):
-            if e.get('id'):
+        dn = self._toml(done_file) or {}
+        for e in self._tables(dn, 'step', done_file, 'E-DONE-FIELD'):
+            if isinstance(e.get('id'), str) and e['id']:
                 if e['id'] in self.done:
                     self.err('E-DONE-DUP', done_file, f'duplicate id {e["id"]}', e['id'])
                 self.done[e['id']] = e
+            elif 'id' in e:
+                self.err('E-DONE-FIELD', done_file, f'an entry whose id is no step id (a string): {e}')
         sd = self.path('stages')
         if os.path.isdir(sd):
             for fn in sorted(os.listdir(sd)):
                 if not fn.endswith('.toml'):
                     continue
-                t = self._toml(os.path.join(sd, fn)) or {}
+                rel = f'stages/{fn}'
+                t = self._toml(rel) or {}
                 if 'order' in t:
-                    self.order = t['order']
-                for s in t.get('stage', []):
+                    if is_type('list[str]', t['order']):
+                        self.order = t['order']
+                    else:
+                        self.err('E-STAGE-FIELD', rel, 'order must be a list of stage ids')
+                for s in self._tables(t, 'stage', rel, 'E-STAGE-FIELD'):
                     if s.get('id') in self.stages:
-                        self.err('E-STAGE-DUP', f'stages/{fn}', f'duplicate stage {s.get("id")}')
+                        self.err('E-STAGE-DUP', rel, f'duplicate stage {s.get("id")}')
                     self.stages[s.get('id')] = dict(s, _file=fn)
-                for r in t.get('run', []):
+                for r in self._tables(t, 'run', rel, 'E-STAGE-FIELD'):
                     if r.get('id') in self.runs:
-                        self.err('E-RUN-DUP', f'stages/{fn}', f'duplicate run {r.get("id")}')
+                        self.err('E-RUN-DUP', rel, f'duplicate run {r.get("id")}')
                     self.runs[r.get('id')] = dict(r, _file=fn)
         st = self.path('steps')
         if os.path.isdir(st):
             for fn in sorted(os.listdir(st)):
                 if not fn.endswith('.md'):
                     continue
-                with open(os.path.join(st, fn), encoding='utf-8') as f:
-                    text = f.read()
+                rel = f'steps/{fn}'
+                text = self._text(rel)
+                if text is None:
+                    continue
                 m = FM_RE.match(text)
                 if not m:
-                    self.err('E-FRONT-MATTER', f'steps/{fn}', 'no +++ front matter at the top')
+                    self.err('E-FRONT-MATTER', rel, 'no +++ front matter at the top')
                     continue
                 try:
-                    fm = tomllib.loads(m.group(1))
-                except tomllib.TOMLDecodeError as e:
-                    self.err('E-TOML', f'steps/{fn}', f'front matter TOML error: {e}')
+                    fm = parse_toml(m.group(1), rel, 2)
+                except Malformed as e:
+                    self._malformed.append(e.msg)
                     continue
                 fm['_file'] = fn
                 fm['_body'] = m.group(2)
                 sid = fm.get('id')
                 if sid != fn[:-3]:
-                    self.err('E-STEP-ID', f'steps/{fn}', f'id {sid!r} does not match the file name')
+                    self.err('E-STEP-ID', rel, f'id {sid!r} does not match the file name')
+                    if not isinstance(sid, str) or not sid:
+                        sid = fn[:-3]          # no usable id: the step goes by its file name
                 if sid in self.steps:
-                    self.err('E-STEP-DUP', f'steps/{fn}', f'duplicate id {sid}')
+                    self.err('E-STEP-DUP', rel, f'duplicate id {sid}')
                 self.steps[sid] = fm
         for sec in self.cfg.sections:
             texts = self.sections[sec['id']] = {}
-            p = self.path(sec['file'])
-            if not os.path.isfile(p):
+            text = self._text(sec['file'])
+            if text is None:
                 continue
-            with open(p, encoding='utf-8') as f:
-                text = f.read()
             heads = list(sec['heading_rx'].finditer(text))
             for i, h in enumerate(heads):
                 end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
@@ -1323,11 +1475,6 @@ def scan_text(plan, where, text, used=None, step=''):
                                                     f'{cfg.files["done"]}', step)
 
 
-def read_text(path):
-    with open(path, encoding='utf-8') as f:
-        return f.read()
-
-
 def check_decisions(plan):
     """decisions.toml: the fields, the status names ([decisions] status), who decided, and the supersession chains:
     each ends in a decision in force, without a loop."""
@@ -1571,9 +1718,9 @@ def cmd_check(plan, args):
         if any(c in pat for c in '*?['):
             for rel in sorted(glob.glob(pat, root_dir=plan.root)):
                 if os.path.isfile(plan.path(rel)):
-                    scan_text(plan, rel, read_text(plan.path(rel)))
+                    scan_text(plan, rel, read_text(plan.path(rel), rel))
         elif os.path.isfile(plan.path(pat)):
-            scan_text(plan, pat, read_text(plan.path(pat)))
+            scan_text(plan, pat, read_text(plan.path(pat), pat))
         elif not only:
             plan.warn('W-FILE-MISSING', pat, 'missing (named in [files] scan)')
             reported.add(pat)
@@ -1710,43 +1857,6 @@ def cmd_brief(plan, args):
     if down:
         print('\n## Later steps that depend on this one (edit their text directly if your work changes what they need)')
         print(', '.join(down))
-    return 0
-
-
-def set_front_field(text, field, value):
-    pat = re.compile(r'^(' + re.escape(field) + r'\s*=\s*)("[^"\n]*")', re.M)
-    m = FM_RE.match(text)
-    fm = m.group(1)
-    if not pat.search(fm):
-        fm += f'\n{field} = "{value}"'
-    else:
-        fm = pat.sub(lambda mm: mm.group(1) + json.dumps(value, ensure_ascii=False), fm, count=1)
-    return '+++\n' + fm + '\n+++\n' + m.group(2)
-
-
-def append_change_log(text, line):
-    if '\n## Change log' not in text:
-        text = text.rstrip('\n') + '\n\n## Change log\n'
-    return text.rstrip('\n') + '\n' + line + '\n'
-
-
-def cmd_done(plan, args):
-    e = plan.steps.get(args.step)
-    if not e:
-        print(f'no step file for {args.step}', file=sys.stderr)
-        return 1
-    if not re.match(r'^[0-9a-f]{7,40}$|^none$', args.sha):
-        print('sha must be a commit sha or "none"', file=sys.stderr)
-        return 1
-    p = plan.path('steps', e['_file'])
-    text = read_text(p)
-    text = set_front_field(text, 'status', 'done')
-    text = set_front_field(text, 'commit', args.sha)
-    today = datetime.date.today().isoformat()
-    text = append_change_log(text, f'- {today}: done at {args.sha}' + (f' ({args.note})' if args.note else ''))
-    with open(p, 'w', encoding='utf-8') as f:
-        f.write(text)
-    print(f'{args.step}: done at {args.sha}')
     return 0
 
 
@@ -1888,8 +1998,8 @@ def cmd_graph(plan, args):
         for n, text in plan.sections[sec['id']].items():
             nodes.append({'id': f'{sec["prefix"]}{n}', 'type': sec['id'],
                           'title': text.split('\n')[0].lstrip('#').strip()})
-    with open(os.path.join(out, 'graph.json'), 'w', encoding='utf-8') as f:
-        json.dump({'nodes': nodes, 'edges': edges}, f, ensure_ascii=False, indent=1)
+    write_text_atomic(os.path.join(out, 'graph.json'),
+                      json.dumps({'nodes': nodes, 'edges': edges}, ensure_ascii=False, indent=1))
     name = cfg.project['name']
     md = [f'# Plan graph{": " + name if name else ""} (generated by plan.py graph; do not edit)', '']
     md.append('Order: ' + ' → '.join(plan.order))
@@ -1963,18 +2073,326 @@ def cmd_graph(plan, args):
             md.append(f'- run {r["id"]} ({r.get("stage")}): {lo:g}-{hi:g} h')
             tot_lo, tot_hi = tot_lo + lo, tot_hi + hi
     md.append(f'- total: {tot_lo:g}-{tot_hi:g} h')
-    with open(os.path.join(out, 'graph.md'), 'w', encoding='utf-8') as f:
-        f.write('\n'.join(md) + '\n')
+    write_text_atomic(os.path.join(out, 'graph.md'), '\n'.join(md) + '\n')
     print(f'wrote {out}/graph.json ({len(nodes)} nodes, {len(edges)} edges) and graph.md')
     return 0
 
 
+# ---------------------------------------------------------------- state changes: front-matter edits, done, snapshot
+#
+# tomllib reads TOML but cannot write it, and a step file is text that people edit: a front-matter edit replaces only
+# the values of the keys it sets, where they stand, and keeps every other byte. Values are written by toml_value,
+# strings by toml_string, which escapes every control character (json.dumps leaves U+007F raw, which TOML rejects).
+# The edited front matter is parsed again and compared with the old one: unless exactly the intended keys changed, to
+# exactly the intended values, nothing is written and the command exits 3. A command writes each file once, whole,
+# with write_text_atomic.
+
+TOML_ESCAPES = {'"': '\\"', '\\': '\\\\', '\b': '\\b', '\t': '\\t', '\n': '\\n', '\f': '\\f', '\r': '\\r'}
+TOML_UNSAFE = re.compile(r'["\\\x00-\x1f\x7f]')
+SURROGATE = re.compile(r'[\ud800-\udfff]')
+TOML_BARE_KEY = re.compile(r'[A-Za-z0-9_-]+')
+TOML_LITERAL = re.compile(r"[^'\x00-\x08\x0a-\x1f\x7f\ud800-\udfff]*")      # what a 'literal string' can hold
+TOML_SCALAR = re.compile(r'\d{4}-\d\d-\d\d[Tt ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:[Zz]|[+-]\d\d:\d\d)?|[^\s,\]}#]+')
+LINE_BREAKS = re.compile('\\s*[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]+\\s*')
+MISSING = object()
+
+
+def toml_string(s):
+    """s as a TOML basic string: the quote, the backslash and the control characters U+0000-U+001F and U+007F
+    escaped, everything else as it is. ValueError for a lone surrogate (bytes that were not UTF-8), which no TOML
+    string can hold."""
+    if SURROGATE.search(s):
+        raise ValueError(f'{s!r} holds bytes that are not UTF-8')
+    return '"' + TOML_UNSAFE.sub(lambda m: TOML_ESCAPES.get(m.group(), '\\u%04X' % ord(m.group())), s) + '"'
+
+
+def toml_key(k):
+    return k if TOML_BARE_KEY.fullmatch(k) else toml_string(k)
+
+
+def toml_value(v):
+    """The TOML text of a str, bool, int, float, list or dict (an inline table)."""
+    if isinstance(v, str):
+        return toml_string(v)
+    if isinstance(v, bool):
+        return 'true' if v else 'false'
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, (list, tuple)):
+        return '[' + ', '.join(toml_value(x) for x in v) + ']'
+    if isinstance(v, dict):
+        return '{ ' + ', '.join(f'{toml_key(k)} = {toml_value(x)}' for k, x in v.items()) + ' }' if v else '{}'
+    raise TypeError(f'no TOML value for {v!r}')
+
+
+def toml_value_as(old, v):
+    """toml_value(v) to replace the value text old: a string that a 'literal string' can hold stays one when old was
+    one, so an edit keeps the file's quoting."""
+    if isinstance(v, str) and old[:1] == "'" and old[:3] != "'''" and TOML_LITERAL.fullmatch(v):
+        return "'" + v + "'"
+    return toml_value(v)
+
+
+def _toml_blank(s, i, lines=False):
+    """i moved past blanks (with lines: also past line breaks and comments)."""
+    while i < len(s):
+        if s[i] in ' \t' or (lines and s[i] in '\r\n'):
+            i += 1
+        elif lines and s[i] == '#':
+            j = s.find('\n', i)
+            i = len(s) if j < 0 else j
+        else:
+            break
+    return i
+
+
+def _toml_string_end(s, i):
+    """The end of the string at s[i], in any of TOML's four forms: "basic", 'literal', \"\"\"multi-line basic\"\"\"
+    and '''multi-line literal'''."""
+    q = s[i]
+    if s.startswith(q * 3, i):
+        j = i + 3
+        while True:
+            k = s.find(q * 3, j)
+            if k < 0:
+                raise ValueError('a multi-line string does not end')
+            b = k
+            while q == '"' and b > j and s[b - 1] == '\\':
+                b -= 1
+            if (k - b) % 2:                # an escaped quote
+                j = k + 1
+                continue
+            end = k + 3
+            while end < len(s) and s[end] == q and end - k < 5:
+                end += 1                   # one or two quotes right before the closing ones belong to the string
+            return end
+    j = i + 1
+    while j < len(s) and s[j] not in '\r\n':
+        if s[j] == q:
+            return j + 1
+        j += 2 if q == '"' and s[j] == '\\' else 1
+    raise ValueError('a string does not end on its line')
+
+
+def _toml_key(s, i):
+    """The key at s[i] (bare, quoted or dotted) as a tuple of its parts, and the index after it and its blanks."""
+    parts = []
+    while True:
+        i = _toml_blank(s, i)
+        if i < len(s) and s[i] in '"\'':
+            end = _toml_string_end(s, i)
+            parts.append(tomllib.loads('k = ' + s[i:end])['k'])
+        else:
+            m = TOML_BARE_KEY.match(s, i)
+            if not m:
+                raise ValueError('a key is missing')
+            parts.append(m.group())
+            end = m.end()
+        i = _toml_blank(s, end)
+        if i >= len(s) or s[i] != '.':
+            return tuple(parts), i
+        i += 1
+
+
+def _toml_value_end(s, i):
+    """The end of the value at s[i]: a string, an array or an inline table (both may span lines), or a number,
+    boolean or date."""
+    if i >= len(s):
+        raise ValueError('a value is missing')
+    c = s[i]
+    if c in '"\'':
+        return _toml_string_end(s, i)
+    if c in '[{':
+        close = ']' if c == '[' else '}'
+        i = _toml_blank(s, i + 1, True)
+        while i < len(s) and s[i] != close:
+            if c == '{':
+                i = _toml_key(s, i)[1]
+                if i >= len(s) or s[i] != '=':
+                    raise ValueError('= is missing in an inline table')
+                i = _toml_blank(s, i + 1, True)
+            i = _toml_blank(s, _toml_value_end(s, i), True)
+            if i < len(s) and s[i] == ',':
+                i = _toml_blank(s, i + 1, True)
+            elif i < len(s) and s[i] != close:
+                raise ValueError(f'„,“ or „{close}“ is missing')
+        if i >= len(s):
+            raise ValueError(f'„{close}“ is missing')
+        return i + 1
+    m = TOML_SCALAR.match(s, i)
+    if not m:
+        raise ValueError('a value is missing')
+    return m.end()
+
+
+def toml_top_level(s):
+    """The key/value pairs of a TOML text's top level (the part before its first table header): {key: (start, end)
+    of its value} for each key that is not dotted, and the index where the top level ends (the start of the first
+    header's line, else len(s)). ValueError when the text does not read so."""
+    pairs, i = {}, 0
+    while True:
+        i = _toml_blank(s, i, True)
+        if i >= len(s):
+            return pairs, len(s)
+        if s[i] == '[':
+            return pairs, s.rfind('\n', 0, i) + 1
+        key, i = _toml_key(s, i)
+        if i >= len(s) or s[i] != '=':
+            raise ValueError('= is missing after a key')
+        start = _toml_blank(s, i + 1)
+        end = _toml_value_end(s, start)
+        i = _toml_blank(s, end)
+        if i < len(s) and s[i] == '#':
+            j = s.find('\n', i)
+            i = len(s) if j < 0 else j
+        if i < len(s) and s[i] not in '\r\n':
+            raise ValueError('more text after a value')
+        if len(key) == 1:
+            pairs[key[0]] = (start, end)
+
+
+def edit_front_matter(text, changes, rel):
+    """text (a step file) with the top-level front-matter keys of changes ({key: value}) set to their values, every
+    other byte kept: a key's value is replaced where it stands, whatever its form (a string in any of TOML's four
+    forms, an array over several lines, ...), and a missing key gets a line of its own at the end of the top level
+    (before the first table). The new front matter is parsed again: unless exactly the keys of changes changed, to
+    exactly their values, Fatal (exit 3) and nothing is written. Returns the new text."""
+    m = FM_RE.match(text)
+    if not m:
+        raise Fatal(EXIT_REFUSED, f'{rel}: no +++ front matter at the top; nothing was written')
+    fm = m.group(1)
+    old = parse_toml(fm, rel, 2)
+    try:
+        pairs, end = toml_top_level(fm)
+        new = fm
+        added = [f'{toml_key(k)} = {toml_value(v)}' for k, v in changes.items() if k not in pairs]
+        if added and end < len(fm):
+            new = new[:end] + ''.join(a + '\n' for a in added) + new[end:]
+        elif added:
+            new += ('\n' if new and not new.endswith('\n') else '') + '\n'.join(added)
+        for k in sorted((k for k in changes if k in pairs), key=lambda k: -pairs[k][0]):
+            start, stop = pairs[k]
+            new = new[:start] + toml_value_as(new[start:stop], changes[k]) + new[stop:]
+        got = tomllib.loads(new)
+    except ValueError as e:            # TOMLDecodeError is a ValueError
+        raise Fatal(EXIT_REFUSED, f'{rel}: the front matter cannot be edited safely ({e}); nothing was written') \
+            from None
+    want = dict(old, **changes)
+    diff = sorted(k for k in set(got) | set(want) if got.get(k, MISSING) != want.get(k, MISSING))
+    if diff:
+        raise Fatal(EXIT_REFUSED, f'{rel}: the edit would change {", ".join(diff)} instead of exactly '
+                                  f'{", ".join(changes)}; nothing was written')
+    return text[:m.start(1)] + new + text[m.end(1):]
+
+
+def append_change_log(text, line):
+    """text with line at the end of its '## Change log' section (v0's layout: the section is added at the end of
+    the file when there is none)."""
+    if '\n## Change log' not in text:
+        text = text.rstrip('\n') + '\n\n## Change log\n'
+    return text.rstrip('\n') + '\n' + line + '\n'
+
+
+SHA_ARG = re.compile(r'[0-9a-f]{7,64}')
+
+
+def same_commit(a, b):
+    """Two recorded commits are the same: equal, or two shas of which one abbreviates the other."""
+    return a == b or (bool(SHA_ARG.fullmatch(a) and SHA_ARG.fullmatch(b)) and (a.startswith(b) or b.startswith(a)))
+
+
+def cli_text(s, what):
+    """A free-text argument as it goes into a plan file: on one line (line breaks become spaces); None stays None.
+    Fatal (exit 2) when it holds bytes that are not UTF-8."""
+    if s is None:
+        return None
+    if SURROGATE.search(s):
+        raise Fatal(EXIT_USAGE, f'{what}: the text holds bytes that are not UTF-8')
+    return LINE_BREAKS.sub(' ', s).strip()
+
+
+def done_refusals(plan, sid, fm, sha):
+    """Why done does not record sha for a step, as error Finding records: the step is done at another commit
+    (E-DONE-CONFLICT), or it is dropped (E-DONE-DROPPED). fm: its front matter as it is now. The one place for the
+    reasons to refuse: verify's (PT-10) go here too."""
+    rel = f'steps/{plan.steps[sid]["_file"]}'
+    old, status = fm.get('commit'), fm.get('status')
+    out = []
+    if status == 'done' and isinstance(old, str) and old and not same_commit(old, sha):
+        out.append(error('E-DONE-CONFLICT', rel, f'{sid} is done at {old} already; {sha} is another commit', sid))
+    elif status == 'dropped':
+        out.append(error('E-DONE-DROPPED', rel, f'{sid} is dropped', sid))
+    return out
+
+
+def cmd_done(plan, args):
+    """Mark a step done at a commit (or 'none'): status and commit in its front matter (edit_front_matter) and a line
+    in its change log, written at once (write_text_atomic). The same commit again changes nothing (exit 0). When
+    done_refusals names a reason, nothing is written (exit 3) unless --force REASON records the step anyway, with the
+    reason and the refusals in the change-log line."""
+    sid, sha = args.step, args.sha
+    e = plan.steps.get(sid)
+    if e is None:
+        raise Fatal(EXIT_USAGE, f'done {sid}: no step file for {sid}')
+    if sha != 'none' and not SHA_ARG.fullmatch(sha):
+        raise Fatal(EXIT_USAGE, f'done {sid}: {sha!r} is neither a commit sha (7 to 64 hex digits, lower case) nor '
+                                f'"none"')
+    note, reason = cli_text(args.note, '--note'), cli_text(args.force, '--force')
+    if reason == '':
+        raise Fatal(EXIT_USAGE, f'done {sid}: --force needs a reason')
+    rel = f'steps/{e["_file"]}'
+    path = plan.path('steps', e['_file'])
+    text = read_text(path, rel)        # the file as it is now
+    m = FM_RE.match(text)
+    fm = parse_toml(m.group(1), rel, 2) if m else {}
+    old = fm.get('commit')
+    if fm.get('status') == 'done' and isinstance(old, str) and old and same_commit(old, sha):
+        print(f'{sid}: done at {old} already; nothing changed')
+        return EXIT_OK
+    refusals = done_refusals(plan, sid, fm, sha)
+    if refusals and reason is None:
+        for f in refusals:
+            print(f.line(), file=sys.stderr)
+        raise Fatal(EXIT_REFUSED, f'done {sid}: refused, nothing was written (--force REASON records it anyway)')
+    line = f'- {datetime.date.today().isoformat()}: done at {sha}' + (f' ({note})' if note else '')
+    if refusals:
+        line += f' [forced: {reason}; ' + '; '.join(f'{f.code} {f.msg}' for f in refusals) + ']'
+    write_text_atomic(path, append_change_log(edit_front_matter(text, {'status': 'done', 'commit': sha}, rel), line))
+    print(f'{sid}: done at {sha}')
+    return EXIT_OK
+
+
 def cmd_snapshot(plan, args):
+    """Copy the plan folder into .history/<stamp>-<label> (.history, graph and archive left out). The copy is made
+    under a hidden temporary name in .history, then renamed to the first free name: <stamp>-<label>, else
+    <stamp>-<label>-2, -3 and so on. So snapshots in the same second all succeed, none replaces another, and a crash
+    leaves no half copy under a snapshot's name."""
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-    dst = plan.path('.history', f'{stamp}-{re.sub(r"[^A-Za-z0-9_.-]", "_", args.label)}')
-    shutil.copytree(plan.root, dst, ignore=shutil.ignore_patterns('.history', 'graph', 'archive'))
+    base = f'{stamp}-{re.sub(r"[^A-Za-z0-9_.-]", "_", args.label)}'
+    history = plan.path('.history')
+    os.makedirs(history, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix='.snapshot-', suffix='.tmp', dir=history)
+    try:
+        shutil.copytree(plan.root, tmp, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns('.history', 'graph', 'archive'))
+        n = 1
+        while True:
+            dst = os.path.join(history, base if n == 1 else f'{base}-{n}')
+            n += 1
+            if os.path.lexists(dst):
+                continue
+            try:
+                os.rename(tmp, dst)
+            except OSError as e:
+                if e.errno in (errno.EEXIST, errno.ENOTEMPTY) or os.path.lexists(dst):
+                    continue
+                raise
+            break
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     print(dst)
-    return 0
+    return EXIT_OK
 
 
 # ---------------------------------------------------------------- command line
@@ -1998,8 +2416,10 @@ def parser():
     p.add_argument('step')
     p = sub.add_parser('done')
     p.add_argument('step')
-    p.add_argument('sha')
-    p.add_argument('--note', default='')
+    p.add_argument('sha', help='the commit sha (7 to 64 hex digits), or none')
+    p.add_argument('--note', default='', help='a note for the change-log line')
+    p.add_argument('--force', metavar='REASON', help='record the step even when done refuses (done at another '
+                                                     'commit, dropped), with this reason in the change-log line')
     p = sub.add_parser('who')
     p.add_argument('path')
     p = sub.add_parser('affects')
@@ -2011,7 +2431,7 @@ def parser():
     p = sub.add_parser('graph')
     p.add_argument('--out')
     p = sub.add_parser('snapshot')
-    p.add_argument('label')
+    p.add_argument('label', help='a word for the copy\'s name: .history/<date>-<time>-<label>')
     return ap
 
 
@@ -2026,8 +2446,11 @@ def main(argv=None):
                 print(f.line(), file=sys.stderr)
         return COMMANDS[args.cmd](Plan(root, cfg), args)
     except Fatal as e:
-        print(f'plan.py: {e.msg}', file=sys.stderr)
+        print(e.msg if e.plain else f'plan.py: {e.msg}', file=sys.stderr)
         return e.code
+    except OSError as e:               # a file the command needs cannot be written (or read): the environment
+        print(f'plan.py: {e}', file=sys.stderr)
+        return EXIT_ENV
 
 
 if __name__ == '__main__':

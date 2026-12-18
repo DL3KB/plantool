@@ -7,8 +7,9 @@ schedule, says what is ready and why, and verifies "done" against git.
 **Status:** version 1 is being built step by step. Built so far: `plan.toml` with its schema, the finding record and
 exit codes, the version gate, and the conversion helper moved to `convert/notes.py` (PT-3); the decision register and
 the mention grammar (PT-4); readiness with typed blockers, the externals registry, gates and the schedule checks
-(PT-5); `may_change` read as git reads it, companions and the lint of the entries (PT-6). The other commands still
-behave as in the baseline (v0) until their steps; this file grows with every step.
+(PT-5); `may_change` read as git reads it, companions and the lint of the entries (PT-6); safe writes, an idempotent
+`done`, unique snapshot names and clean errors for malformed files (PT-7). The other commands still behave as in the
+baseline (v0) until their steps; this file grows with every step.
 
 ## Run it
 
@@ -91,14 +92,43 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `check [--stage S] [--scan FILE ...]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`) |
 | `ready [--all]` | the open steps without a blocker (`READY`), in plan order; `--all` adds the blocked ones. The step line keeps the baseline's layout (`waits for:` names the dependencies that block, `needs:` the raw needs); indented lines below it name the other blockers (`blocked by:`), the notes and the gates, each a list joined by `; ` |
 | `brief <step>` | what a build agent reads: the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr) |
-| `done <step> <sha>` | marks a step done (front matter and change log) |
+| `done <step> <sha> [--note TEXT] [--force REASON]` | marks a step done at a commit (7 to 64 lower-case hex digits) or `none`: `status` and `commit` in its front matter (a verified edit, below) and the line `- <date>: done at <sha> (<note>)` at the end of its `## Change log`, in one write. The same commit again (or a sha that abbreviates it) changes nothing (exit 0). Refused, with nothing written (exit 3, the reasons on stderr): a step done at another commit (`E-DONE-CONFLICT`) or a dropped one (`E-DONE-DROPPED`); `--force REASON` records it anyway and adds `[forced: <reason>; <the refusals>]` to the line. An unknown step or a bad sha exits 2 |
 | `who <path>` | the steps whose `may_change` matches a path as git reads the entries (below), each with the first entry that matches; companions do not count here. The path is relative to the repository; an absolute path under `[project] repo` works too |
 | `affects <id>`, `deps <step>`, `run <n>` | queries over decisions (the steps that name one or mention it in any text field), sections, dependencies and runs; `run` lists below each step that is not done or dropped its blockers (all of them), notes and gates |
-| `graph [--out DIR]` | writes graph.json and graph.md |
-| `snapshot <label>` | copies the plan into `.history/` |
+| `graph [--out DIR]` | writes graph.json and graph.md (into `<plan>/graph/` without `--out`, until PT-8) |
+| `snapshot <label>` | copies the plan folder (without `.history/`, `graph/`, `archive/`) to `.history/<date>-<time>-<label>`, or with `-2`, `-3` ... added when that name is taken; prints the copy's path. The copy is made under a hidden temporary name and then renamed, so no snapshot replaces another and a crash leaves no half copy under a snapshot's name |
 
 **Exit codes:** 0 ok; 1 findings (check found an error; brief or affects met an ambiguous alias), or an unknown step
-or run (until PT-8); 2 usage or configuration error; 3 refused state change; 4 environment (Python below 3.11).
+or run of a read command (until PT-8); 2 usage or configuration error, and a malformed file (below); 3 refused state
+change (`done` refused, or a front-matter edit that would change more than it should); 4 environment (Python below
+3.11; a write that fails, such as a full disk or a folder without write permission).
+
+## Writes and malformed files
+
+- **Every write is atomic** (`write_text_atomic`): the new text goes into a temporary file in the same folder
+  (`.<name>.<random>.tmp`, which no plan file pattern matches), is flushed and fsynced, then replaces the file with
+  `os.replace`; the new file keeps the old one's permissions. A reader, or a crash, sees the old file or the new one,
+  never a part (a crash may leave the hidden temporary file behind; nothing reads it). `convert/notes.py` writes the
+  same way.
+- **Read commands write nothing:** `check`, `ready`, `brief`, `run`, `who`, `affects` and `deps`; `graph` writes only
+  its two files. There is no plan-wide lock: one writer at a time.
+- **Front-matter edits are verified.** A step file is text that people edit, and `tomllib` cannot write TOML, so an
+  edit replaces only the values of the keys it sets, where they stand, and keeps every other byte: a value in any of
+  TOML's four string forms (`"basic"`, `'literal'`, multi-line `"""..."""` and `'''...'''`), an array over
+  several lines, a date, an inline table; quoted keys and comments stay. A single-line literal string stays one when the
+  new value fits. A missing key gets a line of its own at the end of the top level (before the first table). Strings
+  are written by a TOML-safe encoder that escapes the quote, the backslash and every control character, U+007F among
+  them (`json.dumps(..., ensure_ascii=False)` leaves U+007F raw, which TOML rejects). The edited front matter is
+  parsed again and compared with the old one: unless exactly the intended keys changed, to exactly the intended
+  values, nothing is written and the command exits 3.
+- **A malformed file** stops every command that reads it with one line per such file on stderr,
+  `<file>:<line>:<col>: <message>`, nothing on stdout and exit 2: a TOML file or a step's front matter that is not
+  valid TOML (`steps/T-3.md:5:7: not valid TOML: Invalid value`), a file that is not valid UTF-8
+  (`rules.md:2:1: not valid UTF-8 (byte 0xfe)`), and in `convert/notes.py` a `notes.json` that is not valid JSON or
+  not an array of notes. The file is named relative to the plan folder (`plan.toml`, or the `--config` path as
+  given). A file that cannot be read at all (a missing `--scan` file) exits 2 with `plan.py: <file>: cannot read it
+  (...)`. Valid TOML of the wrong shape (`decision = 5`, an `order` that is no list) is a finding instead
+  (`E-DECISION-FIELD`, `E-DONE-FIELD`, `E-STAGE-FIELD`).
 
 ## Readiness: blockers, notes and gates
 
@@ -200,14 +230,15 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | Area | Codes |
 | --- | --- |
 | configuration | `W-CONFIG-KEY` |
-| loading | `E-TOML`, `E-DECISION-ID`, `E-DECISION-DUP`, `E-DONE-DUP`, `E-STAGE-DUP`, `E-RUN-DUP`, `E-FRONT-MATTER`, `E-STEP-ID`, `E-STEP-DUP`, `E-SECTION-DUP` |
-| decisions and done entries | `E-DECISION-ALIAS`, `E-DECISION-FIELD` (also `aliases` and `decided_by`), `E-DECISION-STATUS`, `E-DECISION-SUPERSEDED-BY`, `E-DECISION-CHAIN`, `E-DONE-STATUS`, `E-DONE-TWICE` |
-| stages and runs | `W-ORDER-MISSING`, `E-RUN-STAGE`, `E-RUN-STEP`, `E-RUN-TWICE`, `W-DONE-NO-RUN`, `E-RUN-MISMATCH`, `E-STAGE-MISMATCH`, `E-STAGE-FIELD` (a stage's `needs` or `gates` is not a list of strings) |
+| loading | `E-DECISION-ID`, `E-DECISION-DUP`, `E-DONE-DUP`, `E-DONE-FIELD` (the done file is no array of `[[step]]` tables, or an entry's id is no string), `E-STAGE-DUP`, `E-RUN-DUP`, `E-FRONT-MATTER`, `E-STEP-ID`, `E-STEP-DUP`, `E-SECTION-DUP` (malformed TOML is no finding: exit 2, above) |
+| decisions and done entries | `E-DECISION-ALIAS`, `E-DECISION-FIELD` (also `aliases`, `decided_by`, and a decisions.toml that is no array of `[[decision]]` tables), `E-DECISION-STATUS`, `E-DECISION-SUPERSEDED-BY`, `E-DECISION-CHAIN`, `E-DONE-STATUS`, `E-DONE-TWICE` |
+| stages and runs | `W-ORDER-MISSING`, `E-RUN-STAGE`, `E-RUN-STEP`, `E-RUN-TWICE`, `W-DONE-NO-RUN`, `E-RUN-MISMATCH`, `E-STAGE-MISMATCH`, `E-STAGE-FIELD` (a stage's `needs` or `gates` is not a list of strings; `order` is no list of strings; `stage` or `run` is no array of tables) |
 | step fields (the schema) | `E-STEP-ID-PATTERN`, `E-FIELD-MISSING`, `E-FIELD-TYPE`, `E-FIELD-ENUM`, `E-FIELD-REF`, `W-FIELD-UNKNOWN`, `E-KIND`, `E-STATUS`, `E-HOURS`, `E-DONE-NO-COMMIT`, `W-SCOPE-MISSING`, `E-DEP-UNKNOWN`, `E-DECISION-UNKNOWN`, `E-DECISION-REPLACED`, `E-DECISION-ALIAS` |
 | externals.toml | `E-EXTERNAL-ID` (no id, or one with spaces), `E-EXTERNAL-DUP`, `E-EXTERNAL-FIELD` (title, kind, mode, since, met_on, note; or not an array of tables), `E-EXTERNAL-STATUS`, `W-EXTERNAL-KEY` |
 | readiness and schedule | `E-DEP-DROPPED`, `E-DEP-ORDER`, `E-DEP-CYCLE`, `W-NEED-TEXT`, `W-GATE-TEXT`, `E-EXTERNAL-MODE`, `E-NEED-DROPPED` |
 | texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
 | file scope (`may_change`) | `E-GLOB-SYNTAX`, `E-GLOB-SEGMENT`, `E-GLOB-BAREDIR` |
+| `done` refuses (exit 3, on stderr) | `E-DONE-CONFLICT` (done at another commit), `E-DONE-DROPPED` |
 
 ## Converting an old single-file plan: convert/notes.py
 
@@ -218,7 +249,8 @@ A one-time helper, moved out of `plan.py`: `notes` lists an old plan's add-on no
 `<plan folder>/notes.json` (owner patterns: `--step-id`, `--owner-line`, `--stage-heading`); `check` sees that every
 note was merged into a step (its `merged_notes` field, `--field`) or dropped with a reason in a `dropped*.md` file
 (`- <note id>: <reason>`), and prints `N notes; N errors` (exit 1 on errors). `--plan` defaults to the working
-directory.
+directory. A malformed `notes.json`, step front matter or `dropped*.md` stops it with one line
+`<file>:<line>:<col>: <message>` and exit 2, as in `plan.py`.
 
 ## Tests
 
@@ -237,7 +269,10 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   against `glob.translate` on 40,000 seeded cases when Python has it, companions, the lint of the entries, `who`),
   `test_python.py` (the version gate under
   the Command Line Tools' Python 3.9 when present, no API newer than 3.11, no project words in `plan.py`),
-  `test_convert_notes.py`; the other modules hold the defect tests by area.
+  `test_writes.py` (atomic writes and a crash between write and replace, read commands that write nothing, `done`'s
+  rules, verified front-matter edits in every TOML form, the TOML string encoder, malformed files, and seeded property
+  tests: random front matter edited to the exact expected bytes, random `done` and `snapshot` sequences that keep
+  every file parseable), `test_convert_notes.py`; the other modules hold the defect tests by area.
 - `tests/golden/`: expected outputs. `PLAN_UPDATE_GOLDEN=1 python3 -I -m unittest discover -s tests` rewrites them;
   a commit that changes goldens lists them in its message.
 - Known defects of the baseline are tests marked `@unittest.expectedFailure`, each naming the step that fixes it;
@@ -258,11 +293,11 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `d6` | dependencies in a later run and later in the same run; a done step | no error (v1: `E-DEP-ORDER` twice; the done step is exempt) |
 | `d7` | `Assets/**/Foo.cs` and `**/Bar.cs` | they match `Assets/BarFoo.cs` and `Lib/FooBar.cs` (v1: no, as in git) |
 | `d8` | a need, file globs and tests | dangling graph edges; `graph` writes into the plan |
-| `d9` | two snapshots in one second | the second one crashes |
-| `d10` | single-quoted strings in a step's front matter, then `done` | the step no longer parses |
+| `d9` | two snapshots in one second | the second one crashes (v1: both succeed, under names of their own) |
+| `d10` | single-quoted strings in a step's front matter, then `done` | the step no longer parses (v1: the two values change where they stand) |
 | `minor-ids` | a mention of a step id that does not exist | not reported (v0 knew one fixed id style; v1 reports it) |
 | `minor-look` | wrong values in `look`, `scenes` and `stop_rules` | only `stop_rules` is checked |
-| `minor-notes` | a malformed notes.json | every command crashes (v1: only `convert/notes.py` reads it) |
+| `minor-notes` | a malformed notes.json | every command crashes (v1: only `convert/notes.py` reads it, and stops with `notes.json:<line>:<col>: ...`, exit 2) |
 | `gates` | three model approvals as gates (one open), a final package step whose stage lists two approval gates, a review whose dependency waits, a build step behind the same wait; invented content | (v1) the model step and the review are READY, with the open gate and the note listed; the package waits for its dependencies only |
 | `globs` | `may_change` entries in every form check reports, six it accepts, and `[git] companions` | (v1) 12 errors: `E-GLOB-SEGMENT` 4, `E-GLOB-BAREDIR` 1, `E-GLOB-SYNTAX` 7 |
 | `rich-sample` | five steps, eight decisions, one stage, project fields, a numbered-sections file, scanned files, a brief preamble; invented content | a valid plan (0 errors, 0 warnings) for goldens |

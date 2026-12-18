@@ -120,7 +120,6 @@ class BadConfig(ConfigCase):
                     'file = "q.md"\nheading = "y(.)"\n': "id 'part' is used twice",
         "[ids]\nstep = ['(?i)T-\\d+', 'U-\\d+']\n": 'not a valid regular expression',
         'forbid = "x"\n' + TWO_LINES: '[[forbid]] must be an array of tables',
-        '[ids\nstep = 1\n': 'not valid TOML',
         TWO_LINES + '[decisions]\nseparators = ["=", ""]\n': '[decisions] separators must be non-empty strings',
         TWO_LINES + "[decisions]\nsub_answers = 'Q?'\n": 'sub_answers must not match an empty text',
         TWO_LINES + "[decisions]\nsub_answers = 'Q('\n": 'not a valid regular expression',
@@ -142,9 +141,14 @@ class BadConfig(ConfigCase):
                 self.assertEqual(len(res.err.splitlines()), 1, res.err)
 
     def test_malformed_toml_names_line_and_column(self):
-        res = self.plan(self.two_step(TWO_LINES + 'name = = "x"\n'), 'check')
-        self.assertEqual(res.code, 2, res.text)
-        self.assertIn('(at line 3, column 8)', res.err)
+        """PT-7: a malformed file gives one line '<file>:<line>:<col>: <message>' (it was 'plan.py: plan.toml: not
+        valid TOML: ... (at line 3, column 8)' before), exit 2, nothing on stdout."""
+        for toml, place in ((TWO_LINES + 'name = = "x"\n', '3:8'), ('[ids\nstep = 1\n', '1:5')):
+            with self.subTest(toml=toml):
+                res = self.plan(self.two_step(toml), 'check')
+                self.assertNoTraceback(res)
+                self.assertEqual((res.code, res.out), (2, ''), res.text)
+                self.assertRegex(res.err, r'\Aplan\.toml:%s: not valid TOML: \S[^\n]*\n\Z' % place)
 
     def test_every_command_stops_on_a_bad_config(self):
         plan = self.two_step('[ids]\nstep = 1\n')
