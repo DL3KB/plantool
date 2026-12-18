@@ -10,7 +10,7 @@ Commands (python3 -I plan.py <command> -h for details):
   ready [--all]                         open steps without a blocker, in run order; --all adds the blocked ones
   brief <step>                          what a build agent reads: the step, its decisions' binding values, its sections
   done <step> <sha>                     mark a step done (front matter + change log)
-  who <path>                            steps allowed to change a repository path
+  who <path>                            steps whose may_change matches a repository path (git's glob rules)
   affects <id>                          steps that use a decision or a numbered section, or depend on a step
   deps <step>                           upstream and downstream steps
   run <n>                               the steps of a run in order
@@ -258,6 +258,13 @@ class Config:
             self.grammar = Grammar(d)
         except re.error as e:
             self._fail(f'[decisions] gives no valid mention pattern ({e})')
+        self.companions = []
+        for t in self.git['companions']:
+            m = re.fullmatch(r'([^{}]*)\{(path|dir)\}([^{}]*)', t)
+            if not m or not (m.group(1) or m.group(3)) or any(c in m.group(1) + m.group(3) for c in '*?[\\'):
+                self._fail(f'[git] companions: {t!r} must hold {{path}} or {{dir}} once, with plain text before or '
+                           f'after it, such as "{{path}}.sidecar"')
+            self.companions.append(Companion(t, m.group(2), m.group(1), m.group(3)))
         if self.history['vcs'] not in HISTORY_VCS:
             self._fail(f'[history] vcs must be one of {", ".join(HISTORY_VCS)}')
         for k in self.brief['empty']:
@@ -603,6 +610,184 @@ def str_list(e, field):
     """e[field] when it is a list of strings, else [] (a wrong type is check's E-FIELD-TYPE)."""
     v = e.get(field)
     return v if is_type('list[str]', v) else []
+
+
+# ---------------------------------------------------------------- file scope: may_change globs and companions
+#
+# A may_change entry is a git ":(glob)" pathspec, anchored at the repository root, and it matches what git matches
+# (wildmatch with WM_PATHNAME, on the path's UTF-8 bytes): '*' and '?' never match '/', and '?' matches one byte; '**'
+# as a whole path segment matches across folders ('**/x', 'a/**/x', 'a/**', '**'); an entry without a wildcard also
+# covers everything below it (git reads it as a folder too). Like git, the matcher splits an entry at its first
+# wildcard, compares the text before it as it stands, and lets a star run at the start of the rest begin a segment:
+# so '**' glued to the name before it reads as '**' when it is the entry's first wildcard, and as '*' anywhere else.
+# One deliberate difference: a trailing '/' means '/**' (for a wildcard entry that ends in '/', git matches nothing).
+# '[', '\', a leading '/' or '!', and empty, '.' or '..' segments are not read as git reads them (E-GLOB-SYNTAX);
+# an empty entry matches nothing.
+
+GLOB_WILD = '*?'
+
+
+class GlobRx(NamedTuple):
+    """The compiled reading of a may_change entry (glob_rx). path.fullmatch(<path bytes>): the entry matches the
+    path. folder.match(<folder bytes> + b'/'): the entry matches everything in the folder, sub-folders included."""
+    path: object
+    folder: object
+
+
+class Companion(NamedTuple):
+    """A [git] companions template: '{path}' and text around it (such as '{path}.sidecar': a file that goes with a
+    file an entry matches), or '{dir}' and text around it (a file that goes with a folder an entry covers as a whole,
+    such as the folder a for 'a/**')."""
+    text: str
+    kind: str                          # 'path' or 'dir'
+    before: str
+    after: str
+
+    def base(self, path):
+        """The file or folder that path goes with, or None when path does not fit the template."""
+        if len(path) > len(self.before) + len(self.after) and path.startswith(self.before) \
+                and path.endswith(self.after):
+            return path[len(self.before):len(path) - len(self.after)]
+        return None
+
+
+_GLOB_RX = {}
+
+
+def to_bytes(s):
+    return s.encode('utf-8', 'surrogateescape')
+
+
+def glob_normal(g):
+    """A trailing '/' means '/**'."""
+    return g + '**' if g.endswith('/') else g
+
+
+def glob_tokens(rest):
+    """The regex pieces (bytes) of an entry from its first wildcard on, read as git's wildmatch reads them."""
+    out, i, n = [], 0, len(rest)
+    while i < n:
+        c = rest[i]
+        if c == '*':
+            j = i
+            while j < n and rest[j] == '*':
+                j += 1
+            whole = j - i > 1 and (i == 0 or rest[i - 1] == '/')
+            if whole and j == n:
+                out.append(rb'.*')                 # 'a/**': everything below
+            elif whole and rest[j] == '/':
+                out.append(rb'(?:.*/)?')           # '**/x', 'a/**/x': no folder or any number of them
+                j += 1
+            else:
+                out.append(rb'[^/]*')
+            i = j
+        elif c == '?':
+            out.append(rb'[^/]')
+            i += 1
+        else:
+            out.append(re.escape(to_bytes(c)))
+            i += 1
+    return out
+
+
+def glob_rx(g):
+    """The compiled reading of the may_change entry g (GlobRx; cached)."""
+    rx = _GLOB_RX.get(g)
+    if rx is None:
+        n = glob_normal(g)
+        text = re.escape(to_bytes(n))
+        paths, folders = [text + rb'(?:/.*)?'], [text + rb'/']     # git compares the entry as text first
+        k = next((i for i, c in enumerate(n) if c in GLOB_WILD), -1)
+        if not n:
+            paths = folders = [rb'(?!)']           # an empty entry matches nothing (E-GLOB-SYNTAX)
+        elif k >= 0:
+            head, tokens = re.escape(to_bytes(n[:k])), glob_tokens(n[k:])
+            paths.append(head + b''.join(tokens))
+            if tokens[-1] == rb'.*':
+                folders.append(head + b''.join(tokens[:-1]))
+        rx = _GLOB_RX[g] = GlobRx(*(re.compile(b'|'.join(b'(?:' + p + b')' for p in alts), re.S)
+                                    for alts in (paths, folders)))
+    return rx
+
+
+def glob_match(g, path):
+    """True when the may_change entry g matches the repository path."""
+    return glob_rx(g).path.fullmatch(to_bytes(path)) is not None
+
+
+def scope_glob(globs, path, companions=()):
+    """The one matcher of may_change, for every command that asks which entries cover a path: the first entry of globs
+    that matches path, as (entry, ''); else, with companions (Companion), the first entry that matches the file path
+    goes with, or covers the folder it goes with as a whole, as (entry, the template); else None."""
+    b = to_bytes(path)
+    for g in globs:
+        if glob_rx(g).path.fullmatch(b):
+            return g, ''
+    for c in companions:
+        base = c.base(path)
+        if base is None:
+            continue
+        b = to_bytes(base)
+        for g in globs:
+            rx = glob_rx(g)
+            if rx.path.fullmatch(b) if c.kind == 'path' else rx.folder.match(b + b'/'):
+                return g, c.text
+    return None
+
+
+def glob_problems(g):
+    """What check reports about one may_change entry, as (code, message) pairs: E-GLOB-SYNTAX for a form git reads
+    otherwise or refuses, E-GLOB-SEGMENT for a run of stars that is not a path segment ('Name**', '**Name', '***')."""
+    out = []
+    segments = (g[:-1] if g.endswith('/') else g).split('/')
+    if not g:
+        return [('E-GLOB-SYNTAX', 'is empty')]
+    if '[' in g or '\\' in g:
+        out.append(('E-GLOB-SYNTAX', 'holds „[“ or „\\“, which git reads as a character class or an escape: write „?“ '
+                                     'for such a character'))
+    elif g.startswith('/'):
+        out.append(('E-GLOB-SYNTAX', 'starts with „/“: write the path relative to the repository root'))
+    elif g.startswith('!'):
+        out.append(('E-GLOB-SYNTAX', 'starts with „!“, which excludes nothing: may_change lists what a step may '
+                                     'change'))
+    elif any(s in ('', '.', '..') for s in segments):
+        out.append(('E-GLOB-SYNTAX', 'has an empty, „.“ or „..“ path segment: write the path as git lists it'))
+    n = glob_normal(g)
+    first = next((i for i, c in enumerate(n) if c in GLOB_WILD), -1)
+    for m in re.finditer(r'\*{2,}', n):
+        start, end = m.span()
+        before = start == 0 or n[start - 1] == '/'
+        after = end == len(n) or n[end] == '/'
+        if before and after and end - start == 2:
+            continue
+        head, tail = n[:start], n[end:]
+        if before and after:
+            msg = f'„{m.group()}“ is not a path segment (git reads it as „**“): write „**“'
+        else:
+            if after:
+                fix = f'„{head}/**{tail}“ for the folder or „{head}*{tail}“ for the names that start with it'
+            elif before:
+                fix = f'„{head}**/{tail}“ for the name at any depth or „{head}*{tail}“'
+            else:
+                fix = f'„{head}*{tail}“'
+            deep = after and start == first             # how git reads it: see glob_tokens
+            msg = (f'„{m.group()}“ is glued to a name, not a whole path segment (git reads it here as '
+                   f'„{"**" if deep else "*"}“, {"across folders" if deep else "within one name"}): write {fix}')
+        out.append(('E-GLOB-SEGMENT', msg))
+        break
+    return out
+
+
+def plan_folders(plan):
+    """The folders the plan's own may_change entries show: each folder above an entry's first wildcard ('a/b/c.cs'
+    and 'a/b/**' show a and a/b)."""
+    out = set()
+    for e in list(plan.steps.values()) + list(plan.done.values()):
+        for g in str_list(e, 'may_change'):
+            k = next((i for i, c in enumerate(g) if c in GLOB_WILD), len(g))
+            parts = g[:k].split('/')[:-1]
+            out.update('/'.join(parts[:i]) for i in range(1, len(parts) + 1))
+    return out
 
 
 # ---------------------------------------------------------------- externals and readiness
@@ -1243,6 +1428,23 @@ def check_needs(plan, src, where, sid, active):
                                                   f'the need, or drop the step', sid)
 
 
+def check_globs(plan, sid, e, where, folders, tree):
+    """may_change: each entry's form (glob_problems), and an entry without a wildcard that names a folder
+    (E-GLOB-BAREDIR), because another entry shows a path below it (folders: plan_folders) or the repository's work
+    tree holds that folder (tree: work_tree, '' when there is none)."""
+    for g in str_list(e, 'may_change'):
+        problems = glob_problems(g)
+        for code, msg in problems:
+            plan.err(code, where, f'may_change „{g}“ {msg}' if code == 'E-GLOB-SYNTAX' else
+                     f'may_change „{g}“: {msg}', sid)
+        if problems or g.endswith('/') or any(c in g for c in GLOB_WILD):
+            continue
+        p = os.path.join(tree, g) if tree else ''
+        if g in folders or (p and os.path.isdir(p) and not os.path.islink(p)):
+            plan.err('E-GLOB-BAREDIR', where, f'may_change „{g}“ names a folder, which git reads as the folder and '
+                                              f'everything in it: write „{g}/**“', sid)
+
+
 def dependency_cycles(plan):
     """The cycles of depends_on (graphlib), each as a path that starts and ends at the same step and reads 'depends
     on' (T-1 → T-2 → T-1), starting at its step that comes first in the plan. Cycles that share a step are reported
@@ -1337,6 +1539,7 @@ def cmd_check(plan, args):
             plan.warn('W-DONE-NO-RUN', done_file, f'{sid}: in no run', sid)
     # steps
     only = set(args.stage or [])
+    folders, tree = plan_folders(plan), work_tree(plan)
     for sid, e in plan.steps.items():
         if only and e.get('stage') not in only:
             continue
@@ -1344,6 +1547,7 @@ def cmd_check(plan, args):
         if not cfg.step_id_rx.fullmatch(str(sid)):
             plan.err('E-STEP-ID-PATTERN', where, f'the id {sid!r} matches no [ids] step pattern', sid)
         check_step_fields(plan, sid, e, where)
+        check_globs(plan, sid, e, where, folders, tree)
         if run_of.get(sid) != e.get('run'):
             plan.err('E-RUN-MISMATCH', where, f'run = {e.get("run")} but the stages list it in run {run_of.get(sid)}',
                      sid)
@@ -1546,34 +1750,21 @@ def cmd_done(plan, args):
     return 0
 
 
-def glob_rx(g):
-    out, i = '', 0
-    while i < len(g):
-        if g.startswith('**', i):
-            out += '.*'
-            i += 2
-            if g.startswith('/', i):
-                i += 1
-                out += '(?:/)?'
-        elif g[i] == '*':
-            out += '[^/]*'
-            i += 1
-        elif g[i] == '?':
-            out += '[^/]'
-            i += 1
-        else:
-            out += re.escape(g[i])
-            i += 1
-    return re.compile('^' + out + '$')
-
-
 def repo_root(plan):
     """The project repository's folder from [project] repo (relative to the plan folder), or '' when not set."""
     repo = plan.cfg.project['repo']
     return os.path.normpath(os.path.join(os.path.abspath(plan.root), repo)) if repo else ''
 
 
+def work_tree(plan):
+    """The project repository's folder when it holds a repository (a .git entry), else ''."""
+    root = repo_root(plan)
+    return root if root and os.path.exists(os.path.join(root, '.git')) else ''
+
+
 def cmd_who(plan, args):
+    """The steps whose may_change matches a repository path, as git reads the entries (scope_glob without
+    companions), in plan order, each with the first entry that matches."""
     p = args.path
     root = repo_root(plan)
     if root and p.startswith(root + '/'):
@@ -1583,10 +1774,9 @@ def cmd_who(plan, args):
         e = plan.steps.get(sid)
         if not e:
             continue
-        for g in e.get('may_change', []):
-            if glob_rx(g).match(p) or p in g:
-                hits.append((sid, g))
-                break
+        found = scope_glob(str_list(e, 'may_change'), p)
+        if found:
+            hits.append((sid, found[0]))
     for sid, g in hits:
         print(f'{sid:12} {plan.status(sid):8} run {plan.steps[sid].get("run")}  via {g}')
     if not hits:

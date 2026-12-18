@@ -7,7 +7,8 @@ schedule, says what is ready and why, and verifies "done" against git.
 **Status:** version 1 is being built step by step. Built so far: `plan.toml` with its schema, the finding record and
 exit codes, the version gate, and the conversion helper moved to `convert/notes.py` (PT-3); the decision register and
 the mention grammar (PT-4); readiness with typed blockers, the externals registry, gates and the schedule checks
-(PT-5). The other commands still behave as in the baseline (v0) until their steps; this file grows with every step.
+(PT-5); `may_change` read as git reads it, companions and the lint of the entries (PT-6). The other commands still
+behave as in the baseline (v0) until their steps; this file grows with every step.
 
 ## Run it
 
@@ -78,7 +79,8 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `[brief] preamble` | string, `""` | lines printed under the brief's title |
 | `[brief] empty` | table, `{}` | the text for an empty `depends_on`, `decisions`, `may_change`, `tests` or `stop_rules` list (defaults: `nothing`, `none named`, `(nothing listed)`, `none listed`, `none`) |
 | `[project] name`, `repo`, `branch` | strings, `""` | the name (graph title); the project repository relative to the plan folder (`who` takes paths under it), the integration branch (from PT-9) |
-| `[git] trailer`, `companions`, `protected` | `"Plan-Step"`, `[]`, `[]` | the git link (from PT-9) |
+| `[git] companions` | list, `[]` | files that go with a covered file or folder, such as `["{path}.meta", "{dir}.meta"]` for Unity's `.meta` files (below); a template holds `{path}` or `{dir}` once, with plain text around it (else exit 2) |
+| `[git] trailer`, `protected` | `"Plan-Step"`, `[]` | the git link (from PT-9) |
 | `[history] vcs`, `track` | `"none"` (`nested-git`, `project-git`, `none`), `[]` | plan history (from PT-13) |
 | `[tool] version`, `sha256` | strings, `""` | the plan.py this plan was checked with (from PT-15) |
 
@@ -90,7 +92,7 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `ready [--all]` | the open steps without a blocker (`READY`), in plan order; `--all` adds the blocked ones. The step line keeps the baseline's layout (`waits for:` names the dependencies that block, `needs:` the raw needs); indented lines below it name the other blockers (`blocked by:`), the notes and the gates, each a list joined by `; ` |
 | `brief <step>` | what a build agent reads: the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr) |
 | `done <step> <sha>` | marks a step done (front matter and change log) |
-| `who <path>` | the steps whose `may_change` covers a path (relative to the repository; an absolute path under `[project] repo` works too) |
+| `who <path>` | the steps whose `may_change` matches a path as git reads the entries (below), each with the first entry that matches; companions do not count here. The path is relative to the repository; an absolute path under `[project] repo` works too |
 | `affects <id>`, `deps <step>`, `run <n>` | queries over decisions (the steps that name one or mention it in any text field), sections, dependencies and runs; `run` lists below each step that is not done or dropped its blockers (all of them), notes and gates |
 | `graph [--out DIR]` | writes graph.json and graph.md |
 | `snapshot <label>` | copies the plan into `.history/` |
@@ -124,6 +126,41 @@ dropped external blocks for good (`E-NEED-DROPPED`). A name counts once, where i
 in the plan, in a later run or later in the same run (`E-DEP-ORDER`; a dropped dependency counts by its replacement).
 `depends_on` may not form a cycle (`E-DEP-CYCLE`, found with `graphlib`; one error per cycle, with its path, such as
 `T-1 → T-2 → T-1`).
+
+## File scope: may_change
+
+Each `may_change` entry is a git `:(glob)` pathspec relative to the repository root, and it matches the paths git
+matches (the ones `git ls-files ':(glob)<entry>'` lists). One matcher serves every command that asks which entries
+cover a path.
+
+- `*` and `?` stay inside one path segment: `src/*.cs` covers `src/Lamp.cs`, not `src/a/Lamp.cs`. `?` is one byte of
+  the path's UTF-8, as in git; a name that starts with a dot is nothing special; case counts.
+- `**` as a whole segment crosses folders: `**/Bar.cs` at any depth, `Assets/**/Foo.cs` with no folder or any number
+  of them in between (but not `Assets/BarFoo.cs`), `src/**` everything below `src/`, `**` everything.
+- An entry without a wildcard covers that path and, as in git, everything below it.
+- A trailing `/` means `/**` (`Assets/Bell/` is `Assets/Bell/**`). This is the one difference from git, which
+  matches nothing below a wildcard entry such as `Assets/B*/`.
+
+`check` reports the forms that read differently than they look, for every step, done ones included:
+
+- `E-GLOB-SEGMENT`: a `**` glued to a name (`Widget**`, `**Widget`, `a**b`) or a run of three stars or more. Git
+  splits an entry at its first wildcard and compares the text before it as it stands, so a glued `**` that is the
+  entry's first wildcard reads as `**` (`Assets/Widget**` covers `Assets/Widget/Part.cs`), and anywhere else as `*`.
+  The message says which, and how to write it: `Assets/Widget/**` for the folder, `Assets/Widget*` for the names that
+  start with it.
+- `E-GLOB-BAREDIR`: an entry without a wildcard that names a folder, because another entry shows a path below it or
+  the repository's work tree has that folder (`[project] repo`, read only when it holds a `.git`). Write
+  `<folder>/**`.
+- `E-GLOB-SYNTAX`: a form git reads otherwise or refuses: `[` or `\` (a character class or an escape in git: write
+  `?` for such a character), a leading `/` or `!` (no absolute paths, no exclusions), an empty, `.` or `..` segment,
+  an empty entry (it matches nothing).
+
+**Companions** (`[git] companions`) are files that go with a covered file or folder and need no entry of their own.
+`{path}<text>` is the file that goes with a path an entry matches: with `{path}.meta`, `Assets/Lamp.cs.meta` goes
+with `Assets/Lamp.cs`. `{dir}<text>` is the file that goes with a folder an entry covers as a whole, such as
+`Assets/Fog` for `Assets/Fog/**`: with `{dir}.meta`, `Assets/Fog.meta`. A folder that merely holds a listed file is
+not covered as a whole. Companions go one level deep (`Lamp.cs.meta.meta` is not covered), and a direct match comes
+first. `who` lists direct matches only; the scope check of `verify` (from PT-10) counts companions.
 
 ## Decisions and their mentions
 
@@ -170,6 +207,7 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | externals.toml | `E-EXTERNAL-ID` (no id, or one with spaces), `E-EXTERNAL-DUP`, `E-EXTERNAL-FIELD` (title, kind, mode, since, met_on, note; or not an array of tables), `E-EXTERNAL-STATUS`, `W-EXTERNAL-KEY` |
 | readiness and schedule | `E-DEP-DROPPED`, `E-DEP-ORDER`, `E-DEP-CYCLE`, `W-NEED-TEXT`, `W-GATE-TEXT`, `E-EXTERNAL-MODE`, `E-NEED-DROPPED` |
 | texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
+| file scope (`may_change`) | `E-GLOB-SYNTAX`, `E-GLOB-SEGMENT`, `E-GLOB-BAREDIR` |
 
 ## Converting an old single-file plan: convert/notes.py
 
@@ -195,6 +233,8 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 - `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_mentions.py` (the decision
   register, the mention grammar, ignore directives, text fields), `test_blockers.py` (readiness, externals, gates,
   notes, the schedule checks, cycles, and `ready` against a brute-force definition on 200 seeded random plans),
+  `test_globs.py` (the reading of `may_change` against `git ls-files ':(glob)…'` in a scratch repository and
+  against `glob.translate` on 40,000 seeded cases when Python has it, companions, the lint of the entries, `who`),
   `test_python.py` (the version gate under
   the Command Line Tools' Python 3.9 when present, no API newer than 3.11, no project words in `plan.py`),
   `test_convert_notes.py`; the other modules hold the defect tests by area.
@@ -216,7 +256,7 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `d4` | done with a sha that does not exist | accepted |
 | `d5` | a dependency on a dropped step (and one on a dropped step that names its replacement) | no error (v1: `E-DEP-DROPPED`; the other waits for the replacement) |
 | `d6` | dependencies in a later run and later in the same run; a done step | no error (v1: `E-DEP-ORDER` twice; the done step is exempt) |
-| `d7` | `Assets/**/Foo.cs` and `**/Bar.cs` | they match `Assets/BarFoo.cs` and `Lib/FooBar.cs` |
+| `d7` | `Assets/**/Foo.cs` and `**/Bar.cs` | they match `Assets/BarFoo.cs` and `Lib/FooBar.cs` (v1: no, as in git) |
 | `d8` | a need, file globs and tests | dangling graph edges; `graph` writes into the plan |
 | `d9` | two snapshots in one second | the second one crashes |
 | `d10` | single-quoted strings in a step's front matter, then `done` | the step no longer parses |
@@ -224,6 +264,7 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `minor-look` | wrong values in `look`, `scenes` and `stop_rules` | only `stop_rules` is checked |
 | `minor-notes` | a malformed notes.json | every command crashes (v1: only `convert/notes.py` reads it) |
 | `gates` | three model approvals as gates (one open), a final package step whose stage lists two approval gates, a review whose dependency waits, a build step behind the same wait; invented content | (v1) the model step and the review are READY, with the open gate and the note listed; the package waits for its dependencies only |
+| `globs` | `may_change` entries in every form check reports, six it accepts, and `[git] companions` | (v1) 12 errors: `E-GLOB-SEGMENT` 4, `E-GLOB-BAREDIR` 1, `E-GLOB-SYNTAX` 7 |
 | `rich-sample` | five steps, eight decisions, one stage, project fields, a numbered-sections file, scanned files, a brief preamble; invented content | a valid plan (0 errors, 0 warnings) for goldens |
 
 ## Local data: tests/local/

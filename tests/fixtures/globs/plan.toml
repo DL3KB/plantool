@@ -1,0 +1,7 @@
+# plantool configuration of this fixture: may_change entries in every form check reports, the forms it accepts, and
+# companions (a file that goes with a matched file, and one that goes with a folder an entry covers as a whole).
+[ids]
+step = ['T-\d+']
+
+[git]
+companions = ["{path}.meta", "{dir}.meta"]

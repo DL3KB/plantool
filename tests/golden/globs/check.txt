@@ -1,0 +1,13 @@
+ERROR: steps/T-1.md: may_change „Assets/Widget**“: „**“ is glued to a name, not a whole path segment (git reads it here as „**“, across folders): write „Assets/Widget/**“ for the folder or „Assets/Widget*“ for the names that start with it
+ERROR: steps/T-2.md: may_change „Assets/Gear“ names a folder, which git reads as the folder and everything in it: write „Assets/Gear/**“
+ERROR: steps/T-2.md: may_change „Assets/Wid?et**“: „**“ is glued to a name, not a whole path segment (git reads it here as „*“, within one name): write „Assets/Wid?et/**“ for the folder or „Assets/Wid?et*“ for the names that start with it
+ERROR: steps/T-2.md: may_change „Assets/**Spring“: „**“ is glued to a name, not a whole path segment (git reads it here as „*“, within one name): write „Assets/**/Spring“ for the name at any depth or „Assets/*Spring“
+ERROR: steps/T-2.md: may_change „Assets/Bench/***“: „***“ is not a path segment (git reads it as „**“): write „**“
+ERROR: steps/T-3.md: may_change „/Assets/Clock.cs“ starts with „/“: write the path relative to the repository root
+ERROR: steps/T-3.md: may_change „Assets/[Old]/Clock.cs“ holds „[“ or „\“, which git reads as a character class or an escape: write „?“ for such a character
+ERROR: steps/T-3.md: may_change „!Assets/Clock.cs“ starts with „!“, which excludes nothing: may_change lists what a step may change
+ERROR: steps/T-3.md: may_change „Assets//Clock.cs“ has an empty, „.“ or „..“ path segment: write the path as git lists it
+ERROR: steps/T-3.md: may_change „./Assets/Clock.cs“ has an empty, „.“ or „..“ path segment: write the path as git lists it
+ERROR: steps/T-3.md: may_change „Assets/Clock/../Bell.cs“ has an empty, „.“ or „..“ path segment: write the path as git lists it
+ERROR: steps/T-3.md: may_change „“ is empty
+4 step files, 0 done entries, 1 decisions, 2 runs; 12 errors, 0 warnings; 0 mentions checked, 0 suppressions
