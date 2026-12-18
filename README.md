@@ -4,42 +4,112 @@ A plan checker and progress tool for agent-built projects: one Python file, `pla
 one `plan.toml` per project. It checks a plan of small step files against its decisions, file scopes, references and
 schedule, says what is ready and why, and verifies "done" against git.
 
-**Status:** version 1 is being built step by step. `plan.py` is still the baseline that v1 starts from (v0): it reads
-the layout below and ignores `plan.toml`. This file grows with every step.
+**Status:** version 1 is being built step by step. Built so far: `plan.toml` with its schema, the finding record and
+exit codes, the version gate, and the conversion helper moved to `convert/notes.py` (PT-3). The other commands still
+behave as in the baseline (v0) until their steps; this file grows with every step.
 
 ## Run it
 
-    python3 -I plan.py [--plan DIR] <command> ...
+    python3 -I plan.py [--plan DIR] [--config FILE] <command> ...
 
-Python 3.11 or newer (for `tomllib`); nothing to install. Without `--plan` the baseline uses `../plan`, relative
-to the folder that holds `plan.py`.
+Python 3.11 or newer (`tomllib`); nothing to install. Under an older Python, `plan.py` stops at once with exit 4 and
+`plan.py needs Python 3.11+, found 3.9.6` (the file compiles under 3.9 so that this message can appear).
 
-## A plan folder (baseline layout)
+- **The plan folder:** `--plan DIR`, else `$PLAN_DIR`, else the nearest folder upwards from the working directory that
+  holds a `plan.toml`, else `../plan` next to the folder that holds `plan.py` when that holds a `plan.toml` (a
+  `tools/` + `plan/` layout); else exit 2.
+- **The configuration:** `--config FILE`, else `$PLAN_CONFIG`, else `<plan folder>/plan.toml`; a plan folder without
+  one is an error (exit 2). Flags win over the environment, the environment over the file, the file over defaults.
+
+## A plan folder
 
 | File | Holds |
 | --- | --- |
-| `decisions.toml` | `[[decision]]`: `id`, `value`, `status` (`binding`, `superseded`, `open`, `orchestrator`, `info`), `meaning`, `date`; optional `aliases`, `superseded_by` |
-| `steps/<id>.md` | one step: TOML front matter between `+++` lines, then its text |
-| `stages/*.toml` | `[[stage]]` and `[[run]]` tables (a run lists its steps in order); `order = [...]` orders the stages |
-| `done.toml` | `[[step]]` entries for steps finished before the plan folder existed |
-| `rules.md`, `own-calls.md`, `data.md`, `mockups.md`, `checklists/*.md` | text that `check` scans for decision mentions |
-| `plan.toml` | the project's configuration for v1 (the baseline ignores it) |
+| `plan.toml` | the project's configuration (below); the minimal one is two lines |
+| `decisions.toml` | `[[decision]]`: `id`, `value`, `status` (names from `[decisions] status`), `meaning`, `date`; optional `aliases`, `superseded_by` |
+| `steps/<id>.md` | one step: TOML front matter between `+++` lines (core and project fields, below), then its text |
+| `stages/*.toml` | `[[stage]]` and `[[run]]` tables (a run lists its steps in order; optional `review` lenses and a `look` note); `order = [...]` orders the stages |
+| `done.toml` | `[[step]]` entries for steps finished before the plan folder existed (the name is `[files] done`) |
+| the files of `[files] scan` and `[[sections]]` | text that `check` scans; numbered sections that steps name |
 
-## Commands (baseline)
+**Step fields.** Core: `id`, `title`, `stage`, `run` (int), `kind`, `status` (`open`, `in_progress`, `waits`, `done`,
+`dropped`: fixed), `commit`, `hours` (`[low, high]`), `depends_on` (step ids), `needs`, `decisions` (decision ids),
+`may_change`, `tests`, `stop_rules`, all required; optional `gates`, `replaced_by` (a step id), `wait` (a table).
+Project fields come from `[fields]`. A field the schema does not know is a warning.
+
+## plan.toml
+
+The minimal file:
+
+    [ids]
+    step = ['T-\d+']
+
+Every other key has a default. An unknown key is a warning (`W-CONFIG-KEY`); a wrong type, a missing required key, a
+bad pattern or malformed TOML stops every command with one line on stderr and exit 2.
+
+| Key | Type, default | Meaning |
+| --- | --- | --- |
+| `[ids] step` | list of regexes, required | step id patterns: every step id must match one; a text mention of a matching id that is no step is a warning |
+| `[steps] kinds` | list, `[]` | the allowed step kinds; empty: any kind |
+| `[steps] need_may_change` | list of kinds, `[]` | an open step of these kinds without `may_change` is a warning |
+| `[steps] proceed_past_waits`, `close_without_commit` | lists of kinds, `[]` | kinds a waiting dependency does not block, kinds that may close without a commit (used from PT-5 and PT-10) |
+| `[fields] <name>` | inline table | a project field: `type` (`str`, `int`, `float`, `bool`, `list[str]`, `list[int]`, `list[float]`, `table`; required), `required` (false), `enum` (allowed values), `ref` (`step`, `decision` or a `[[sections]]` id: every value must exist), `text` (scanned for mentions, from PT-4), `brief` (a label: shown on the brief's `Hours:` line), `brief_section` (a heading: shown as a brief section), `run` (shown in `run <n>` unless empty or `none`) |
+| `[[sections]]` | `id`, `file`, `heading` required | numbered sections of a plan file: `heading` is a regex (multi-line) whose group 1 is the number; `name` (messages and the check summary; default: the id), `title` (the brief's heading), `prefix` (how `affects` and the graph name one, such as `S-3`), `mention` (a regex whose groups are numbers named in texts; each must exist) |
+| `[decisions] letters` | string, `"abcde"` | answer letters; a choice value is letters joined by `+` |
+| `[decisions] connectors` | list, `["+", "and", "or", ",", "/"]` | words and signs between letters in a mention such as `D2 a and c` |
+| `[decisions] status` | table, `{binding = "in_force", open = "open", superseded = "replaced", info = "not_ours"}` | the plan's status names and what each means; a `replaced` decision must name `superseded_by` and may not be used |
+| `[decisions] ignore` | string, `"plan-check: ignore"` | a line holding it is not checked |
+| `[decisions] separators`, `sub_answers` | list `[]`, regex `""` | mention forms and labelled sub-answers (used from PT-4) |
+| `[files] scan` | list of paths or globs, `[]` | plan files `check` scans; a listed path that is missing is a warning |
+| `[files] done` | string, `"done.toml"` | the file of steps finished before the plan folder existed |
+| `[[forbid]]` | `pattern`, `message` | a line matching the regex is an error with that message |
+| `[brief] preamble` | string, `""` | lines printed under the brief's title |
+| `[brief] empty` | table, `{}` | the text for an empty `depends_on`, `decisions`, `may_change`, `tests` or `stop_rules` list (defaults: `nothing`, `none named`, `(nothing listed)`, `none listed`, `none`) |
+| `[project] name`, `repo`, `branch` | strings, `""` | the name (graph title); the project repository relative to the plan folder (`who` takes paths under it), the integration branch (from PT-9) |
+| `[git] trailer`, `companions`, `protected` | `"Plan-Step"`, `[]`, `[]` | the git link (from PT-9) |
+| `[history] vcs`, `track` | `"none"` (`nested-git`, `project-git`, `none`), `[]` | plan history (from PT-13) |
+| `[tool] version`, `sha256` | strings, `""` | the plan.py this plan was checked with (from PT-15) |
+
+## Commands
 
 | Command | Does |
 | --- | --- |
-| `check [--stage S] [--scan FILE ...]` | validates everything; prints `ERROR:` and `warning:` lines, then a summary line |
+| `check [--stage S] [--scan FILE ...]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings`) |
 | `ready [--all]` | open steps whose dependencies are done, in run order; `--all` adds the blocked ones |
-| `brief <step>` | what a build agent reads: the step, its dependencies, its decisions' binding values |
+| `brief <step>` | what a build agent reads: the step, its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says |
 | `done <step> <sha>` | marks a step done (front matter and change log) |
-| `who <path>` | the steps whose `may_change` covers a path |
-| `affects <id>`, `deps <step>`, `run <n>` | queries over decisions, dependencies and runs |
+| `who <path>` | the steps whose `may_change` covers a path (relative to the repository; an absolute path under `[project] repo` works too) |
+| `affects <id>`, `deps <step>`, `run <n>` | queries over decisions, sections, dependencies and runs |
 | `graph [--out DIR]` | writes graph.json and graph.md |
 | `snapshot <label>` | copies the plan into `.history/` |
-| `notes <old-plan.md>` | one-time conversion helper |
 
-Exit codes (baseline): 0 ok; 1 errors found, or an unknown step or run; 2 usage error.
+**Exit codes:** 0 ok; 1 findings (check found an error), or an unknown step or run (until PT-8); 2 usage or
+configuration error; 3 refused state change; 4 environment (Python below 3.11).
+
+**Findings.** Every check reports a record `(code, severity, where, step, msg)`: `code` is `E-<AREA>-<WHAT>` for an
+error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `where` is a plan-relative file with
+`:<line>` when known; `step` the step id or empty. The text line is `ERROR: <where>: <msg>` or
+`warning: <where>: <msg>`; `--json` (PT-8) gives `{"code", "where", "step", "msg"}`. Codes so far:
+
+| Area | Codes |
+| --- | --- |
+| configuration | `W-CONFIG-KEY` |
+| loading | `E-TOML`, `E-DECISION-ID`, `E-DECISION-DUP`, `E-DONE-DUP`, `E-STAGE-DUP`, `E-RUN-DUP`, `E-FRONT-MATTER`, `E-STEP-ID`, `E-STEP-DUP`, `E-SECTION-DUP` |
+| decisions and done entries | `E-DECISION-FIELD`, `E-DECISION-STATUS`, `E-DECISION-SUPERSEDED-BY`, `E-DONE-STATUS`, `E-DONE-TWICE` |
+| stages and runs | `W-ORDER-MISSING`, `E-RUN-STAGE`, `E-RUN-STEP`, `E-RUN-TWICE`, `W-DONE-NO-RUN`, `E-RUN-MISMATCH`, `E-STAGE-MISMATCH` |
+| step fields (the schema) | `E-STEP-ID-PATTERN`, `E-FIELD-MISSING`, `E-FIELD-TYPE`, `E-FIELD-ENUM`, `E-FIELD-REF`, `W-FIELD-UNKNOWN`, `E-KIND`, `E-STATUS`, `E-HOURS`, `E-DONE-NO-COMMIT`, `W-SCOPE-MISSING`, `E-DEP-UNKNOWN`, `E-DEP-CYCLE`, `E-DECISION-UNKNOWN`, `E-DECISION-REPLACED` |
+| texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
+
+## Converting an old single-file plan: convert/notes.py
+
+    python3 -I convert/notes.py [--plan DIR] notes OLD.md [--from-heading TEXT] [--out FILE]
+    python3 -I convert/notes.py [--plan DIR] check [--stage S]
+
+A one-time helper, moved out of `plan.py`: `notes` lists an old plan's add-on notes (`- From <somewhere>: ...`) into
+`<plan folder>/notes.json` (owner patterns: `--step-id`, `--owner-line`, `--stage-heading`); `check` sees that every
+note was merged into a step (its `merged_notes` field, `--field`) or dropped with a reason in a `dropped*.md` file
+(`- <note id>: <reason>`), and prints `N notes; N errors` (exit 1 on errors). `--plan` defaults to the working
+directory.
 
 ## Tests
 
@@ -48,8 +118,12 @@ Exit codes (baseline): 0 ok; 1 errors found, or an unknown step or run; 2 usage 
 Run from the repository root; `unittest` only; the suite stays under 60 s.
 
 - `tests/plantest.py`: shared helpers. `PlanTestCase.fixture(name)` copies a fixture into a temporary folder,
-  `plan(dir, ...)` runs `python -I plan.py --plan dir ...`, `assertGolden(rel, text)` compares with
+  `plan(dir, ...)` runs `python -I plan.py --plan dir ...`, `call_plan(dir, ...)` makes the same call inside the
+  test process (a fresh load each time; for bulk comparisons), `assertGolden(rel, text)` compares with
   `tests/golden/<rel>`; also readers for check, ready and who output and scratch git repositories.
+- `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_python.py` (the version gate under
+  the Command Line Tools' Python 3.9 when present, no API newer than 3.11, no project words in `plan.py`),
+  `test_convert_notes.py`; the other modules hold the defect tests by area.
 - `tests/golden/`: expected outputs. `PLAN_UPDATE_GOLDEN=1 python3 -I -m unittest discover -s tests` rewrites them;
   a commit that changes goldens lists them in its message.
 - Known defects of the baseline are tests marked `@unittest.expectedFailure`, each naming the step that fixes it;
@@ -61,7 +135,7 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 
 | Fixture | Holds | Shows (baseline) |
 | --- | --- | --- |
-| `two-step` | a valid plan: T-1 done in done.toml, T-2 open with a kind of its own and no Unity-style fields; a two-line plan.toml | 5 errors and 5 warnings on a valid plan |
+| `two-step` | a valid plan: T-1 done in done.toml, T-2 open with a kind of its own and no Unity-style fields; a two-line plan.toml | 5 errors and 5 warnings on a valid plan (v1: 0 and 0) |
 | `d1` | an open decision, an open external need, a free-text need | the blocked steps are listed as READY |
 | `d2` | wrong values after `=`, `:`, `( )`, `„ “`, `→`; "D8 a short clip"; "LC2 Q1 b" against "Q1 a, Q2 a" | only the plain form is checked |
 | `d3` | an alias equal to another decision's id; an alias used twice | no error; brief prints another decision's value |
@@ -72,10 +146,10 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `d8` | a need, file globs and tests | dangling graph edges; `graph` writes into the plan |
 | `d9` | two snapshots in one second | the second one crashes |
 | `d10` | single-quoted strings in a step's front matter, then `done` | the step no longer parses |
-| `minor-ids` | a mention of a step id that does not exist | not reported (only `C-<n>` ids are known) |
+| `minor-ids` | a mention of a step id that does not exist | not reported (v0 knew one fixed id style; v1 reports it) |
 | `minor-look` | wrong values in `look`, `scenes` and `stop_rules` | only `stop_rules` is checked |
-| `minor-notes` | a malformed notes.json | every command crashes |
-| `rich-sample` | five steps, eight decisions, one stage, project fields, scanned files; invented content | a valid plan (0 errors, 0 warnings) for goldens |
+| `minor-notes` | a malformed notes.json | every command crashes (v1: only `convert/notes.py` reads it) |
+| `rich-sample` | five steps, eight decisions, one stage, project fields, a numbered-sections file, scanned files, a brief preamble; invented content | a valid plan (0 errors, 0 warnings) for goldens |
 
 ## Local data: tests/local/
 
@@ -97,9 +171,11 @@ bytes; exit 0, or 2 when SRC is not as described (then it writes nothing):
 | `v0-golden/` | v0's output on `real-plan/` (mirrored): `index.json` lists each call's arguments, exit code, stderr and stdout file; the calls are `check`, `ready`, `ready --all`, `brief` of every step file, `run` of every run and `who` of every distinct `may_change` entry |
 | `__init__.py` | written only when missing: it makes the folder a package, so `discover` runs its tests |
 
-Written by hand and never touched by the tool: `real.plan.toml` (the real plan's configuration for v1),
-`real-plan.expected` (the findings v1 must report on `real-plan/`; one line per finding, each with its reason) and
-the local test modules (`test_*.py`), which assert the real plan's facts. In `tests/plantest.py`: the paths
+Written by hand and never touched by the tool: `real.plan.toml` (the real plan's configuration for v1; the local
+tests pass it with `--config`, so `real-plan/` stays as the tool wrote it), `real-plan.expected` (the findings v1 must
+report on `real-plan/`: lines starting with `#` are comments, every other line is one `ERROR:` or `warning:` line of
+`check` exactly as printed, with its reason in the comment lines directly above it) and the local test modules
+(`test_*.py`), which assert the real plan's facts. In `tests/plantest.py`: the paths
 (`REAL_PLAN`, `REAL_COMMITS`, `RUN_SCRIPTS`, `V0_PY`, `V0_GOLDEN`, `REAL_TOML`, `REAL_EXPECTED`),
 `requires_local(name, ...)` (skip unless those parts exist), `read_goldens()` and `load_module(path)`. v0 makes its
 goldens in one process (`run_tool` in `fill_local.py`: the plan is loaded once for the read commands); they equal

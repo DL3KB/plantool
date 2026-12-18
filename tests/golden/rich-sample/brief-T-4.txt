@@ -1,0 +1,24 @@
+# Brief for T-4: Tide table and harbor notes  (stage A, run 2, docs, status open)
+
+Read rules.md first: the brief and rules.md beat every other note.
+Hours: [0.5, 1.0]   Scenes: none   PlayMode classes needed: False
+
+## Depends on
+- T-3 Gulls on the pier: open
+
+## Decisions this step relies on (binding values)
+- X1 = one tide table in data.md (orchestrator, 2026-01-12): The tide times live in one table in data.md; steps refer to it instead of copying times.
+
+## May change
+- Docs/Harbor.md
+- Assets/Beacon/Data/TideTable.asset
+
+## Tests
+- none listed
+
+## Stop rules
+- none besides rules.md
+
+## The step
+## What to write
+The tide table in data.md becomes TideTable.asset (X1), and Docs/Harbor.md describes T-3's gulls.

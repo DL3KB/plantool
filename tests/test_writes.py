@@ -6,7 +6,7 @@ import os
 import re
 import unittest
 
-from plantest import PlanTestCase, make_repo, read_front_matter, requires_git
+from plantest import CONVERT_NOTES, PlanTestCase, make_repo, read_front_matter, requires_git, run_plan
 
 
 class Snapshots(PlanTestCase):
@@ -56,24 +56,31 @@ class SingleQuotedFrontMatter(PlanTestCase):
 
 
 class MalformedNotes(PlanTestCase):
-    """minor-notes: a valid plan whose notes.json is cut short."""
+    """minor-notes: a valid plan whose notes.json is cut short. From PT-3 on only convert/notes.py reads notes.json
+    (plan.py's core knows no notes), so the test runs its check."""
 
     def test_the_fixture_is_malformed(self):
         with self.assertRaises(json.JSONDecodeError):
             json.loads((self.fixture('minor-notes') / 'notes.json').read_text(encoding='utf-8'))
 
+    def test_plan_py_no_longer_reads_notes_json(self):
+        """PT-3: the core knows no notes, so the malformed notes.json does not stop plan.py check."""
+        res = self.plan(self.fixture('minor-notes'), 'check')
+        self.assertNoTraceback(res)
+        self.assertEqual(res.code, 0, res.text)
+
     @unittest.expectedFailure
     def test_a_malformed_notes_json_gives_one_line_with_file_line_and_column(self):
-        """Fixed in PT-7 (malformed files give one line with file, line and column, and exit 2; v0 crashes with a
-        traceback in every command). From PT-3 on only convert/notes.py reads notes.json: the step that makes this
-        pass points the command below at it, with the same assertions."""
+        """Fixed in PT-7 (malformed files give one line with file, line and column, and exit 2; v0 crashed with a
+        traceback in every command). PT-3 moved the reading of notes.json, unchanged, to convert/notes.py; the
+        assertions are the same as before."""
         plan = self.fixture('minor-notes')
         try:
             json.loads((plan / 'notes.json').read_text(encoding='utf-8'))
             line = col = 0                   # test_the_fixture_is_malformed reports this case
         except json.JSONDecodeError as e:
             line, col = e.lineno, e.colno
-        res = self.plan(plan, 'check')
+        res = run_plan(plan, 'check', tool=CONVERT_NOTES)
         self.assertNoTraceback(res)
         self.assertEqual(res.code, 2, res.text)
         rx = re.compile(r'notes\.json\D.*\b%d\b.*\b%d\b' % (line, col))

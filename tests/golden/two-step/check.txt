@@ -1,11 +1,1 @@
-warning: steps/T-2.md:1: mentions C-5, which is neither a step file nor in done.toml
-warning: rules.md is missing
-warning: own-calls.md is missing
-warning: data.md is missing
-warning: mockups.md is missing
-ERROR: steps/T-2.md: missing field own_calls
-ERROR: steps/T-2.md: missing field merged_notes
-ERROR: steps/T-2.md: missing field scenes
-ERROR: steps/T-2.md: missing field playmode
-ERROR: steps/T-2.md: kind 'feature' not in ['apk', 'build', 'docs', 'refresh', 'review', 'stage-end']
-1 step files, 1 done entries, 1 decisions, 2 runs, 0 own calls, 0 notes; 5 errors, 5 warnings
+1 step files, 1 done entries, 1 decisions, 2 runs; 0 errors, 0 warnings

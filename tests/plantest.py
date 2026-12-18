@@ -2,6 +2,8 @@
 
 - run_plan / PlanTestCase.plan: run plan.py as a subprocess (python -I plan.py --plan DIR ...), with an environment
   stripped of GIT_* and PLAN_* variables and git's global and system config switched off.
+- call_plan: the same call inside the test process (main(argv) of plan.py v1, a fresh load of the plan every call,
+  PLAN_* variables hidden): for bulk comparisons that would take too long as separate processes.
 - PlanTestCase.fixture: a temporary copy of tests/fixtures/<name>; tests never write into tests/fixtures/ or
   tests/local/ themselves.
 - PlanTestCase.assertGolden: compare with tests/golden/<rel>; PLAN_UPDATE_GOLDEN=1 rewrites the golden instead.
@@ -10,8 +12,10 @@
 - tests/local/ (git-ignored; tools/fill_local.py fills it): the REAL_* and V0_* paths, requires_local (skip unless
   a part of it exists), read_goldens (the baseline's outputs kept in v0-golden/), load_module (import a tools/ file).
 """
+import contextlib
 import difflib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -40,6 +44,7 @@ V0_GOLDEN = LOCAL / 'v0-golden'             # v0's output on real-plan/: index.j
 REAL_TOML = LOCAL / 'real.plan.toml'        # the real plan's plan.toml for v1
 REAL_EXPECTED = LOCAL / 'real-plan.expected'    # the findings v1 must report on real-plan/
 FILL_LOCAL = ROOT / 'tools' / 'fill_local.py'
+CONVERT_NOTES = ROOT / 'convert' / 'notes.py'
 UPDATE_GOLDEN = os.environ.get('PLAN_UPDATE_GOLDEN') == '1'
 TIMEOUT = 60
 GIT_DATE = '2026-01-01T12:00:00+00:00'
@@ -90,6 +95,25 @@ def run_plan(plan_dir, *args, tool=PLAN_PY, cwd=None, env=None, timeout=TIMEOUT)
     p = subprocess.run(cmd, cwd=cwd, env=clean_env(env), capture_output=True, text=True, encoding='utf-8',
                        errors='replace', timeout=timeout)
     return Result(p.returncode, p.stdout, p.stderr)
+
+
+def call_plan(plan_dir, *args, tool=PLAN_PY):
+    """run_plan inside this process: main(['--plan', plan_dir, *args]) of the tool (plan.py v1: main(argv) returns
+    the exit code and loads the plan afresh, so no state is shared between calls), with stdout and stderr captured
+    and the PLAN_* variables hidden. argparse's exit (code 2) is caught. Use run_plan for anything that writes."""
+    module = load_module(tool)
+    argv = (['--plan', str(plan_dir)] if plan_dir is not None else []) + [str(a) for a in args]
+    hidden = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('PLAN_')}
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = module.main(argv)
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else 2
+    finally:
+        os.environ.update(hidden)
+    return Result(code, out.getvalue(), err.getvalue())
 
 
 # ---------------------------------------------------------------- reading the text output

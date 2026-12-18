@@ -13,15 +13,14 @@ class TwoStep(PlanTestCase):
     text mentions C-5, which is no step id under the configured T-<n> ids. Its plan.toml is the two-line minimum."""
 
     def test_check_output_is_pinned(self):
-        """Pinned on the v0 baseline: 5 errors (four missing Unity-style fields, the kind) and 5 warnings (the C-5
-        mention, four missing files) on a valid plan. PT-3 re-pins this golden to v1's 0 errors and 0 warnings
-        (planned there)."""
+        """v1 (PT-3 on): 0 errors and 0 warnings on this valid plan with its two-line plan.toml, exit 0, the
+        summary pinned. (The v0 baseline gave 5 errors and 5 warnings here: four missing Unity-style fields, the
+        kind; the C-5 mention, four missing files.)"""
         res = self.plan(self.fixture('two-step'), 'check')
-        self.assertEqual(counts(res.out), (5, 5), res.text)
-        self.assertEqual(res.code, 1, res.text)
+        self.assertEqual(counts(res.out), (0, 0), res.text)
+        self.assertEqual(res.code, 0, res.text)
         self.assertGolden('two-step/check.txt', res.out)
 
-    @unittest.expectedFailure
     def test_valid_plan_checks_clean(self):
         """Fixed in PT-3 (reuse blockers): with its two-line plan.toml the valid plan gives 0 errors, 0 warnings,
         exit 0."""
@@ -51,9 +50,8 @@ class Fixtures(PlanTestCase):
                     tomllib.load(f)
 
     def test_every_fixture_loads_without_a_traceback(self):
+        """minor-notes included: from PT-3 on plan.py does not read its malformed notes.json (test_writes.py)."""
         for name in FIXTURE_NAMES:
-            if name == 'minor-notes':          # its malformed notes.json is the point (test_writes.py)
-                continue
             with self.subTest(fixture=name):
                 res = self.plan(self.fixture(name), 'check')
                 self.assertNoTraceback(res)

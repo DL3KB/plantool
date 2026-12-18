@@ -1,0 +1,9 @@
+Run 1 (A): Lamps and fog
+  T-1          done        build     2.0-3.0 h  Lamp prefab and its glow
+  T-2          done        build     1.5-2.5 h  Fog volume over the harbor  scenes: Assets/Scenes/Harbor.unity: one FogVolume object, no other change
+  REV-1        done        review    1.0-1.5 h  Run 1 review and fix
+  hours 4.5-7
+  review lens 1: behaviour
+  review lens 2: tests and goldens
+  review lens 3: scope and safety
+  look checkpoint: the lamp's glow and colour (LC1)

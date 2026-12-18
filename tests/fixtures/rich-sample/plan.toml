@@ -21,6 +21,10 @@ look = { type = "str", text = true, brief_section = "Look checkpoint" }
 id = "own_call"
 file = "own-calls.md"
 heading = '^## OC-(\d+)\b'
+name = "own call"                  # in messages and the check summary ("3 own calls")
+title = "Own calls"                # the brief's heading
+prefix = "OC-"                     # affects OC-3, graph nodes
+mention = '\b[Oo]wn calls? (\d+)(?:\s*(?:,|and)\s*(\d+))*'   # numbers named in texts must exist
 
 [decisions]
 letters = "abcde"
@@ -43,3 +47,7 @@ protected = ["ProjectSettings/**", "Packages/**"]
 
 [history]
 vcs = "none"
+
+[brief]
+preamble = "Read rules.md first: the brief and rules.md beat every other note."
+empty = { stop_rules = "none besides rules.md" }

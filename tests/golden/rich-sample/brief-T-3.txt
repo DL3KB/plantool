@@ -1,0 +1,45 @@
+# Brief for T-3: Gulls on the pier  (stage A, run 2, build, status open)
+
+Read rules.md first: the brief and rules.md beat every other note.
+Hours: [2.0, 4.0]   Scenes: Assets/Scenes/Harbor.unity: six gull spawn points on the pier   PlayMode classes needed: True
+
+## Depends on
+- REV-1 Run 1 review and fix: done at 9e8d7c6
+
+## Decisions this step relies on (binding values)
+- D4 = b (binding, 2026-01-12): Gulls sit on the pier (b), not on the roof (a).
+- LC1 = Q1 a, Q2 b (binding, 2026-01-12): Keep the lamp's size as drawn (Q1 a); make its colour warmer (Q2 b).
+
+## Own calls
+## OC-1 Lamp timing
+Lamps switch on ten minutes before dusk and off at dawn.
+
+## OC-3 Gull count
+At most six gulls sit on the pier at once.
+
+
+## May change
+- Assets/Beacon/Gulls/**
+- Assets/Scenes/Harbor.unity
+- Assets/Beacon/Tests/PlayMode/GullTests.cs
+
+## Tests
+- GullTests
+- HarborSceneTests
+
+## Stop rules
+- Stop if a gull model is not approved yet: build the rest and report it.
+
+## Look checkpoint
+The pier at dusk: gulls on the pier as D4 b says, the lamp's colour as LC1 Q2 b says.
+
+## The step
+## What to build
+Gulls sit on the pier (D4 b), at most as many as own call 3 allows. They leave when the lamp switches on (own call 1).
+The lamp keeps its size (LC1 Q1 a).
+
+## Tests and checks
+GullTests covers the spawn count; HarborSceneTests loads the scene.
+
+## Later steps that depend on this one (edit their text directly if your work changes what they need)
+T-4

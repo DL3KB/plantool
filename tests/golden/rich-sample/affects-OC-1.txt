@@ -1,0 +1,3 @@
+## OC-1 Lamp timing
+  T-1          done   run 1  Lamp prefab and its glow
+  T-3          open   run 2  Gulls on the pier

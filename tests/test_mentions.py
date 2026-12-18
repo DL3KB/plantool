@@ -78,9 +78,9 @@ class AliasCollisions(PlanTestCase):
 class StepIds(PlanTestCase):
     """minor-ids: step ids T-<n> (configured in plan.toml); T-2's text mentions T-1 and the missing T-7."""
 
-    @unittest.expectedFailure
     def test_a_mention_of_a_missing_step_is_reported(self):
-        """Fixed in PT-3 or PT-4 (minor: v0 knows only C-<n> step ids): the mention of T-7 is reported."""
+        """Fixed in PT-3 (minor: v0 knew only C-<n> step ids; v1 takes them from [ids] step): the mention of T-7 is
+        reported."""
         res = self.plan(self.fixture('minor-ids'), 'check')
         errors, warnings = findings(res.out)
         self.assertTrue(naming(errors + warnings, 'T-7'), res.text)
