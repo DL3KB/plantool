@@ -1,0 +1,28 @@
+{
+  "schema": "plan/1",
+  "command": "affects",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "id": "W1",
+    "type": "decision",
+    "target": {
+      "id": "D1",
+      "value": "b",
+      "status": "binding",
+      "meaning": "Lamps glow softly (b) instead of blinking (a)."
+    },
+    "steps": [
+      {
+        "id": "T-1",
+        "title": "Lamp prefab and its glow",
+        "stage": "A",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [2.0, 3.0]
+      }
+    ]
+  }
+}

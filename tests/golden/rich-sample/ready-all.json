@@ -1,0 +1,43 @@
+{
+  "schema": "plan/1",
+  "command": "ready",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "steps": [
+      {
+        "id": "T-3",
+        "title": "Gulls on the pier",
+        "stage": "A",
+        "run": 2,
+        "kind": "build",
+        "status": "open",
+        "hours": [2.0, 4.0],
+        "ready": true,
+        "blockers": [],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "T-4",
+        "title": "Tide table and harbor notes",
+        "stage": "A",
+        "run": 2,
+        "kind": "docs",
+        "status": "open",
+        "hours": [0.5, 1.0],
+        "ready": false,
+        "blockers": [
+          {
+            "kind": "dep",
+            "id": "T-3",
+            "reason": "dependency T-3 is open"
+          }
+        ],
+        "notes": [],
+        "gates": []
+      }
+    ]
+  }
+}

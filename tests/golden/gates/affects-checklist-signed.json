@@ -1,0 +1,29 @@
+{
+  "schema": "plan/1",
+  "command": "affects",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "id": "checklist-signed",
+    "type": "external",
+    "target": {
+      "id": "checklist-signed",
+      "title": "The package checklist answered, or the developer's word",
+      "kind": "approval",
+      "status": "open",
+      "mode": "gate"
+    },
+    "steps": [
+      {
+        "id": "PACK",
+        "title": "The package",
+        "stage": "S2",
+        "run": 3,
+        "kind": "package",
+        "status": "open",
+        "hours": [1.0, 2.0]
+      }
+    ]
+  }
+}

@@ -6,19 +6,23 @@ stages/*.toml, steps/<id>.md and the files its plan.toml names. README.md descri
 the commands and the exit codes.
 
 Commands (python3 -I plan.py <command> -h for details):
-  check [--stage S] [--scan FILE ...]   validate everything; exit 1 on errors
-  ready [--all]                         open steps without a blocker, in run order; --all adds the blocked ones
+  check [--stage S] [--scan FILE ...] [--strict]   validate everything; exit 1 on errors (--strict: on any finding)
+  ready [--all] [--run N]               open steps without a blocker, in run order; --all adds the blocked ones
   brief <step>                          what a build agent reads: the step, its decisions' binding values, its sections
   done <step> <sha> [--force REASON]    mark a step done (front matter + change log); the same sha again: no-op
   who <path>                            steps whose may_change matches a repository path (git's glob rules)
-  affects <id>                          steps that use a decision or a numbered section, or depend on a step
+  affects <id>                          steps that use a decision, an external or a numbered section, or depend on
+                                        a step
   deps <step>                           upstream and downstream steps
   run <n>                               the steps of a run in order
-  graph [--out DIR]                     graph.json + graph.md (Mermaid per stage, indexes, hours)
+  graph [--mermaid] [--out DIR]         the typed graph on stdout (--mermaid: one flowchart per stage); files only
+                                        with --out (graph.json and graph.md)
   snapshot <label>                      copy the plan into .history/ before edits (a unique name)
-The plan folder: --plan DIR, else $PLAN_DIR, else the nearest folder upwards from the working directory that holds a
-plan.toml, else ../plan next to this file. The configuration: --config FILE, else $PLAN_CONFIG, else
-<plan folder>/plan.toml.
+Output: results on stdout, diagnostics on stderr. --json (before or after the command) gives the read commands' result
+as one JSON document, {"schema": "plan/1", "command", "ok", "errors", "warnings", "data"}; --quiet leaves out
+summary and confirmation lines. The plan folder: --plan DIR, else $PLAN_DIR, else the nearest folder upwards from the
+working directory that holds a plan.toml, else ../plan next to this file. The configuration: --config FILE, else
+$PLAN_CONFIG, else <plan folder>/plan.toml.
 Exit codes: 0 ok; 1 findings; 2 usage or configuration error, or a malformed file ('<file>:<line>:<col>: <message>'
 on stderr); 3 refused state change; 4 environment. Every write is atomic; read commands write nothing.
 """
@@ -38,6 +42,7 @@ import errno  # noqa: E402
 import glob  # noqa: E402
 import graphlib  # noqa: E402
 import json  # noqa: E402
+import math  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
@@ -101,6 +106,72 @@ class Fatal(Exception):
     def __init__(self, code, msg, plain=False):
         super().__init__(msg)
         self.code, self.msg, self.plain = code, msg, plain
+
+
+# ---------------------------------------------------------------- output: the JSON envelope and the order rule
+#
+# Results go to stdout, diagnostics to stderr. With --json a read command prints one JSON document whenever it exits
+# 0 or 1: {"schema": "plan/1", "command", "ok", "errors", "warnings", "data"}, keys in that order, ok true exactly
+# when the exit code is 0, findings as {"code", "where", "step", "msg"}. On exit 2, 3 or 4 stdout stays empty and
+# stderr says why. The order rule: lists of steps keep plan order (the runs in order, each run's steps as listed) and a
+# field's list keeps the field's order; every other collection is sorted in natural id order (T-9 before T-10). So
+# identical input gives identical bytes, whatever the order of the files and of the entries in them.
+
+JSON_SCHEMA = 'plan/1'
+DIGITS = re.compile(r'([0-9]+)')
+
+
+def natural_key(s):
+    """The sort key of natural id order: digit runs compare as numbers (T-9 before T-10, steps/T-9.md:12 before
+    steps/T-10.md:3); the text itself breaks ties."""
+    s = str(s)
+    return tuple(int(p) if i % 2 else p for i, p in enumerate(DIGITS.split(s))), s
+
+
+def finding_key(f):
+    return natural_key(f.where), f.code, natural_key(f.step), f.msg
+
+
+def jsonable(v):
+    """A TOML or plan value as JSON can hold it: dates and times in ISO form, nan and inf as text, tuples as lists."""
+    if isinstance(v, dict):
+        return {str(k): jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [jsonable(x) for x in v]
+    if isinstance(v, float) and not math.isfinite(v):
+        return str(v)
+    if isinstance(v, (datetime.date, datetime.time)):
+        return v.isoformat()
+    return v
+
+
+def json_dump(v, depth=0):
+    """v as JSON text, indented by two spaces per level, with a list that holds no table or list on one line
+    ("hours": [1.0, 2.0]); keys in their order; UTF-8 text as it is."""
+    pad, inner = '  ' * depth, '  ' * (depth + 1)
+    if isinstance(v, dict) and v:
+        return '{\n' + ',\n'.join(f'{inner}{json.dumps(k, ensure_ascii=False)}: {json_dump(x, depth + 1)}'
+                                  for k, x in v.items()) + f'\n{pad}}}'
+    if isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
+        return '[\n' + ',\n'.join(inner + json_dump(x, depth + 1) for x in v) + f'\n{pad}]'
+    return json.dumps(v, ensure_ascii=False, allow_nan=False)
+
+
+def json_text(command, findings, data, code):
+    """The JSON envelope of a command's result as text (findings: its errors and warnings, data: its result or None);
+    ok is true exactly when code is 0."""
+    doc = {'schema': JSON_SCHEMA, 'command': command, 'ok': code == EXIT_OK,
+           'errors': [f.as_dict() for f in sorted((f for f in findings if f.severity == 'error'), key=finding_key)],
+           'warnings': [f.as_dict() for f in sorted((f for f in findings if f.severity != 'error'),
+                                                    key=finding_key)],
+           'data': jsonable(data)}
+    return json_dump(doc) + '\n'
+
+
+def json_out(command, findings, data, code):
+    """Print the JSON envelope (json_text) on stdout and return code."""
+    sys.stdout.write(json_text(command, findings, data, code))
+    return code
 
 
 # ---------------------------------------------------------------- files: reading, malformed files, safe writes
@@ -960,7 +1031,7 @@ class Plan:
         self.mentions = []             # what check read: (where, Mention) of every decision mention it compared
         self.suppressions = 0          # ignore directives in the texts check read
         self._values, self._names_rx = {}, None
-        self._ids, self._readiness = None, {}
+        self._ids, self._readiness, self._order, self._ranks = None, {}, None, None
         self._malformed = []           # the Malformed lines of the files that do not parse
         self._load()
         if self._malformed:
@@ -1028,9 +1099,9 @@ class Plan:
                     owners[a].append(i)
         for a, ids in owners.items():
             if a in self.decisions:
-                self.bad_names[a] = f'alias {a} of {and_list(ids)} is also a decision id'
+                self.bad_names[a] = f'alias {a} of {and_list(sorted(ids, key=natural_key))} is also a decision id'
             elif len(ids) > 1:
-                self.bad_names[a] = f'alias {a} is used by {and_list(ids)}'
+                self.bad_names[a] = f'alias {a} is used by {and_list(sorted(ids, key=natural_key))}'
             else:
                 self.aliases[a] = ids[0]
         for msg in self.bad_names.values():
@@ -1166,16 +1237,28 @@ class Plan:
         return sorted(self.runs.values(), key=lambda r: (self.stage_rank(r.get('stage')), r.get('id', 0)))
 
     def ordered_step_ids(self):
-        out, seen = [], set()
-        for r in self.runs_in_order():
-            for s in r.get('steps', []):
-                if s not in seen:
-                    out.append(s)
-                    seen.add(s)
-        for s in sorted(self.all_ids()):
-            if s not in seen:
-                out.append(s)
-        return out
+        """Plan order: the runs in order (runs_in_order), each run's steps as it lists them, then the steps in no run
+        in natural id order. Kept: the plan does not change once loaded."""
+        if self._order is None:
+            out, seen = [], set()
+            for r in self.runs_in_order():
+                for s in r.get('steps', []):
+                    if s not in seen:
+                        out.append(s)
+                        seen.add(s)
+            out += sorted((s for s in self.all_ids() if s not in seen), key=natural_key)
+            self._order = out
+        return list(self._order)
+
+    def plan_order(self, ids):
+        """ids (step ids, without repeats) in plan order; ids that are no step come last, in natural id order."""
+        rank = self._rank()
+        return sorted(set(ids), key=lambda s: (rank.get(s, len(rank)), natural_key(s)))
+
+    def _rank(self):
+        if self._ranks is None:
+            self._ranks = {s: i for i, s in enumerate(self.ordered_step_ids())}
+        return self._ranks
 
     # ------------------------------------------------------------ decisions
 
@@ -1481,7 +1564,8 @@ def check_decisions(plan):
     cfg = plan.cfg
     deciders = cfg.decisions['deciders']
     loops = set()
-    for did, e in plan.decisions.items():
+    for did in sorted(plan.decisions, key=natural_key):     # natural order: a loop is named from its first id
+        e = plan.decisions[did]
         for f in ('value', 'status', 'meaning', 'date'):
             if not str(e.get(f, '')).strip():
                 plan.err('E-DECISION-FIELD', 'decisions.toml', f'{did}: missing {f}')
@@ -1671,8 +1755,8 @@ def cmd_check(plan, args):
     if not plan.order:
         plan.warn('W-ORDER-MISSING', 'stages/order.toml', 'no order list')
     run_of = {}
-    for rid, r in plan.runs.items():
-        where = f'stages/{r["_file"]}'
+    for r in plan.runs_in_order():     # plan order, whatever the order of the [[run]] tables
+        rid, where = r.get('id'), f'stages/{r["_file"]}'
         if r.get('stage') not in plan.stages:
             plan.err('E-RUN-STAGE', where, f'run {rid} has unknown stage {r.get("stage")!r}')
         for s in r.get('steps', []):
@@ -1706,7 +1790,7 @@ def cmd_check(plan, args):
         for field, text in plan.step_texts(e):
             scan_text(plan, f'{where} ({field})' if field else where, text, used, sid)
         named = e.get('decisions') if is_type('list[str]', e.get('decisions')) else []
-        missing = sorted(used - {plan.aliases.get(d, d) for d in named})
+        missing = sorted(used - {plan.aliases.get(d, d) for d in named}, key=natural_key)
         if missing:
             plan.warn('W-DECISION-UNNAMED', where, f'the text names {", ".join(missing)}; add to front matter '
                                                    f'decisions', sid)
@@ -1731,18 +1815,56 @@ def cmd_check(plan, args):
     for f in args.scan or []:
         scan_text(plan, f, read_text(f))
     findings = cfg.findings + plan.findings
+    code = exit_code(findings, args.strict)
+    if args.json:
+        return json_out('check', findings, {
+            'counts': {'step_files': len(plan.steps), 'done_entries': len(plan.done),
+                       'decisions': len(plan.decisions), 'externals': len(plan.externals), 'runs': len(plan.runs),
+                       'sections': {s['id']: len(plan.sections[s['id']]) for s in cfg.sections}},
+            'mentions': len(plan.mentions), 'suppressions': plan.suppressions}, code)
     warnings = [f for f in findings if f.severity == 'warning']
     errors = [f for f in findings if f.severity == 'error']
     for f in warnings + errors:
         print(f.line())
     counts = [f'{len(plan.steps)} step files', f'{len(plan.done)} done entries', f'{len(plan.decisions)} decisions',
               f'{len(plan.runs)} runs'] + [f'{len(plan.sections[s["id"]])} {s["name"]}s' for s in cfg.sections]
-    print(f'{", ".join(counts)}; {len(errors)} errors, {len(warnings)} warnings; '
-          f'{len(plan.mentions)} mentions checked, {plan.suppressions} suppressions')
-    return exit_code(findings)
+    if not args.quiet:
+        print(f'{", ".join(counts)}; {len(errors)} errors, {len(warnings)} warnings; '
+              f'{len(plan.mentions)} mentions checked, {plan.suppressions} suppressions')
+    return code
 
 
 # ---------------------------------------------------------------- queries
+#
+# Each read command computes its result once and prints it as text or, with --json, as the envelope (json_out).
+# brief, ready, run and who keep v0's text layout and only add lines.
+
+def step_json(plan, sid):
+    """A step as the JSON results name it: id, title, stage, run, kind, status, hours (null when the plan has no
+    such value; the status of an unknown id is "unknown")."""
+    e = plan.entry(sid)
+    return {'id': sid, 'title': e.get('title'), 'stage': e.get('stage'), 'run': e.get('run'), 'kind': e.get('kind'),
+            'status': plan.status(sid), 'hours': e.get('hours')}
+
+
+def readiness_json(plan, sid, closed=False):
+    """{blockers, notes, gates} of a step as lists of {kind, id, reason}; empty for a closed step."""
+    r = Readiness((), (), ()) if closed else plan.readiness(sid)
+    return {'blockers': [b.as_dict() for b in r.blockers], 'notes': [b.as_dict() for b in r.notes],
+            'gates': [b.as_dict() for b in r.gates]}
+
+
+def refuse(plan, args, errors, note=''):
+    """A read command without a result (exit 1): with --json the envelope with the errors and data null; else the
+    error lines on stderr, then note (a 'plan.py: ...' line) when given."""
+    if args.json:
+        return json_out(args.cmd, plan.cfg.findings + list(errors), None, EXIT_FINDINGS)
+    for f in errors:
+        print(f.line(), file=sys.stderr)
+    if note:
+        print(f'plan.py: {note}', file=sys.stderr)
+    return EXIT_FINDINGS
+
 
 def readiness_lines(plan, sid, indent, blockers=None):
     """The lines ready and run print under a step: 'blocked by', 'notes' and 'gates', each a list joined by '; '."""
@@ -1755,18 +1877,37 @@ def readiness_lines(plan, sid, indent, blockers=None):
     return out
 
 
+def run_or_fail(plan, n, what):
+    """The [[run]] table of run n; Fatal (exit 2) when there is none."""
+    r = plan.runs.get(n)
+    if not r:
+        known = ', '.join(str(x) for x in sorted(plan.runs, key=natural_key)) or 'none'
+        raise Fatal(EXIT_USAGE, f'{what}: no run {n} (the runs: {known})')
+    return r
+
+
 def cmd_ready(plan, args):
-    """The open steps without a blocker (READY), in plan order; --all adds the blocked ones. The step line keeps v0's
-    layout ('waits for' names the dependencies that block); the lines below it name every other blocker, the notes
-    and the gates."""
-    shown = 0
-    for sid in plan.ordered_step_ids():
+    """The open steps without a blocker (READY), in plan order; --all adds the blocked ones; --run N keeps the steps of
+    run N. The step line keeps v0's layout ('waits for' names the dependencies that block); the lines below it name
+    every other blocker, the notes and the gates."""
+    ids = plan.ordered_step_ids()
+    if args.run is not None:
+        listed = set(run_or_fail(plan, args.run, f'ready --run {args.run}').get('steps', []))
+        ids = [s for s in ids if s in listed]
+    shown = []
+    for sid in ids:
         e = plan.steps.get(sid)
         if not e or e.get('status') != 'open':
             continue
-        blockers = plan.blockers(sid)
-        if blockers and not args.all:
+        if plan.blockers(sid) and not args.all:
             continue
+        shown.append(sid)
+    if args.json:
+        return json_out('ready', plan.cfg.findings, {'steps': [
+            dict(step_json(plan, sid), ready=not plan.blockers(sid), **readiness_json(plan, sid)) for sid in shown]},
+            EXIT_OK)
+    for sid in shown:
+        e, blockers = plan.steps[sid], plan.blockers(sid)
         mark = 'READY  ' if not blockers else 'blocked'
         hours = e.get('hours', ['?', '?'])
         line = f'{mark} {sid:12} run {e.get("run")}  {e.get("title")}  ({hours[0]}-{hours[-1]} h)'
@@ -1780,26 +1921,60 @@ def cmd_ready(plan, args):
         more = [b for b in blockers if b.reason not in plain]      # 'waits for' says all there is about these
         for x in readiness_lines(plan, sid, 8, more):
             print(x)
-        shown += 1
     if not shown:
         print('nothing ready')
-    return 0
+    return EXIT_OK
+
+
+def brief_json(plan, sid):
+    """The data of brief --json: the step, its project fields, needs, blockers, notes and gates, its dependencies, its
+    decisions with their binding values, its sections, may_change, tests, stop rules, brief sections, its text and
+    the later steps that depend on it (in plan order)."""
+    cfg, e = plan.cfg, plan.steps[sid]
+    decisions = []
+    for d in e.get('decisions', []):
+        did = plan.aliases.get(d, d)
+        x = plan.decisions.get(did)
+        decisions.append({'name': d, 'id': did if x else None, 'value': x.get('value') if x else None,
+                          'status': x.get('status') if x else None, 'date': x.get('date') if x else None,
+                          'decided_by': plan.decided_by(did) if x else None,
+                          'meaning': x.get('meaning') if x else None})
+    sections = []
+    for f, spec in cfg.fields.items():
+        sec = cfg.section(spec['ref'])
+        if sec is not None and e.get(f):
+            texts = plan.sections.get(sec['id'], {})
+            sections += [{'section': sec['id'], 'field': f, 'number': n, 'text': texts.get(n)}
+                         for n in (e[f] if isinstance(e[f], list) else [e[f]])]
+    return dict(
+        step=dict(step_json(plan, sid), commit=e.get('commit') or None),
+        preamble=cfg.brief['preamble'] or None,
+        fields={f: e[f] for f in cfg.fields if f in e},
+        needs=e.get('needs', []),
+        **readiness_json(plan, sid, e.get('status') in CLOSED),
+        depends_on=[{'id': d, 'title': plan.entry(d).get('title'), 'status': plan.status(d),
+                     'commit': plan.entry(d).get('commit') or None} for d in e.get('depends_on', []) or []],
+        decisions=decisions,
+        sections=sections,
+        may_change=e.get('may_change', []), tests=e.get('tests', []), stop_rules=e.get('stop_rules', []),
+        brief_sections=[{'field': f, 'heading': spec['brief_section'], 'value': e[f]}
+                        for f, spec in cfg.fields.items() if spec['brief_section'] and e.get(f)],
+        text=e.get('_body', '').strip(),
+        dependents=plan.plan_order(plan.downstream(sid)))
 
 
 def cmd_brief(plan, args):
     cfg = plan.cfg
     e = plan.steps.get(args.step)
     if not e:
-        print(f'no step file for {args.step}', file=sys.stderr)
-        return 1
+        raise Fatal(EXIT_USAGE, f'brief {args.step}: no step file for {args.step}')
     bad = plan.bad_names_in(args.step)
     if bad:
         # an ambiguous decision name: no brief rather than a wrong binding value
-        for name in bad:
-            print(error('E-DECISION-ALIAS', 'decisions.toml', plan.bad_names[name]).line(), file=sys.stderr)
-        print(f'plan.py: brief {args.step}: the step names {and_list(bad)}; fix decisions.toml first',
-              file=sys.stderr)
-        return EXIT_FINDINGS
+        return refuse(plan, args, [error('E-DECISION-ALIAS', 'decisions.toml', plan.bad_names[name]) for name in bad],
+                      f'brief {args.step}: the step names {and_list(bad)}; fix decisions.toml first')
+    if args.json:
+        return json_out('brief', cfg.findings, brief_json(plan, args.step), EXIT_OK)
     print(f'# Brief for {args.step}: {e.get("title")}  (stage {e.get("stage")}, run {e.get("run")}, {e.get("kind")}, '
           f'status {e.get("status")})')
     print()
@@ -1887,72 +2062,115 @@ def cmd_who(plan, args):
         found = scope_glob(str_list(e, 'may_change'), p)
         if found:
             hits.append((sid, found[0]))
+    if args.json:
+        return json_out('who', plan.cfg.findings, {'path': p, 'steps': [dict(step_json(plan, sid), via=g)
+                                                                        for sid, g in hits]}, EXIT_OK)
     for sid, g in hits:
         print(f'{sid:12} {plan.status(sid):8} run {plan.steps[sid].get("run")}  via {g}')
     if not hits:
         print('no step lists it')
-    return 0
+    return EXIT_OK
+
+
+def external_users(plan, xid):
+    """The step files (plan order) whose needs or gates, or their stage's, name the external xid."""
+    return [sid for sid in plan.ordered_step_ids() if sid in plan.steps and
+            any(xid in str_list(src, f) for src in (plan.steps[sid], plan.stage_of(sid)) for f in ('needs', 'gates'))]
 
 
 def cmd_affects(plan, args):
+    """What uses an id: the steps that name or mention a decision; the steps that need or gate on an external (or
+    whose stage does); the steps that refer to a numbered section; the steps that depend on a step."""
     x = args.id
     sec, n = plan.section_of(x)
     if x in plan.bad_names:
-        print(error('E-DECISION-ALIAS', 'decisions.toml', plan.bad_names[x]).line(), file=sys.stderr)
-        return EXIT_FINDINGS
+        return refuse(plan, args, [error('E-DECISION-ALIAS', 'decisions.toml', plan.bad_names[x])])
     if x in plan.decisions or x in plan.aliases:
         did = plan.aliases.get(x, x)
         d = plan.decisions[did]
-        print(f'{did} = {d.get("value")} ({d.get("status")}): {d.get("meaning")}')
-        for sid in plan.ordered_step_ids():
-            e = plan.steps.get(sid)
-            if not e:
-                continue
-            named = did in [plan.aliases.get(i, i) for i in e.get('decisions', [])]
-            if named or did in plan.mentioned(e):
-                print(f'  {sid:12} {e.get("status"):6} run {e.get("run")}  {e.get("title")}')
+        kind, head = 'decision', f'{did} = {d.get("value")} ({d.get("status")}): {d.get("meaning")}'
+        target = {'id': did, 'value': d.get('value'), 'status': d.get('status'), 'meaning': d.get('meaning')}
+        steps = [sid for sid in plan.ordered_step_ids() if sid in plan.steps and
+                 (did in [plan.aliases.get(i, i) for i in plan.steps[sid].get('decisions', [])]
+                  or did in plan.mentioned(plan.steps[sid]))]
+    elif x in plan.externals:
+        xe = plan.externals[x]
+        mode = xe.get('mode', 'start')
+        kind, head = 'external', f'{x} = {xe.get("status")} ({mode}): {xe.get("title")}'
+        target = {'id': x, 'title': xe.get('title'), 'kind': xe.get('kind'), 'status': xe.get('status'), 'mode': mode}
+        steps = external_users(plan, x)
     elif sec is not None:
-        print(plan.sections.get(sec['id'], {}).get(n, f'{x} missing').split('\n')[0])
+        title = plan.sections.get(sec['id'], {}).get(n)
+        kind, head = 'section', (title or f'{x} missing').split('\n')[0]
+        target = {'section': sec['id'], 'number': n, 'title': title.split('\n')[0].lstrip('#').strip() if title
+                  else None}
         fields = plan.section_fields(sec['id'])
-        for sid in plan.ordered_step_ids():
-            e = plan.steps.get(sid)
-            if e and any(n in (e.get(f) if isinstance(e.get(f), list) else [e.get(f)]) for f in fields):
-                print(f'  {sid:12} {e.get("status"):6} run {e.get("run")}  {e.get("title")}')
+        steps = [sid for sid in plan.ordered_step_ids() if sid in plan.steps and
+                 any(n in (v if isinstance(v, list) else [v]) for v in (plan.steps[sid].get(f) for f in fields))]
     elif x in plan.all_ids():
-        for s in plan.downstream(x):
-            print(f'  {s:12} {plan.status(s):6} {plan.title(s)}')
+        kind, head, target = 'step', None, step_json(plan, x)
+        steps = plan.downstream(x)
     else:
         names = ''.join(f', {s["name"]} ({s["prefix"]}<n>)' for s in plan.cfg.sections if s['prefix'])
-        print(f'{x}: not a decision{names} or step')
-        return 1
-    return 0
+        return refuse(plan, args, [error('E-ID-UNKNOWN', '', f'{x}: not a decision, external{names} or step')])
+    if args.json:
+        return json_out('affects', plan.cfg.findings, {'id': x, 'type': kind, 'target': target, 'steps': [
+            step_json(plan, s) for s in (plan.plan_order(steps) if kind == 'step' else steps)]}, EXIT_OK)
+    if head is not None:
+        print(head)
+    for s in steps:
+        if kind == 'step':
+            print(f'  {s:12} {plan.status(s):6} {plan.title(s)}')
+        else:
+            print(f'  {s:12} {plan.status(s):6} run {plan.entry(s).get("run")}  {plan.title(s)}')
+    return EXIT_OK
 
 
 def cmd_deps(plan, args):
+    """The steps a step depends on, directly or not (upstream), and the steps that depend on it (downstream)."""
+    sid = args.step
+    if sid not in plan.all_ids():
+        return refuse(plan, args, [error('E-ID-UNKNOWN', '', f'{sid}: no step file and no '
+                                                             f'{plan.cfg.files["done"]} entry')])
+    up, down = plan.upstream(sid), plan.downstream(sid)
+    if args.json:
+        return json_out('deps', plan.cfg.findings, {
+            'step': sid, 'upstream': [step_json(plan, s) for s in plan.plan_order(up)],
+            'downstream': [step_json(plan, s) for s in plan.plan_order(down)]}, EXIT_OK)
     print('upstream (must be done first):')
-    for s in plan.upstream(args.step):
+    for s in up:
         print(f'  {s:12} {plan.status(s):11} {plan.title(s)}')
     print('downstream (depend on it):')
-    for s in plan.downstream(args.step):
+    for s in down:
         print(f'  {s:12} {plan.status(s):11} {plan.title(s)}')
-    return 0
+    return EXIT_OK
 
 
 def cmd_run(plan, args):
-    r = plan.runs.get(args.n)
-    if not r:
-        print(f'no run {args.n}')
-        return 1
+    """A run's steps in its order, with kind, status, hours, title and the fields [fields] shows in runs; below each
+    step that is not done or dropped its blockers, notes and gates; the hours, the review lenses, the look
+    checkpoint."""
+    r = run_or_fail(plan, args.n, f'run {args.n}')
     shown = [f for f, spec in plan.cfg.fields.items() if spec['run']]
-    print(f'Run {args.n} ({r.get("stage")}): {r.get("title")}')
-    lo = hi = 0.0
+    rows, lo, hi = [], 0.0, 0.0
     for s in r.get('steps', []):
-        e = plan.steps.get(s) or plan.done.get(s) or {}
+        e = plan.entry(s)
         h = e.get('hours') or [0, 0]
         lo, hi = lo + h[0], hi + h[1]
+        rows.append((s, e, h, not e or plan.status(s) in CLOSED))
+    if args.json:
+        return json_out('run', plan.cfg.findings, {
+            'run': {'id': args.n, 'stage': r.get('stage'), 'title': r.get('title'), 'review': r.get('review', []),
+                    'look': r.get('look')},
+            'steps': [dict(step_json(plan, s), fields={f: e.get(f) for f in shown},
+                           ready=plan.status(s) == 'open' and not plan.blockers(s), **readiness_json(plan, s, closed))
+                      for s, e, h, closed in rows],
+            'hours': [lo, hi]}, EXIT_OK)
+    print(f'Run {args.n} ({r.get("stage")}): {r.get("title")}')
+    for s, e, h, closed in rows:
         extra = ''.join(f'  {f}: {e[f]}' for f in shown if e.get(f) and e.get(f) != 'none')
         print(f'  {s:12} {plan.status(s):11} {e.get("kind", ""):9} {h[0]}-{h[1]} h  {e.get("title", "")}{extra}')
-        if e and plan.status(s) not in CLOSED:
+        if not closed:
             for x in readiness_lines(plan, s, 15):
                 print(x)
     print(f'  hours {lo:g}-{hi:g}')
@@ -1960,122 +2178,203 @@ def cmd_run(plan, args):
         print(f'  review lens {i}: {lens}')
     if r.get('look'):
         print(f'  look checkpoint: {r["look"]}')
-    return 0
+    return EXIT_OK
 
 
-def node(s):
-    return re.sub(r'[^A-Za-z0-9]', '_', s)
+# ---------------------------------------------------------------- the graph, on demand
+#
+# Nothing is stored: graph derives the typed graph from the plan on every call. Nodes have the types of GRAPH_TYPES and
+# ids '<type>:<the plan's id>' (step:T-1, decision:D2, external:parts, glob:src/**, test:LampTests, section:S-3), so
+# ids of different kinds never clash; an edge only joins two nodes.
+
+GRAPH_TYPES = ('step', 'decision', 'external', 'glob', 'test', 'section')
+GRAPH_EDGES = ('depends_on', 'replaced_by', 'decisions', 'mentions', 'needs', 'gates', 'may_change', 'tests')
+MERMAID_STATUS = {'done': 'done', 'in_progress': 'prog', 'waits': 'wait', 'dropped': 'drop'}     # else 'open'
+MERMAID_CLASSES = (
+    ('done', 'fill:#e6e6e6,stroke:#999,color:#555'), ('prog', 'fill:#dbeafe,stroke:#1d4ed8'),
+    ('wait', 'fill:#fde68a,stroke:#b45309'), ('drop', 'fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:3 3'),
+    ('open', 'fill:#fff,stroke:#333'), ('ext', 'fill:#fff3cd,stroke:#b58900'), ('gate', 'fill:#ede9fe,stroke:#6d28d9'))
+
+
+def section_node(sec, n):
+    """The graph id of number n of a [[sections]] entry: section:<prefix><n>, or section:<id>-<n> without a prefix."""
+    return f'section:{sec["prefix"]}{n}' if sec['prefix'] else f'section:{sec["id"]}-{n}'
+
+
+def plan_graph(plan):
+    """The typed graph: (nodes, edges). nodes: {id: node} in output order: the steps (step files and done entries) in
+    plan order, then the decisions, externals, file globs (the may_change entries), tests and sections, each in natural
+    id order. A node is {"id", "type", ...}: a step adds title, stage, run, kind, status, hours; a decision value,
+    status, meaning; an external title, kind, status, mode; a section section, number, title. edges: sorted (from,
+    to, type) triples; type is the field that makes the edge (GRAPH_EDGES, then the project fields with a ref, then
+    superseded_by from a replaced decision to its successor); mentions: a decision a step's texts mention. A
+    reference to something that is no node (an unknown id, a need without an external) gives no edge: check reports
+    it."""
+    cfg, nodes = plan.cfg, {}
+
+    def add(node_type, name, **info):
+        key = f'{node_type}:{name}'
+        nodes.setdefault(key, dict(id=key, type=node_type, **info))
+
+    steps = plan.ordered_step_ids()
+    for sid in steps:
+        info = step_json(plan, sid)
+        del info['id']
+        add('step', sid, **info)
+    for did in sorted(plan.decisions, key=natural_key):
+        d = plan.decisions[did]
+        add('decision', did, value=d.get('value'), status=d.get('status'), meaning=d.get('meaning'))
+    for xid in sorted(plan.externals, key=natural_key):
+        x = plan.externals[xid]
+        add('external', xid, title=x.get('title'), kind=x.get('kind'), status=x.get('status'),
+            mode=x.get('mode', 'start'))
+    for field, kind in (('may_change', 'glob'), ('tests', 'test')):
+        for name in sorted({v for s in steps for v in str_list(plan.entry(s), field)}, key=natural_key):
+            add(kind, name)
+    for sec in cfg.sections:
+        texts = plan.sections.get(sec['id'], {})
+        for n in sorted(texts, key=natural_key):
+            nodes.setdefault(section_node(sec, n), {'id': section_node(sec, n), 'type': 'section',
+                                                    'section': sec['id'], 'number': n,
+                                                    'title': texts[n].split('\n')[0].lstrip('#').strip()})
+    edges = set()
+
+    def link(frm, to, kind):
+        if frm in nodes and to in nodes:
+            edges.add((frm, to, kind))
+
+    def decision(x):
+        return 'decision:' + plan.aliases.get(x, x) if x not in plan.bad_names else ''
+
+    refs = [(f, spec['ref']) for f, spec in cfg.fields.items() if spec['ref']]
+    for sid in steps:
+        e, me = plan.entry(sid), 'step:' + sid
+        for d in str_list(e, 'depends_on'):
+            link(me, 'step:' + d, 'depends_on')
+        if isinstance(e.get('replaced_by'), str):
+            link(me, 'step:' + e['replaced_by'], 'replaced_by')
+        for x in str_list(e, 'decisions'):
+            link(me, decision(x), 'decisions')
+        if sid in plan.steps:
+            for did in plan.mentioned(e):
+                link(me, 'decision:' + did, 'mentions')
+        for field in ('needs', 'gates'):
+            for name in str_list(e, field) + str_list(plan.stage_of(sid), field):
+                link(me, 'external:' + name, field)
+        for g in str_list(e, 'may_change'):
+            link(me, 'glob:' + g, 'may_change')
+        for t in str_list(e, 'tests'):
+            link(me, 'test:' + t, 'tests')
+        for field, ref in refs:
+            v = e.get(field)
+            for x in (v if isinstance(v, list) else [] if v is None else [v]):
+                if ref == 'step' and isinstance(x, str):
+                    link(me, 'step:' + x, field)
+                elif ref == 'decision' and isinstance(x, str):
+                    link(me, decision(x), field)
+                elif ref not in ('step', 'decision') and isinstance(x, (int, str)) and not isinstance(x, bool):
+                    link(me, section_node(cfg.section(ref), x), field)
+    for did, d in plan.decisions.items():
+        if isinstance(d.get('superseded_by'), str):
+            link('decision:' + did, 'decision:' + d['superseded_by'], 'superseded_by')
+    rank = {k: i for i, k in enumerate(nodes)}
+    kinds = {k: i for i, k in enumerate(GRAPH_EDGES + tuple(f for f, _ in refs) + ('superseded_by',))}
+    return nodes, sorted(edges, key=lambda x: (rank[x[0]], kinds[x[2]], rank[x[1]]))
+
+
+def graph_text(nodes, edges):
+    """graph's text: each node with its label, and below it the edges that start at it; then the counts."""
+    out_edges = {}
+    for frm, to, kind in edges:
+        out_edges.setdefault(frm, []).append(f'    {kind} {to}')
+    lines = []
+    for key, n in nodes.items():
+        label = {'step': lambda: f'{n["status"]}  run {n["run"]}  {n["title"]}',
+                 'decision': lambda: f'= {n["value"]} ({n["status"]})',
+                 'external': lambda: f'{n["status"]} ({n["mode"]})  {n["title"]}',
+                 'section': lambda: n['title']}.get(n['type'], lambda: '')()
+        lines.append(f'{key}  {label}'.rstrip())
+        lines += out_edges.get(key, [])
+    count = {t: 0 for t in GRAPH_TYPES}
+    for n in nodes.values():
+        count[n['type']] += 1
+    lines.append(f'{len(nodes)} nodes ({", ".join(f"{c} {t}" + "s" * (c != 1) for t, c in count.items())}), '
+                 f'{len(edges)} edges')
+    return lines
+
+
+def graph_mermaid(plan):
+    """graph --mermaid: Markdown with one Mermaid flowchart per stage that has a step that is not done or dropped
+    (stages in plan order): those steps and the steps they depend on, with their status as a class, an arrow from each
+    dependency, and the registered externals that still block them (dashed) or are still pending as their gates
+    (dotted, „gate“), as readiness finds them."""
+    name = plan.cfg.project['name']
+    md = [f'# Plan graph{": " + name if name else ""}', '', 'Order: ' + ' → '.join(plan.order), '']
+    mids = {}
+
+    def mid(key):
+        """A Mermaid node id for a graph id: letters, digits and _ only, unique."""
+        if key not in mids:
+            base = re.sub(r'[^A-Za-z0-9]', '_', key.replace(':', '_', 1))
+            m, n = base, 1
+            while m in mids.values():
+                n += 1
+                m = f'{base}_{n}'
+            mids[key] = m
+        return mids[key]
+
+    def label(text):
+        return str(text)[:48].replace('"', "'").replace('\n', ' ')
+
+    for st in sorted(plan.stages, key=lambda s: (plan.stage_rank(s), natural_key(s))):
+        ids = [s for s in plan.ordered_step_ids() if plan.entry(s).get('stage') == st]
+        active = [s for s in ids if plan.status(s) not in CLOSED]
+        if not active:
+            continue
+        deps = {s: [d for d in str_list(plan.entry(s), 'depends_on') if d in plan.all_ids()] for s in active}
+        shown = plan.plan_order(set(active) | {d for ds in deps.values() for d in ds})
+        lines, links, seen = [], [], set()
+        for s in shown:
+            cls = MERMAID_STATUS.get(plan.status(s), 'open')
+            lines.append(f'  {mid("step:" + s)}["{label(f"{s} {plan.title(s)}")}"]:::{cls}')
+        for s in active:
+            for d in deps[s]:
+                links.append(f'  {mid("step:" + d)} --> {mid("step:" + s)}')
+            r = plan.readiness(s)
+            for b in r.blockers + r.gates:     # what still blocks the step or is pending for it
+                if b.kind not in ('external', 'gate') or b.id not in plan.externals:
+                    continue
+                key = 'external:' + b.id
+                if key not in seen:
+                    seen.add(key)
+                    status = plan.externals[b.id].get('status')
+                    lines.append(f'  {mid(key)}{{{{"{label(f"{b.id} ({status})")}"}}}}:::'
+                                 f'{"gate" if b.kind == "gate" else "ext"}')
+                links.append(f'  {mid(key)} {"-. gate .->" if b.kind == "gate" else "-.->"} {mid("step:" + s)}')
+        md += [f'## {st}: {plan.stages[st].get("title", "")}', '', '```mermaid', 'flowchart LR'] + lines + links
+        md += [f'  classDef {c} {style};' for c, style in MERMAID_CLASSES] + ['```', '']
+    return '\n'.join(md)
 
 
 def cmd_graph(plan, args):
-    cfg = plan.cfg
-    out = args.out or plan.path('graph')
-    os.makedirs(out, exist_ok=True)
-    nodes, edges = [], []
-    for sid in plan.ordered_step_ids():
-        e = plan.steps.get(sid) or plan.done.get(sid) or {}
-        nodes.append({'id': sid, 'type': 'step', 'title': e.get('title', ''), 'stage': e.get('stage', ''),
-                      'run': e.get('run'), 'status': plan.status(sid), 'hours': e.get('hours')})
-        for d in e.get('depends_on', []) or []:
-            edges.append({'from': d, 'to': sid, 'type': 'depends_on'})
-        for n in e.get('needs', []) or []:
-            edges.append({'from': 'ext:' + n, 'to': sid, 'type': 'needs'})
-        for d in e.get('decisions', []) or []:
-            edges.append({'from': plan.aliases.get(d, d), 'to': sid, 'type': 'decides'})
-        for f, spec in cfg.fields.items():
-            sec = cfg.section(spec['ref'])
-            if sec is not None:
-                for n in (e.get(f) if isinstance(e.get(f), list) else [e[f]] if e.get(f) else []):
-                    edges.append({'from': f'{sec["prefix"]}{n}', 'to': sid, 'type': sec['id']})
-        for g in e.get('may_change', []) or []:
-            edges.append({'from': sid, 'to': 'file:' + g, 'type': 'changes'})
-        for t in e.get('tests', []) or []:
-            edges.append({'from': 'test:' + t, 'to': sid, 'type': 'tests'})
-    for did, d in plan.decisions.items():
-        nodes.append({'id': did, 'type': 'decision', 'value': d.get('value'), 'status': d.get('status'),
-                      'meaning': d.get('meaning')})
-    for sec in cfg.sections:
-        for n, text in plan.sections[sec['id']].items():
-            nodes.append({'id': f'{sec["prefix"]}{n}', 'type': sec['id'],
-                          'title': text.split('\n')[0].lstrip('#').strip()})
-    write_text_atomic(os.path.join(out, 'graph.json'),
-                      json.dumps({'nodes': nodes, 'edges': edges}, ensure_ascii=False, indent=1))
-    name = cfg.project['name']
-    md = [f'# Plan graph{": " + name if name else ""} (generated by plan.py graph; do not edit)', '']
-    md.append('Order: ' + ' → '.join(plan.order))
-    md.append('')
-    for st in sorted(plan.stages, key=plan.stage_rank):
-        ids = [s for s in plan.ordered_step_ids()
-               if ((plan.steps.get(s) or plan.done.get(s) or {}).get('stage') == st)]
-        open_ids = [s for s in ids if plan.status(s) != 'done']
-        if not open_ids:
-            continue
-        md.append(f'## {st}: {plan.stages[st].get("title", "")}')
-        md.append('')
-        md.append('```mermaid')
-        md.append('flowchart LR')
-        shown = set(open_ids)
-        for s in open_ids:
-            for d in (plan.steps.get(s) or {}).get('depends_on', []):
-                shown.add(d)
-        for s in [x for x in plan.ordered_step_ids() if x in shown]:
-            cls = {'done': 'done', 'in_progress': 'prog'}.get(plan.status(s), 'open')
-            label = (s + ' ' + plan.title(s))[:48].replace('"', "'")
-            md.append(f'  {node(s)}["{label}"]:::{cls}')
-        ext = {}
-        for s in open_ids:
-            e = plan.steps.get(s) or {}
-            for d in e.get('depends_on', []):
-                md.append(f'  {node(d)} --> {node(s)}')
-            for n in e.get('needs', []):
-                k = ext.setdefault(n, f'ext{len(ext) + 1}')
-                md.append(f'  {k}{{{{"{n[:40]}"}}}}:::ext -.-> {node(s)}')
-        md.append('  classDef done fill:#e6e6e6,stroke:#999,color:#555;')
-        md.append('  classDef prog fill:#dbeafe,stroke:#1d4ed8;')
-        md.append('  classDef open fill:#fff,stroke:#333;')
-        md.append('  classDef ext fill:#fff3cd,stroke:#b58900;')
-        md.append('```')
-        md.append('')
-    md.append('## Decisions → steps')
-    mentioned = {s: plan.mentioned(e) for s, e in plan.steps.items()}
-    for did, d in plan.decisions.items():
-        users = [s for s, e in plan.steps.items() if did in [plan.aliases.get(i, i) for i in e.get('decisions', [])]
-                 or did in mentioned[s]]
-        if users:
-            md.append(f'- **{did} = {d.get("value")}** ({d.get("status")}): {", ".join(sorted(users))}')
-    md.append('')
-    for sec in cfg.sections:
-        md.append(f'## {sec["title"]} → steps')
-        fields = plan.section_fields(sec['id'])
-        for n in sorted(plan.sections[sec['id']], key=lambda k: (isinstance(k, str), str(k).zfill(12))):
-            users = [s for s, e in plan.steps.items()
-                     if any(n in (e.get(f) if isinstance(e.get(f), list) else [e.get(f)]) for f in fields)]
-            if users:
-                md.append(f'- {sec["prefix"]}{n}: {", ".join(sorted(users))}')
-        md.append('')
-    md.append('## Files → steps (may_change)')
-    files = {}
-    for s, e in plan.steps.items():
-        for g in e.get('may_change', []):
-            files.setdefault(g, []).append(s)
-    for g in sorted(files):
-        md.append(f'- `{g}`: {", ".join(sorted(files[g]))}')
-    md.append('')
-    md.append('## Hours (open steps)')
-    tot_lo = tot_hi = 0.0
-    for r in plan.runs_in_order():
-        lo = hi = 0.0
-        for s in r.get('steps', []):
-            e = plan.steps.get(s)
-            if e and e.get('status') == 'open':
-                lo, hi = lo + e['hours'][0], hi + e['hours'][1]
-        if hi:
-            md.append(f'- run {r["id"]} ({r.get("stage")}): {lo:g}-{hi:g} h')
-            tot_lo, tot_hi = tot_lo + lo, tot_hi + hi
-    md.append(f'- total: {tot_lo:g}-{tot_hi:g} h')
-    write_text_atomic(os.path.join(out, 'graph.md'), '\n'.join(md) + '\n')
-    print(f'wrote {out}/graph.json ({len(nodes)} nodes, {len(edges)} edges) and graph.md')
-    return 0
+    """The typed graph on stdout: text (nodes with their edges), --json (the envelope with nodes and edges) or
+    --mermaid (one flowchart per stage). With --out DIR it writes DIR/graph.json (what --json prints) and DIR/graph.md
+    (what --mermaid prints) instead and says so; without --out it writes nothing."""
+    nodes, edges = plan_graph(plan)
+    data = {'nodes': list(nodes.values()), 'edges': [{'from': f, 'to': t, 'type': k} for f, t, k in edges]}
+    if args.out:
+        os.makedirs(args.out, exist_ok=True)
+        write_text_atomic(os.path.join(args.out, 'graph.json'), json_text('graph', plan.cfg.findings, data, EXIT_OK))
+        write_text_atomic(os.path.join(args.out, 'graph.md'), graph_mermaid(plan) + '\n')
+        if not args.json:
+            if not args.quiet:
+                print(f'wrote {os.path.join(args.out, "graph.json")} ({len(nodes)} nodes, {len(edges)} edges) and '
+                      f'{os.path.join(args.out, "graph.md")}')
+            return EXIT_OK
+    if args.json:
+        return json_out('graph', plan.cfg.findings, data, EXIT_OK)
+    print(graph_mermaid(plan) if args.mermaid else '\n'.join(graph_text(nodes, edges)))
+    return EXIT_OK
 
 
 # ---------------------------------------------------------------- state changes: front-matter edits, done, snapshot
@@ -2347,7 +2646,8 @@ def cmd_done(plan, args):
     fm = parse_toml(m.group(1), rel, 2) if m else {}
     old = fm.get('commit')
     if fm.get('status') == 'done' and isinstance(old, str) and old and same_commit(old, sha):
-        print(f'{sid}: done at {old} already; nothing changed')
+        if not args.quiet:
+            print(f'{sid}: done at {old} already; nothing changed')
         return EXIT_OK
     refusals = done_refusals(plan, sid, fm, sha)
     if refusals and reason is None:
@@ -2358,7 +2658,8 @@ def cmd_done(plan, args):
     if refusals:
         line += f' [forced: {reason}; ' + '; '.join(f'{f.code} {f.msg}' for f in refusals) + ']'
     write_text_atomic(path, append_change_log(edit_front_matter(text, {'status': 'done', 'commit': sha}, rel), line))
-    print(f'{sid}: done at {sha}')
+    if not args.quiet:
+        print(f'{sid}: done at {sha}')
     return EXIT_OK
 
 
@@ -2399,50 +2700,71 @@ def cmd_snapshot(plan, args):
 
 COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'done': cmd_done, 'who': cmd_who,
             'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph, 'snapshot': cmd_snapshot}
+READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'affects', 'deps', 'run', 'graph')     # they have --json
+JSON_HELP = 'print the result as one JSON document (schema plan/1; see README.md)'
+QUIET_HELP = 'leave out summary and confirmation lines (check\'s summary, done\'s and graph --out\'s confirmation)'
 
 
 def parser():
+    """The command line. --json and --quiet work before the command and after it."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--plan', help='the plan folder (else $PLAN_DIR, else the nearest folder upwards with a plan.toml, '
                                    'else ../plan next to plan.py)')
     ap.add_argument('--config', help='the configuration file (else $PLAN_CONFIG, else <plan folder>/plan.toml)')
+    ap.add_argument('--json', action='store_true', help=JSON_HELP + ' (read commands)')
+    ap.add_argument('--quiet', action='store_true', help=QUIET_HELP)
+    as_json = argparse.ArgumentParser(add_help=False)      # after the command: set only when given
+    as_json.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help=JSON_HELP)
+    quiet = argparse.ArgumentParser(add_help=False)
+    quiet.add_argument('--quiet', action='store_true', default=argparse.SUPPRESS, help=QUIET_HELP)
     sub = ap.add_subparsers(dest='cmd', required=True)
-    p = sub.add_parser('check')
+    read = [as_json, quiet]
+    p = sub.add_parser('check', parents=read)
     p.add_argument('--stage', action='append', help='only check the steps of this stage; repeatable')
     p.add_argument('--scan', nargs='*', help='more files to scan for decision mentions (e.g. a run script)')
-    p = sub.add_parser('ready')
+    p.add_argument('--strict', action='store_true', help='exit 1 on any finding, warnings included (a launch gate)')
+    p = sub.add_parser('ready', parents=read)
     p.add_argument('--all', action='store_true', help='also list the blocked open steps, with their blockers')
-    p = sub.add_parser('brief')
+    p.add_argument('--run', type=int, metavar='N', help='only the steps of run N')
+    p = sub.add_parser('brief', parents=read)
     p.add_argument('step')
-    p = sub.add_parser('done')
+    p = sub.add_parser('done', parents=[quiet])
     p.add_argument('step')
     p.add_argument('sha', help='the commit sha (7 to 64 hex digits), or none')
     p.add_argument('--note', default='', help='a note for the change-log line')
     p.add_argument('--force', metavar='REASON', help='record the step even when done refuses (done at another '
                                                      'commit, dropped), with this reason in the change-log line')
-    p = sub.add_parser('who')
+    p = sub.add_parser('who', parents=read)
     p.add_argument('path')
-    p = sub.add_parser('affects')
+    p = sub.add_parser('affects', parents=read)
     p.add_argument('id')
-    p = sub.add_parser('deps')
+    p = sub.add_parser('deps', parents=read)
     p.add_argument('step')
-    p = sub.add_parser('run')
+    p = sub.add_parser('run', parents=read)
     p.add_argument('n', type=int)
-    p = sub.add_parser('graph')
-    p.add_argument('--out')
-    p = sub.add_parser('snapshot')
+    p = sub.add_parser('graph', parents=read)
+    p.add_argument('--mermaid', action='store_true', help='one Mermaid flowchart per stage instead of the node list')
+    p.add_argument('--out', metavar='DIR', help='write DIR/graph.json (what --json prints) and DIR/graph.md (what '
+                                                '--mermaid prints) instead of printing the graph')
+    p = sub.add_parser('snapshot', parents=[quiet])
     p.add_argument('label', help='a word for the copy\'s name: .history/<date>-<time>-<label>')
     return ap
 
 
 def main(argv=None):
-    """Run one command; returns its exit code (argparse exits with 2 on a usage error)."""
-    args = parser().parse_args(argv)
+    """Run one command; returns its exit code (2 for a usage error, as argparse reports it on stderr)."""
     try:
+        args = parser().parse_args(argv)
+    except SystemExit as e:            # argparse: a usage error (2), or -h (0)
+        return e.code if isinstance(e.code, int) else EXIT_OK
+    try:
+        if args.json and args.cmd not in READ_COMMANDS:
+            raise Fatal(EXIT_USAGE, f'{args.cmd} has no --json output (the read commands have it: '
+                                    f'{", ".join(READ_COMMANDS)})')
         root = find_plan_dir(args.plan)
         cfg = load_config(args.config, root)
-        if args.cmd != 'check':
-            for f in cfg.findings:
+        if args.cmd != 'check' and not args.json:
+            for f in cfg.findings:     # with --json they are the envelope's warnings
                 print(f.line(), file=sys.stderr)
         return COMMANDS[args.cmd](Plan(root, cfg), args)
     except Fatal as e:

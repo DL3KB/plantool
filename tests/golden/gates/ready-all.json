@@ -1,0 +1,103 @@
+{
+  "schema": "plan/1",
+  "command": "ready",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "steps": [
+      {
+        "id": "T-2",
+        "title": "Three lantern models",
+        "stage": "S1",
+        "run": 1,
+        "kind": "build",
+        "status": "open",
+        "hours": [1.0, 2.0],
+        "ready": true,
+        "blockers": [],
+        "notes": [],
+        "gates": [
+          {
+            "kind": "gate",
+            "id": "model-blue",
+            "reason": "model-blue is open"
+          }
+        ]
+      },
+      {
+        "id": "T-5",
+        "title": "Blue lantern hook cover",
+        "stage": "S1",
+        "run": 2,
+        "kind": "build",
+        "status": "open",
+        "hours": [1.0, 2.0],
+        "ready": false,
+        "blockers": [
+          {
+            "kind": "waits",
+            "id": "T-3",
+            "reason": "dependency T-3 waits (on Q2)"
+          }
+        ],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "REV-1",
+        "title": "Run 2 review and fix",
+        "stage": "S1",
+        "run": 2,
+        "kind": "review",
+        "status": "open",
+        "hours": [1.0, 2.0],
+        "ready": true,
+        "blockers": [],
+        "notes": [
+          {
+            "kind": "waits",
+            "id": "T-3",
+            "reason": "dependency T-3 waits (on Q2); review steps proceed past waits"
+          }
+        ],
+        "gates": []
+      },
+      {
+        "id": "PACK",
+        "title": "The package",
+        "stage": "S2",
+        "run": 3,
+        "kind": "package",
+        "status": "open",
+        "hours": [1.0, 2.0],
+        "ready": false,
+        "blockers": [
+          {
+            "kind": "dep",
+            "id": "T-2",
+            "reason": "dependency T-2 is open"
+          },
+          {
+            "kind": "dep",
+            "id": "REV-1",
+            "reason": "dependency REV-1 is open"
+          }
+        ],
+        "notes": [],
+        "gates": [
+          {
+            "kind": "gate",
+            "id": "checklist-signed",
+            "reason": "checklist-signed of stage S2 is open"
+          },
+          {
+            "kind": "gate",
+            "id": "field-measure",
+            "reason": "field-measure of stage S2 is open"
+          }
+        ]
+      }
+    ]
+  }
+}

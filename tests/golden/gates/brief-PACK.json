@@ -1,0 +1,69 @@
+{
+  "schema": "plan/1",
+  "command": "brief",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "step": {
+      "id": "PACK",
+      "title": "The package",
+      "stage": "S2",
+      "run": 3,
+      "kind": "package",
+      "status": "open",
+      "hours": [1.0, 2.0],
+      "commit": null
+    },
+    "preamble": null,
+    "fields": {},
+    "needs": [],
+    "blockers": [
+      {
+        "kind": "dep",
+        "id": "T-2",
+        "reason": "dependency T-2 is open"
+      },
+      {
+        "kind": "dep",
+        "id": "REV-1",
+        "reason": "dependency REV-1 is open"
+      }
+    ],
+    "notes": [],
+    "gates": [
+      {
+        "kind": "gate",
+        "id": "checklist-signed",
+        "reason": "checklist-signed of stage S2 is open"
+      },
+      {
+        "kind": "gate",
+        "id": "field-measure",
+        "reason": "field-measure of stage S2 is open"
+      }
+    ],
+    "depends_on": [
+      {
+        "id": "T-2",
+        "title": "Three lantern models",
+        "status": "open",
+        "commit": null
+      },
+      {
+        "id": "REV-1",
+        "title": "Run 2 review and fix",
+        "status": "open",
+        "commit": null
+      }
+    ],
+    "decisions": [],
+    "sections": [],
+    "may_change": ["src/lanterns/**"],
+    "tests": [],
+    "stop_rules": [],
+    "brief_sections": [],
+    "text": "Builds the one package after the lanterns. Installing it waits for the checklist, measuring it for the\ndeveloper's go: both are gates, listed here, and neither holds back the build.",
+    "dependents": []
+  }
+}

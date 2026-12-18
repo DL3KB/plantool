@@ -3,7 +3,8 @@
 - run_plan / PlanTestCase.plan: run plan.py as a subprocess (python -I plan.py --plan DIR ...), with an environment
   stripped of GIT_* and PLAN_* variables and git's global and system config switched off.
 - call_plan: the same call inside the test process (main(argv) of plan.py v1, a fresh load of the plan every call,
-  PLAN_* variables hidden): for bulk comparisons that would take too long as separate processes.
+  PLAN_* variables hidden): for bulk comparisons that would take too long as separate processes. plan_args: the
+  Namespace plan.py's parser makes of a command line, for calling a cmd_* function directly.
 - PlanTestCase.fixture: a temporary copy of tests/fixtures/<name>; tests never write into tests/fixtures/ or
   tests/local/ themselves.
 - PlanTestCase.assertGolden: compare with tests/golden/<rel>; PLAN_UPDATE_GOLDEN=1 rewrites the golden instead.
@@ -95,6 +96,12 @@ def run_plan(plan_dir, *args, tool=PLAN_PY, cwd=None, env=None, timeout=TIMEOUT)
     p = subprocess.run(cmd, cwd=cwd, env=clean_env(env), capture_output=True, text=True, encoding='utf-8',
                        errors='replace', timeout=timeout)
     return Result(p.returncode, p.stdout, p.stderr)
+
+
+def plan_args(*argv, tool=PLAN_PY):
+    """The argparse Namespace that plan.py makes of a command line (every option with its default), for calling a
+    cmd_* function of a loaded plan.py directly: PLAN.cmd_check(plan, plan_args('check'))."""
+    return load_module(tool).parser().parse_args([str(a) for a in argv])
 
 
 def call_plan(plan_dir, *args, tool=PLAN_PY):

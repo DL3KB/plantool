@@ -1,0 +1,85 @@
+{
+  "schema": "plan/1",
+  "command": "brief",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "step": {
+      "id": "T-3",
+      "title": "Gulls on the pier",
+      "stage": "A",
+      "run": 2,
+      "kind": "build",
+      "status": "open",
+      "hours": [2.0, 4.0],
+      "commit": null
+    },
+    "preamble": "Read rules.md first: the brief and rules.md beat every other note.",
+    "fields": {
+      "scenes": "Assets/Scenes/Harbor.unity: six gull spawn points on the pier",
+      "playmode": true,
+      "own_calls": [1, 3],
+      "merged_notes": [],
+      "look": "The pier at dusk: gulls on the pier as D4 b says, the lamp's colour as LC1 Q2 b says."
+    },
+    "needs": [],
+    "blockers": [],
+    "notes": [],
+    "gates": [],
+    "depends_on": [
+      {
+        "id": "REV-1",
+        "title": "Run 1 review and fix",
+        "status": "done",
+        "commit": "9e8d7c6"
+      }
+    ],
+    "decisions": [
+      {
+        "name": "D4",
+        "id": "D4",
+        "value": "b",
+        "status": "binding",
+        "date": "2026-01-12",
+        "decided_by": "developer",
+        "meaning": "Gulls sit on the pier (b), not on the roof (a)."
+      },
+      {
+        "name": "LC1",
+        "id": "LC1",
+        "value": "Q1 a, Q2 b",
+        "status": "binding",
+        "date": "2026-01-12",
+        "decided_by": "developer",
+        "meaning": "Keep the lamp's size as drawn (Q1 a); make its colour warmer (Q2 b)."
+      }
+    ],
+    "sections": [
+      {
+        "section": "own_call",
+        "field": "own_calls",
+        "number": 1,
+        "text": "## OC-1 Lamp timing\nLamps switch on ten minutes before dusk and off at dawn."
+      },
+      {
+        "section": "own_call",
+        "field": "own_calls",
+        "number": 3,
+        "text": "## OC-3 Gull count\nAt most six gulls sit on the pier at once."
+      }
+    ],
+    "may_change": ["Assets/Beacon/Gulls/**", "Assets/Scenes/Harbor.unity", "Assets/Beacon/Tests/PlayMode/GullTests.cs"],
+    "tests": ["GullTests", "HarborSceneTests"],
+    "stop_rules": ["Stop if a gull model is not approved yet: build the rest and report it."],
+    "brief_sections": [
+      {
+        "field": "look",
+        "heading": "Look checkpoint",
+        "value": "The pier at dusk: gulls on the pier as D4 b says, the lamp's colour as LC1 Q2 b says."
+      }
+    ],
+    "text": "## What to build\nGulls sit on the pier (D4 b), at most as many as own call 3 allows. They leave when the lamp switches on (own call 1).\nThe lamp keeps its size (LC1 Q1 a).\n\n## Tests and checks\nGullTests covers the spawn count; HarborSceneTests loads the scene.",
+    "dependents": ["T-4"]
+  }
+}

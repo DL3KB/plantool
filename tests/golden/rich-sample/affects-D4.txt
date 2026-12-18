@@ -1,0 +1,2 @@
+D4 = b (binding): Gulls sit on the pier (b), not on the roof (a).
+  T-3          open   run 2  Gulls on the pier

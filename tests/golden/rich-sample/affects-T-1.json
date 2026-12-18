@@ -1,0 +1,58 @@
+{
+  "schema": "plan/1",
+  "command": "affects",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "id": "T-1",
+    "type": "step",
+    "target": {
+      "id": "T-1",
+      "title": "Lamp prefab and its glow",
+      "stage": "A",
+      "run": 1,
+      "kind": "build",
+      "status": "done",
+      "hours": [2.0, 3.0]
+    },
+    "steps": [
+      {
+        "id": "T-2",
+        "title": "Fog volume over the harbor",
+        "stage": "A",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [1.5, 2.5]
+      },
+      {
+        "id": "REV-1",
+        "title": "Run 1 review and fix",
+        "stage": "A",
+        "run": 1,
+        "kind": "review",
+        "status": "done",
+        "hours": [1.0, 1.5]
+      },
+      {
+        "id": "T-3",
+        "title": "Gulls on the pier",
+        "stage": "A",
+        "run": 2,
+        "kind": "build",
+        "status": "open",
+        "hours": [2.0, 4.0]
+      },
+      {
+        "id": "T-4",
+        "title": "Tide table and harbor notes",
+        "stage": "A",
+        "run": 2,
+        "kind": "docs",
+        "status": "open",
+        "hours": [0.5, 1.0]
+      }
+    ]
+  }
+}

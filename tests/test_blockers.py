@@ -1,6 +1,5 @@
 """Readiness and schedule (PT-5): defects 1, 5 and 6 (fixtures d1, d5, d6), the externals registry, gates and notes
 (fixture gates), cycles, and ready against a brute-force definition on random plans."""
-import argparse
 import contextlib
 import io
 import json
@@ -8,7 +7,8 @@ import random
 import re
 from pathlib import Path
 
-from plantest import PLAN_PY, PlanTestCase, call_plan, counts, findings, load_module, naming, ready_marks
+from plantest import (PLAN_PY, PlanTestCase, call_plan, counts, findings, load_module, naming, plan_args,
+                      ready_marks)
 
 PLAN = load_module(PLAN_PY)
 
@@ -23,7 +23,7 @@ def check_codes(plan_dir):
     plan = load(plan_dir)
     cfg = plan.cfg
     with contextlib.redirect_stdout(io.StringIO()):
-        code = PLAN.cmd_check(plan, argparse.Namespace(stage=None, scan=None))
+        code = PLAN.cmd_check(plan, plan_args('check'))
     return [(f.code, f.where, f.step) for f in cfg.findings + plan.findings], code
 
 

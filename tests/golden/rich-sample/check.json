@@ -1,0 +1,21 @@
+{
+  "schema": "plan/1",
+  "command": "check",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "counts": {
+      "step_files": 5,
+      "done_entries": 0,
+      "decisions": 8,
+      "externals": 0,
+      "runs": 2,
+      "sections": {
+        "own_call": 3
+      }
+    },
+    "mentions": 13,
+    "suppressions": 0
+  }
+}

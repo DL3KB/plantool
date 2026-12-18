@@ -1,0 +1,104 @@
+{
+  "schema": "plan/1",
+  "command": "graph",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "nodes": [
+      {
+        "id": "step:T-1",
+        "type": "step",
+        "title": "Lamp body",
+        "stage": "S1",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [1.0, 2.0]
+      },
+      {
+        "id": "step:T-2",
+        "type": "step",
+        "title": "Lamp stand",
+        "stage": "S1",
+        "run": 1,
+        "kind": "build",
+        "status": "open",
+        "hours": [1.0, 2.0]
+      },
+      {
+        "id": "decision:Q1",
+        "type": "decision",
+        "value": "a",
+        "status": "binding",
+        "meaning": "The lamp is round (a), not square (b)."
+      },
+      {
+        "id": "external:parts-delivery",
+        "type": "external",
+        "title": "The lamp parts from the supplier",
+        "kind": "resource",
+        "status": "open",
+        "mode": "start"
+      },
+      {
+        "id": "glob:src/lamp/**",
+        "type": "glob"
+      },
+      {
+        "id": "glob:src/stand/**",
+        "type": "glob"
+      },
+      {
+        "id": "test:LampTests",
+        "type": "test"
+      },
+      {
+        "id": "test:StandTests",
+        "type": "test"
+      }
+    ],
+    "edges": [
+      {
+        "from": "step:T-1",
+        "to": "decision:Q1",
+        "type": "decisions"
+      },
+      {
+        "from": "step:T-1",
+        "to": "decision:Q1",
+        "type": "mentions"
+      },
+      {
+        "from": "step:T-1",
+        "to": "glob:src/lamp/**",
+        "type": "may_change"
+      },
+      {
+        "from": "step:T-1",
+        "to": "test:LampTests",
+        "type": "tests"
+      },
+      {
+        "from": "step:T-2",
+        "to": "step:T-1",
+        "type": "depends_on"
+      },
+      {
+        "from": "step:T-2",
+        "to": "external:parts-delivery",
+        "type": "needs"
+      },
+      {
+        "from": "step:T-2",
+        "to": "glob:src/stand/**",
+        "type": "may_change"
+      },
+      {
+        "from": "step:T-2",
+        "to": "test:StandTests",
+        "type": "tests"
+      }
+    ]
+  }
+}

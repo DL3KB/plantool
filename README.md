@@ -8,12 +8,13 @@ schedule, says what is ready and why, and verifies "done" against git.
 exit codes, the version gate, and the conversion helper moved to `convert/notes.py` (PT-3); the decision register and
 the mention grammar (PT-4); readiness with typed blockers, the externals registry, gates and the schedule checks
 (PT-5); `may_change` read as git reads it, companions and the lint of the entries (PT-6); safe writes, an idempotent
-`done`, unique snapshot names and clean errors for malformed files (PT-7). The other commands still behave as in the
-baseline (v0) until their steps; this file grows with every step.
+`done`, unique snapshot names and clean errors for malformed files (PT-7); the output contract (`--json` on every read
+command, the exit codes, `--strict`, `--quiet`) and the typed graph on demand (PT-8). The git link, times, status and
+history come with the next steps; this file grows with every step.
 
 ## Run it
 
-    python3 -I plan.py [--plan DIR] [--config FILE] <command> ...
+    python3 -I plan.py [--plan DIR] [--config FILE] [--json] [--quiet] <command> ...
 
 Python 3.11 or newer (`tomllib`); nothing to install. Under an older Python, `plan.py` stops at once with exit 4 and
 `plan.py needs Python 3.11+, found 3.9.6` (the file compiles under 3.9 so that this message can appear).
@@ -89,19 +90,85 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 
 | Command | Does |
 | --- | --- |
-| `check [--stage S] [--scan FILE ...]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`) |
-| `ready [--all]` | the open steps without a blocker (`READY`), in plan order; `--all` adds the blocked ones. The step line keeps the baseline's layout (`waits for:` names the dependencies that block, `needs:` the raw needs); indented lines below it name the other blockers (`blocked by:`), the notes and the gates, each a list joined by `; ` |
-| `brief <step>` | what a build agent reads: the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr) |
+| `check [--stage S] [--scan FILE ...] [--strict]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`). Exit 1 on an error; with `--strict` on any finding, warnings included (the launch gate) |
+| `ready [--all] [--run N]` | the open steps without a blocker (`READY`), in plan order; `--all` adds the blocked ones; `--run N` keeps the steps run N lists. The step line keeps the baseline's layout (`waits for:` names the dependencies that block, `needs:` the raw needs); indented lines below it name the other blockers (`blocked by:`), the notes and the gates, each a list joined by `; `. Exit 0, also when nothing is ready (`nothing ready`) |
+| `brief <step>` | what a build agent reads: the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr); a step without a step file is a usage error (exit 2) |
 | `done <step> <sha> [--note TEXT] [--force REASON]` | marks a step done at a commit (7 to 64 lower-case hex digits) or `none`: `status` and `commit` in its front matter (a verified edit, below) and the line `- <date>: done at <sha> (<note>)` at the end of its `## Change log`, in one write. The same commit again (or a sha that abbreviates it) changes nothing (exit 0). Refused, with nothing written (exit 3, the reasons on stderr): a step done at another commit (`E-DONE-CONFLICT`) or a dropped one (`E-DONE-DROPPED`); `--force REASON` records it anyway and adds `[forced: <reason>; <the refusals>]` to the line. An unknown step or a bad sha exits 2 |
 | `who <path>` | the steps whose `may_change` matches a path as git reads the entries (below), each with the first entry that matches; companions do not count here. The path is relative to the repository; an absolute path under `[project] repo` works too |
-| `affects <id>`, `deps <step>`, `run <n>` | queries over decisions (the steps that name one or mention it in any text field), sections, dependencies and runs; `run` lists below each step that is not done or dropped its blockers (all of them), notes and gates |
-| `graph [--out DIR]` | writes graph.json and graph.md (into `<plan>/graph/` without `--out`, until PT-8) |
+| `affects <id>` | what uses an id: a decision (the steps that name it or mention it in any text field; an alias works too), an external (the steps whose `needs` or `gates`, or their stage's, name it), a numbered section (`<prefix><n>`: the steps whose fields refer to it) or a step (the steps that depend on it). An unknown id exits 1 (`E-ID-UNKNOWN` on stderr) |
+| `deps <step>` | the steps it depends on, directly or not (upstream), and the steps that depend on it (downstream). An unknown step exits 1 |
+| `run <n>` | the run's steps in its order with status, kind, hours, title and the `run = true` fields; below each step that is not done or dropped its blockers (all of them), notes and gates; the hours, review lenses and look note. An unknown run is a usage error (exit 2) |
+| `graph [--mermaid] [--out DIR]` | the typed graph, derived on every call and never stored (below): each node with the edges that start at it, then the counts; `--mermaid`: one Mermaid flowchart per stage; `--out DIR` writes `DIR/graph.json` (what `--json` prints) and `DIR/graph.md` (what `--mermaid` prints) instead and says so. Without `--out` it writes nothing |
 | `snapshot <label>` | copies the plan folder (without `.history/`, `graph/`, `archive/`) to `.history/<date>-<time>-<label>`, or with `-2`, `-3` ... added when that name is taken; prints the copy's path. The copy is made under a hidden temporary name and then renamed, so no snapshot replaces another and a crash leaves no half copy under a snapshot's name |
 
-**Exit codes:** 0 ok; 1 findings (check found an error; brief or affects met an ambiguous alias), or an unknown step
-or run of a read command (until PT-8); 2 usage or configuration error, and a malformed file (below); 3 refused state
-change (`done` refused, or a front-matter edit that would change more than it should); 4 environment (Python below
-3.11; a write that fails, such as a full disk or a folder without write permission).
+**Exit codes:** 0 ok (also `ready` with nothing ready); 1 findings (`check` found an error, or with `--strict` any
+finding; `brief` or `affects` met an ambiguous alias; `affects` or `deps` of an unknown id); 2 usage or configuration
+error (argparse's errors among them; `brief` of a step without a step file, `run` or `ready --run` of an unknown run;
+`--json` on a command that changes state), and a malformed file (below); 3 refused state change (`done` refused, or a
+front-matter edit that would change more than it should); 4 environment (Python below 3.11; a write that fails, such
+as a full disk or a folder without write permission).
+
+**Global options**, before the command or after it: `--json` (below) and `--quiet`, which leaves out the lines that
+only sum up or confirm (`check`'s summary line, `done`'s and `graph --out`'s confirmation); results and findings stay,
+and it changes nothing in JSON.
+
+## Output: text, JSON and the order rule
+
+Results go to stdout, diagnostics to stderr: the configuration's warnings (except in `check`, which lists them with
+its findings), a refused or failed command's messages. `brief`, `ready`, `run` and `who` keep the baseline's text
+layout and only add lines.
+
+**`--json`** on `check`, `ready`, `brief`, `run`, `who`, `deps`, `affects` and `graph` prints one JSON document
+whenever the command exits 0 or 1:
+
+    {"schema": "plan/1", "command": "ready", "ok": true, "errors": [], "warnings": [], "data": {...}}
+
+The keys come in this order; `ok` is true exactly when the exit code is 0; `errors` and `warnings` hold the command's
+findings as `{"code", "where", "step", "msg"}` (for every command but `check` that is the configuration's warnings,
+and the errors that made it exit 1, with `data` null then). On exit 2, 3 or 4 stdout stays empty and stderr says why;
+`done` and `snapshot` have no JSON (exit 2). The text is UTF-8, indented by two spaces, with a list of plain values on
+one line. Values the plan holds as TOML dates become ISO text; `nan` and `inf` become text.
+
+**The order rule.** Lists of steps keep plan order (the runs in order, by stage order and run number, each run's
+steps as it lists them, then the steps in no run); a field's list keeps the field's order (`depends_on`, `needs`,
+`may_change`, ...), and so do plan.toml's (the project fields, the `[[sections]]` entries); every other collection is
+sorted in natural id order, digit runs as numbers (`T-9` before `T-10`, `steps/T-9.md` before `steps/T-10.md`):
+decisions, externals, file globs, tests, findings (by `where`, then code, step and message). So identical input gives
+identical bytes, whatever the order of the plan's files and of the entries in them.
+
+**`data` by command** (a step is `{"id", "title", "stage", "run", "kind", "status", "hours"}`, null where the plan has
+no value; a blocker, note or gate is `{"kind", "id", "reason"}`):
+
+| Command | `data` |
+| --- | --- |
+| `check` | `{"counts": {"step_files", "done_entries", "decisions", "externals", "runs", "sections": {<id>: n}}, "mentions", "suppressions"}` |
+| `ready` | `{"steps": [step + "ready", "blockers", "notes", "gates"]}`, in plan order |
+| `brief` | `{"step": step + "commit", "preamble", "fields": {<project field>: value}, "needs", "blockers", "notes", "gates", "depends_on": [{"id", "title", "status", "commit"}], "decisions": [{"name", "id", "value", "status", "date", "decided_by", "meaning"}], "sections": [{"section", "field", "number", "text"}], "may_change", "tests", "stop_rules", "brief_sections": [{"field", "heading", "value"}], "text", "dependents"}` |
+| `run` | `{"run": {"id", "stage", "title", "review", "look"}, "steps": [step + "fields", "ready", "blockers", "notes", "gates"], "hours": [low, high]}` |
+| `who` | `{"path", "steps": [step + "via"]}` |
+| `deps` | `{"step", "upstream": [step], "downstream": [step]}` |
+| `affects` | `{"id", "type": "decision", "external", "section" or "step", "target": {...}, "steps": [step]}` |
+| `graph` | `{"nodes": [...], "edges": [{"from", "to", "type"}]}` |
+
+## The graph
+
+`graph` derives the plan's typed graph on every call; nothing is stored. Its nodes are the steps (step files and done
+entries, in plan order), then the decisions, the externals, the file globs (`may_change` entries) and the tests, each
+in natural id order, and the numbered sections (by `[[sections]]` entry, then number). A node's id is
+`<type>:<the plan's id>` (`step:T-1`, `decision:D2`, `external:parts`, `glob:src/**`, `test:LampTests`,
+`section:OC-3`), so ids of different kinds never clash; a step node adds title, stage, run, kind, status and hours, a
+decision value, status and meaning, an external title, kind, status and mode, a section its `[[sections]]` id, number
+and title.
+
+An edge `{"from", "to", "type"}` joins two nodes; its type is the field that makes it: `depends_on`, `replaced_by`,
+`decisions`, `mentions` (a decision a step's texts mention), `needs` and `gates` (a stage's count for each of its
+steps), `may_change`, `tests`, a project field with a `ref`, and `superseded_by` (from a replaced decision to its
+successor). A reference to something that is no node (an unknown id, a need that names no external, a missing section
+number) gives no edge: `check` reports it. Edges are sorted by their from node, their type, then their to node.
+
+`--mermaid` prints Markdown with one flowchart per stage that has a step that is not done or dropped: those steps and
+the steps they depend on (a class per status), an arrow from each dependency, and the externals that still block them
+(dashed) or are still pending as their gates (dotted, labelled `gate`), as readiness finds them.
 
 ## Writes and malformed files
 
@@ -110,8 +177,8 @@ change (`done` refused, or a front-matter edit that would change more than it sh
   `os.replace`; the new file keeps the old one's permissions. A reader, or a crash, sees the old file or the new one,
   never a part (a crash may leave the hidden temporary file behind; nothing reads it). `convert/notes.py` writes the
   same way.
-- **Read commands write nothing:** `check`, `ready`, `brief`, `run`, `who`, `affects` and `deps`; `graph` writes only
-  its two files. There is no plan-wide lock: one writer at a time.
+- **Read commands write nothing:** `check`, `ready`, `brief`, `run`, `who`, `affects`, `deps` and `graph`, which
+  writes its two files only where `--out` says. There is no plan-wide lock: one writer at a time.
 - **Front-matter edits are verified.** A step file is text that people edit, and `tomllib` cannot write TOML, so an
   edit replaces only the values of the keys it sets, where they stand, and keeps every other byte: a value in any of
   TOML's four string forms (`"basic"`, `'literal'`, multi-line `"""..."""` and `'''...'''`), an array over
@@ -225,7 +292,7 @@ line. The summary counts every directive (`N suppressions`).
 **Findings.** Every check reports a record `(code, severity, where, step, msg)`: `code` is `E-<AREA>-<WHAT>` for an
 error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `where` is a plan-relative file with
 `:<line>` when known; `step` the step id or empty. The text line is `ERROR: <where>: <msg>` or
-`warning: <where>: <msg>`; `--json` (PT-8) gives `{"code", "where", "step", "msg"}`. Codes so far:
+`warning: <where>: <msg>`; `--json` gives `{"code", "where", "step", "msg"}`. Codes so far:
 
 | Area | Codes |
 | --- | --- |
@@ -237,6 +304,7 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | externals.toml | `E-EXTERNAL-ID` (no id, or one with spaces), `E-EXTERNAL-DUP`, `E-EXTERNAL-FIELD` (title, kind, mode, since, met_on, note; or not an array of tables), `E-EXTERNAL-STATUS`, `W-EXTERNAL-KEY` |
 | readiness and schedule | `E-DEP-DROPPED`, `E-DEP-ORDER`, `E-DEP-CYCLE`, `W-NEED-TEXT`, `W-GATE-TEXT`, `E-EXTERNAL-MODE`, `E-NEED-DROPPED` |
 | texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
+| queries (exit 1, on stderr or in the JSON) | `E-ID-UNKNOWN` (`affects` or `deps` of an id the plan does not have) |
 | file scope (`may_change`) | `E-GLOB-SYNTAX`, `E-GLOB-SEGMENT`, `E-GLOB-BAREDIR` |
 | `done` refuses (exit 3, on stderr) | `E-DONE-CONFLICT` (done at another commit), `E-DONE-DROPPED` |
 
@@ -260,7 +328,8 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 
 - `tests/plantest.py`: shared helpers. `PlanTestCase.fixture(name)` copies a fixture into a temporary folder,
   `plan(dir, ...)` runs `python -I plan.py --plan dir ...`, `call_plan(dir, ...)` makes the same call inside the
-  test process (a fresh load each time; for bulk comparisons), `assertGolden(rel, text)` compares with
+  test process (a fresh load each time; for bulk comparisons), `plan_args(...)` gives the Namespace plan.py's parser
+  makes of a command line (to call a `cmd_*` function directly), `assertGolden(rel, text)` compares with
   `tests/golden/<rel>`; also readers for check, ready and who output and scratch git repositories.
 - `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_mentions.py` (the decision
   register, the mention grammar, ignore directives, text fields), `test_blockers.py` (readiness, externals, gates,
@@ -269,6 +338,9 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   against `glob.translate` on 40,000 seeded cases when Python has it, companions, the lint of the entries, `who`),
   `test_python.py` (the version gate under
   the Command Line Tools' Python 3.9 when present, no API newer than 3.11, no project words in `plan.py`),
+  `test_output.py` (the output contract: every read command's goldens in text and JSON, the JSON shape by the
+  module's own validator, exit codes, `--strict`, `--quiet`, identical bytes across processes and across shuffled
+  files and entries, natural id order), `test_graph.py` (the typed graph: defect 8, `--mermaid`, `--out`),
   `test_writes.py` (atomic writes and a crash between write and replace, read commands that write nothing, `done`'s
   rules, verified front-matter edits in every TOML form, the TOML string encoder, malformed files, and seeded property
   tests: random front matter edited to the exact expected bytes, random `done` and `snapshot` sequences that keep
@@ -292,7 +364,7 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `d5` | a dependency on a dropped step (and one on a dropped step that names its replacement) | no error (v1: `E-DEP-DROPPED`; the other waits for the replacement) |
 | `d6` | dependencies in a later run and later in the same run; a done step | no error (v1: `E-DEP-ORDER` twice; the done step is exempt) |
 | `d7` | `Assets/**/Foo.cs` and `**/Bar.cs` | they match `Assets/BarFoo.cs` and `Lib/FooBar.cs` (v1: no, as in git) |
-| `d8` | a need, file globs and tests | dangling graph edges; `graph` writes into the plan |
+| `d8` | a need, file globs and tests | dangling graph edges; `graph` writes into the plan (v1: typed nodes, no dangling edge, files only with `--out`) |
 | `d9` | two snapshots in one second | the second one crashes (v1: both succeed, under names of their own) |
 | `d10` | single-quoted strings in a step's front matter, then `done` | the step no longer parses (v1: the two values change where they stand) |
 | `minor-ids` | a mention of a step id that does not exist | not reported (v0 knew one fixed id style; v1 reports it) |

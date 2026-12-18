@@ -1,0 +1,385 @@
+{
+  "schema": "plan/1",
+  "command": "graph",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "nodes": [
+      {
+        "id": "step:T-1",
+        "type": "step",
+        "title": "Lamp prefab and its glow",
+        "stage": "A",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [2.0, 3.0]
+      },
+      {
+        "id": "step:T-2",
+        "type": "step",
+        "title": "Fog volume over the harbor",
+        "stage": "A",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [1.5, 2.5]
+      },
+      {
+        "id": "step:REV-1",
+        "type": "step",
+        "title": "Run 1 review and fix",
+        "stage": "A",
+        "run": 1,
+        "kind": "review",
+        "status": "done",
+        "hours": [1.0, 1.5]
+      },
+      {
+        "id": "step:T-3",
+        "type": "step",
+        "title": "Gulls on the pier",
+        "stage": "A",
+        "run": 2,
+        "kind": "build",
+        "status": "open",
+        "hours": [2.0, 4.0]
+      },
+      {
+        "id": "step:T-4",
+        "type": "step",
+        "title": "Tide table and harbor notes",
+        "stage": "A",
+        "run": 2,
+        "kind": "docs",
+        "status": "open",
+        "hours": [0.5, 1.0]
+      },
+      {
+        "id": "decision:B1",
+        "type": "decision",
+        "value": "not answered yet",
+        "status": "open",
+        "meaning": "Asked: does the pier get a bell (a) or not (b)? Until it is answered no step adds one."
+      },
+      {
+        "id": "decision:D1",
+        "type": "decision",
+        "value": "b",
+        "status": "binding",
+        "meaning": "Lamps glow softly (b) instead of blinking (a)."
+      },
+      {
+        "id": "decision:D2",
+        "type": "decision",
+        "value": "a+c",
+        "status": "binding",
+        "meaning": "Fog rolls in at dusk (a) and at night (c), not at noon (b)."
+      },
+      {
+        "id": "decision:D3",
+        "type": "decision",
+        "value": "a",
+        "status": "superseded",
+        "meaning": "Gulls sit on the lighthouse roof (a). Replaced by D4."
+      },
+      {
+        "id": "decision:D4",
+        "type": "decision",
+        "value": "b",
+        "status": "binding",
+        "meaning": "Gulls sit on the pier (b), not on the roof (a)."
+      },
+      {
+        "id": "decision:LC1",
+        "type": "decision",
+        "value": "Q1 a, Q2 b",
+        "status": "binding",
+        "meaning": "Keep the lamp's size as drawn (Q1 a); make its colour warmer (Q2 b)."
+      },
+      {
+        "id": "decision:N1",
+        "type": "decision",
+        "value": "go",
+        "status": "info",
+        "meaning": "The sound team's go for their own plan, recorded so its id is not taken for one of this plan's."
+      },
+      {
+        "id": "decision:X1",
+        "type": "decision",
+        "value": "one tide table in data.md",
+        "status": "orchestrator",
+        "meaning": "The tide times live in one table in data.md; steps refer to it instead of copying times."
+      },
+      {
+        "id": "glob:Assets/Beacon/**",
+        "type": "glob"
+      },
+      {
+        "id": "glob:Assets/Beacon/Data/TideTable.asset",
+        "type": "glob"
+      },
+      {
+        "id": "glob:Assets/Beacon/Fog/**",
+        "type": "glob"
+      },
+      {
+        "id": "glob:Assets/Beacon/Gulls/**",
+        "type": "glob"
+      },
+      {
+        "id": "glob:Assets/Beacon/Lamps/**",
+        "type": "glob"
+      },
+      {
+        "id": "glob:Assets/Beacon/Tests/EditMode/LampTests.cs",
+        "type": "glob"
+      },
+      {
+        "id": "glob:Assets/Beacon/Tests/PlayMode/GullTests.cs",
+        "type": "glob"
+      },
+      {
+        "id": "glob:Assets/Scenes/Harbor.unity",
+        "type": "glob"
+      },
+      {
+        "id": "glob:Docs/Harbor.md",
+        "type": "glob"
+      },
+      {
+        "id": "test:FogTests",
+        "type": "test"
+      },
+      {
+        "id": "test:GullTests",
+        "type": "test"
+      },
+      {
+        "id": "test:HarborSceneTests",
+        "type": "test"
+      },
+      {
+        "id": "test:LampTests",
+        "type": "test"
+      },
+      {
+        "id": "test:all EditMode tests",
+        "type": "test"
+      },
+      {
+        "id": "test:all PlayMode tests",
+        "type": "test"
+      },
+      {
+        "id": "section:OC-1",
+        "type": "section",
+        "section": "own_call",
+        "number": 1,
+        "title": "OC-1 Lamp timing"
+      },
+      {
+        "id": "section:OC-2",
+        "type": "section",
+        "section": "own_call",
+        "number": 2,
+        "title": "OC-2 Fog density"
+      },
+      {
+        "id": "section:OC-3",
+        "type": "section",
+        "section": "own_call",
+        "number": 3,
+        "title": "OC-3 Gull count"
+      }
+    ],
+    "edges": [
+      {
+        "from": "step:T-1",
+        "to": "decision:D1",
+        "type": "decisions"
+      },
+      {
+        "from": "step:T-1",
+        "to": "decision:D1",
+        "type": "mentions"
+      },
+      {
+        "from": "step:T-1",
+        "to": "glob:Assets/Beacon/Lamps/**",
+        "type": "may_change"
+      },
+      {
+        "from": "step:T-1",
+        "to": "glob:Assets/Beacon/Tests/EditMode/LampTests.cs",
+        "type": "may_change"
+      },
+      {
+        "from": "step:T-1",
+        "to": "test:LampTests",
+        "type": "tests"
+      },
+      {
+        "from": "step:T-1",
+        "to": "section:OC-1",
+        "type": "own_calls"
+      },
+      {
+        "from": "step:T-2",
+        "to": "step:T-1",
+        "type": "depends_on"
+      },
+      {
+        "from": "step:T-2",
+        "to": "decision:D2",
+        "type": "decisions"
+      },
+      {
+        "from": "step:T-2",
+        "to": "decision:D2",
+        "type": "mentions"
+      },
+      {
+        "from": "step:T-2",
+        "to": "glob:Assets/Beacon/Fog/**",
+        "type": "may_change"
+      },
+      {
+        "from": "step:T-2",
+        "to": "glob:Assets/Scenes/Harbor.unity",
+        "type": "may_change"
+      },
+      {
+        "from": "step:T-2",
+        "to": "test:FogTests",
+        "type": "tests"
+      },
+      {
+        "from": "step:T-2",
+        "to": "test:HarborSceneTests",
+        "type": "tests"
+      },
+      {
+        "from": "step:T-2",
+        "to": "section:OC-2",
+        "type": "own_calls"
+      },
+      {
+        "from": "step:REV-1",
+        "to": "step:T-1",
+        "type": "depends_on"
+      },
+      {
+        "from": "step:REV-1",
+        "to": "step:T-2",
+        "type": "depends_on"
+      },
+      {
+        "from": "step:REV-1",
+        "to": "glob:Assets/Beacon/**",
+        "type": "may_change"
+      },
+      {
+        "from": "step:REV-1",
+        "to": "glob:Assets/Scenes/Harbor.unity",
+        "type": "may_change"
+      },
+      {
+        "from": "step:REV-1",
+        "to": "test:all EditMode tests",
+        "type": "tests"
+      },
+      {
+        "from": "step:REV-1",
+        "to": "test:all PlayMode tests",
+        "type": "tests"
+      },
+      {
+        "from": "step:T-3",
+        "to": "step:REV-1",
+        "type": "depends_on"
+      },
+      {
+        "from": "step:T-3",
+        "to": "decision:D4",
+        "type": "decisions"
+      },
+      {
+        "from": "step:T-3",
+        "to": "decision:LC1",
+        "type": "decisions"
+      },
+      {
+        "from": "step:T-3",
+        "to": "decision:D4",
+        "type": "mentions"
+      },
+      {
+        "from": "step:T-3",
+        "to": "decision:LC1",
+        "type": "mentions"
+      },
+      {
+        "from": "step:T-3",
+        "to": "glob:Assets/Beacon/Gulls/**",
+        "type": "may_change"
+      },
+      {
+        "from": "step:T-3",
+        "to": "glob:Assets/Beacon/Tests/PlayMode/GullTests.cs",
+        "type": "may_change"
+      },
+      {
+        "from": "step:T-3",
+        "to": "glob:Assets/Scenes/Harbor.unity",
+        "type": "may_change"
+      },
+      {
+        "from": "step:T-3",
+        "to": "test:GullTests",
+        "type": "tests"
+      },
+      {
+        "from": "step:T-3",
+        "to": "test:HarborSceneTests",
+        "type": "tests"
+      },
+      {
+        "from": "step:T-3",
+        "to": "section:OC-1",
+        "type": "own_calls"
+      },
+      {
+        "from": "step:T-3",
+        "to": "section:OC-3",
+        "type": "own_calls"
+      },
+      {
+        "from": "step:T-4",
+        "to": "step:T-3",
+        "type": "depends_on"
+      },
+      {
+        "from": "step:T-4",
+        "to": "decision:X1",
+        "type": "decisions"
+      },
+      {
+        "from": "step:T-4",
+        "to": "glob:Assets/Beacon/Data/TideTable.asset",
+        "type": "may_change"
+      },
+      {
+        "from": "step:T-4",
+        "to": "glob:Docs/Harbor.md",
+        "type": "may_change"
+      },
+      {
+        "from": "decision:D3",
+        "to": "decision:D4",
+        "type": "superseded_by"
+      }
+    ]
+  }
+}

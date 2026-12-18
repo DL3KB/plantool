@@ -1,0 +1,69 @@
+step:T-1  done  run 1  Lamp prefab and its glow
+    decisions decision:D1
+    mentions decision:D1
+    may_change glob:Assets/Beacon/Lamps/**
+    may_change glob:Assets/Beacon/Tests/EditMode/LampTests.cs
+    tests test:LampTests
+    own_calls section:OC-1
+step:T-2  done  run 1  Fog volume over the harbor
+    depends_on step:T-1
+    decisions decision:D2
+    mentions decision:D2
+    may_change glob:Assets/Beacon/Fog/**
+    may_change glob:Assets/Scenes/Harbor.unity
+    tests test:FogTests
+    tests test:HarborSceneTests
+    own_calls section:OC-2
+step:REV-1  done  run 1  Run 1 review and fix
+    depends_on step:T-1
+    depends_on step:T-2
+    may_change glob:Assets/Beacon/**
+    may_change glob:Assets/Scenes/Harbor.unity
+    tests test:all EditMode tests
+    tests test:all PlayMode tests
+step:T-3  open  run 2  Gulls on the pier
+    depends_on step:REV-1
+    decisions decision:D4
+    decisions decision:LC1
+    mentions decision:D4
+    mentions decision:LC1
+    may_change glob:Assets/Beacon/Gulls/**
+    may_change glob:Assets/Beacon/Tests/PlayMode/GullTests.cs
+    may_change glob:Assets/Scenes/Harbor.unity
+    tests test:GullTests
+    tests test:HarborSceneTests
+    own_calls section:OC-1
+    own_calls section:OC-3
+step:T-4  open  run 2  Tide table and harbor notes
+    depends_on step:T-3
+    decisions decision:X1
+    may_change glob:Assets/Beacon/Data/TideTable.asset
+    may_change glob:Docs/Harbor.md
+decision:B1  = not answered yet (open)
+decision:D1  = b (binding)
+decision:D2  = a+c (binding)
+decision:D3  = a (superseded)
+    superseded_by decision:D4
+decision:D4  = b (binding)
+decision:LC1  = Q1 a, Q2 b (binding)
+decision:N1  = go (info)
+decision:X1  = one tide table in data.md (orchestrator)
+glob:Assets/Beacon/**
+glob:Assets/Beacon/Data/TideTable.asset
+glob:Assets/Beacon/Fog/**
+glob:Assets/Beacon/Gulls/**
+glob:Assets/Beacon/Lamps/**
+glob:Assets/Beacon/Tests/EditMode/LampTests.cs
+glob:Assets/Beacon/Tests/PlayMode/GullTests.cs
+glob:Assets/Scenes/Harbor.unity
+glob:Docs/Harbor.md
+test:FogTests
+test:GullTests
+test:HarborSceneTests
+test:LampTests
+test:all EditMode tests
+test:all PlayMode tests
+section:OC-1  OC-1 Lamp timing
+section:OC-2  OC-2 Fog density
+section:OC-3  OC-3 Gull count
+31 nodes (5 steps, 8 decisions, 0 externals, 9 globs, 6 tests, 3 sections), 37 edges

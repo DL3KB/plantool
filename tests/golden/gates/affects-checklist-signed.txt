@@ -1,0 +1,2 @@
+checklist-signed = open (gate): The package checklist answered, or the developer's word
+  PACK         open   run 3  The package

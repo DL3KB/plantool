@@ -1,0 +1,42 @@
+{
+  "schema": "plan/1",
+  "command": "who",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "path": "Assets/Scenes/Harbor.unity",
+    "steps": [
+      {
+        "id": "T-2",
+        "title": "Fog volume over the harbor",
+        "stage": "A",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [1.5, 2.5],
+        "via": "Assets/Scenes/Harbor.unity"
+      },
+      {
+        "id": "REV-1",
+        "title": "Run 1 review and fix",
+        "stage": "A",
+        "run": 1,
+        "kind": "review",
+        "status": "done",
+        "hours": [1.0, 1.5],
+        "via": "Assets/Scenes/Harbor.unity"
+      },
+      {
+        "id": "T-3",
+        "title": "Gulls on the pier",
+        "stage": "A",
+        "run": 2,
+        "kind": "build",
+        "status": "open",
+        "hours": [2.0, 4.0],
+        "via": "Assets/Scenes/Harbor.unity"
+      }
+    ]
+  }
+}

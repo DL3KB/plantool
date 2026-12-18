@@ -1,0 +1,5 @@
+Run 2 (A): Gulls and tides
+  T-3          open        build     2.0-4.0 h  Gulls on the pier  scenes: Assets/Scenes/Harbor.unity: six gull spawn points on the pier
+  T-4          open        docs      0.5-1.0 h  Tide table and harbor notes
+               blocked by: dependency T-3 is open
+  hours 2.5-5

@@ -2,7 +2,6 @@
 display rules of project fields and sections, forbidden lines, and the finding record with its exit codes.
 
 The plans here start from the two-step fixture (a two-line plan.toml) or rich-sample and change one thing."""
-import argparse
 import contextlib
 import io
 import json
@@ -10,7 +9,7 @@ import re
 import shutil
 from pathlib import Path
 
-from plantest import FIXTURES, PLAN_PY, PlanTestCase, counts, findings, load_module, naming
+from plantest import FIXTURES, PLAN_PY, PlanTestCase, counts, findings, load_module, naming, plan_args
 
 PLAN = load_module(PLAN_PY)
 TWO_LINES = "[ids]\nstep = ['T-\\d+']\n"
@@ -45,7 +44,7 @@ def check_findings(plan_dir, config=None):
     cfg = PLAN.load_config(str(config or Path(plan_dir) / 'plan.toml'), str(plan_dir))
     plan = PLAN.Plan(str(plan_dir), cfg)
     with contextlib.redirect_stdout(io.StringIO()):
-        code = PLAN.cmd_check(plan, argparse.Namespace(stage=None, scan=None))
+        code = PLAN.cmd_check(plan, plan_args('check'))
     return cfg.findings + plan.findings, code
 
 
@@ -373,9 +372,11 @@ class Display(ConfigCase):
         self.assertIn('E-SECTION-MENTION', [f.code for f in check_findings(plan)[0]])
 
     def test_affects_names_the_section_kinds_for_an_unknown_id(self):
+        """PT-8 adapted this test to the output contract: an unknown id is a diagnostic, so its line goes to stderr
+        as an error line (E-ID-UNKNOWN), and the message names externals too, which affects reads from PT-8 on."""
         res = self.plan(self.fixture('rich-sample'), 'affects', 'Z9')
-        self.assertEqual(res.code, 1, res.text)
-        self.assertEqual(res.out, 'Z9: not a decision, own call (OC-<n>) or step\n')
+        self.assertEqual((res.code, res.out), (1, ''), res.text)
+        self.assertEqual(res.err, 'ERROR: Z9: not a decision, external, own call (OC-<n>) or step\n')
 
     def test_forbidden_lines_and_the_ignore_marker(self):
         """v0's form of the ignore marker skips the whole line, forbidden lines included. (PT-4: a directive that

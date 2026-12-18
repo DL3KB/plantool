@@ -1,0 +1,67 @@
+{
+  "schema": "plan/1",
+  "command": "run",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "run": {
+      "id": 1,
+      "stage": "A",
+      "title": "Lamps and fog",
+      "review": ["behaviour", "tests and goldens", "scope and safety"],
+      "look": "the lamp's glow and colour (LC1)"
+    },
+    "steps": [
+      {
+        "id": "T-1",
+        "title": "Lamp prefab and its glow",
+        "stage": "A",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [2.0, 3.0],
+        "fields": {
+          "scenes": "none"
+        },
+        "ready": false,
+        "blockers": [],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "T-2",
+        "title": "Fog volume over the harbor",
+        "stage": "A",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [1.5, 2.5],
+        "fields": {
+          "scenes": "Assets/Scenes/Harbor.unity: one FogVolume object, no other change"
+        },
+        "ready": false,
+        "blockers": [],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "REV-1",
+        "title": "Run 1 review and fix",
+        "stage": "A",
+        "run": 1,
+        "kind": "review",
+        "status": "done",
+        "hours": [1.0, 1.5],
+        "fields": {
+          "scenes": "none"
+        },
+        "ready": false,
+        "blockers": [],
+        "notes": [],
+        "gates": []
+      }
+    ],
+    "hours": [4.5, 7.0]
+  }
+}

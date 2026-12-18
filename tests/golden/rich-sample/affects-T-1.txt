@@ -1,0 +1,4 @@
+  T-2          done   Fog volume over the harbor
+  REV-1        done   Run 1 review and fix
+  T-3          open   Gulls on the pier
+  T-4          open   Tide table and harbor notes

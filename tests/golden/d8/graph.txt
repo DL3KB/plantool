@@ -1,0 +1,17 @@
+step:T-1  done  run 1  Lamp body
+    decisions decision:Q1
+    mentions decision:Q1
+    may_change glob:src/lamp/**
+    tests test:LampTests
+step:T-2  open  run 1  Lamp stand
+    depends_on step:T-1
+    needs external:parts-delivery
+    may_change glob:src/stand/**
+    tests test:StandTests
+decision:Q1  = a (binding)
+external:parts-delivery  open (start)  The lamp parts from the supplier
+glob:src/lamp/**
+glob:src/stand/**
+test:LampTests
+test:StandTests
+8 nodes (2 steps, 1 decision, 1 external, 2 globs, 2 tests, 0 sections), 8 edges

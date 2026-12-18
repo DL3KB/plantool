@@ -1,0 +1,93 @@
+{
+  "schema": "plan/1",
+  "command": "run",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "run": {
+      "id": 2,
+      "stage": "S1",
+      "title": "Glass and hooks",
+      "review": [],
+      "look": null
+    },
+    "steps": [
+      {
+        "id": "T-3",
+        "title": "Blue lantern glass",
+        "stage": "S1",
+        "run": 2,
+        "kind": "build",
+        "status": "waits",
+        "hours": [1.0, 2.0],
+        "fields": {},
+        "ready": false,
+        "blockers": [
+          {
+            "kind": "decision",
+            "id": "Q2",
+            "reason": "decision Q2 is open (since 2026-02-03)"
+          }
+        ],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "T-4",
+        "title": "Lantern hooks",
+        "stage": "S1",
+        "run": 2,
+        "kind": "build",
+        "status": "done",
+        "hours": [1.0, 2.0],
+        "fields": {},
+        "ready": false,
+        "blockers": [],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "T-5",
+        "title": "Blue lantern hook cover",
+        "stage": "S1",
+        "run": 2,
+        "kind": "build",
+        "status": "open",
+        "hours": [1.0, 2.0],
+        "fields": {},
+        "ready": false,
+        "blockers": [
+          {
+            "kind": "waits",
+            "id": "T-3",
+            "reason": "dependency T-3 waits (on Q2)"
+          }
+        ],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "REV-1",
+        "title": "Run 2 review and fix",
+        "stage": "S1",
+        "run": 2,
+        "kind": "review",
+        "status": "open",
+        "hours": [1.0, 2.0],
+        "fields": {},
+        "ready": true,
+        "blockers": [],
+        "notes": [
+          {
+            "kind": "waits",
+            "id": "T-3",
+            "reason": "dependency T-3 waits (on Q2); review steps proceed past waits"
+          }
+        ],
+        "gates": []
+      }
+    ],
+    "hours": [4.0, 8.0]
+  }
+}

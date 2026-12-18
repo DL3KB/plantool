@@ -1,0 +1,36 @@
+{
+  "schema": "plan/1",
+  "command": "affects",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "id": "OC-1",
+    "type": "section",
+    "target": {
+      "section": "own_call",
+      "number": 1,
+      "title": "OC-1 Lamp timing"
+    },
+    "steps": [
+      {
+        "id": "T-1",
+        "title": "Lamp prefab and its glow",
+        "stage": "A",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [2.0, 3.0]
+      },
+      {
+        "id": "T-3",
+        "title": "Gulls on the pier",
+        "stage": "A",
+        "run": 2,
+        "kind": "build",
+        "status": "open",
+        "hours": [2.0, 4.0]
+      }
+    ]
+  }
+}
