@@ -1,0 +1,8 @@
+ERROR: steps/T-1.md:1: mentions „D8 = a“ but D8 = b+c (binding)
+ERROR: steps/T-2.md:1: mentions „D8: a“ but D8 = b+c (binding)
+ERROR: steps/T-3.md:1: mentions „D8 (a)“ but D8 = b+c (binding)
+ERROR: steps/T-4.md:1: mentions „D8 „a““ but D8 = b+c (binding)
+ERROR: steps/T-5.md:1: mentions „D8 → a“ but D8 = b+c (binding)
+ERROR: steps/T-6.md:1: mentions „D8 a“ but D8 = b+c (binding)
+ERROR: steps/T-7.md:1: mentions „LC2 Q1 b“ but LC2 = Q1 a, Q2 a (binding)
+8 step files, 0 done entries, 2 decisions, 1 runs; 7 errors, 0 warnings; 15 mentions checked, 1 suppressions

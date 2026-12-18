@@ -113,7 +113,8 @@ CONFIG_KEYS = {                    # [table] key: (type, default)
                   'separators': ('list[str]', []), 'sub_answers': ('str', ''),
                   'ignore': ('str', 'plan-check: ignore'),
                   'status': ('table[str]', {'binding': 'in_force', 'open': 'open', 'superseded': 'replaced',
-                                            'info': 'not_ours'})},
+                                            'info': 'not_ours'}),
+                  'deciders': ('list[str]', ['developer', 'orchestrator']), 'decided_by': ('table[str]', {})},
     'files': {'scan': ('list[str]', []), 'done': ('str', 'done.toml')},
     'git': {'trailer': ('str', 'Plan-Step'), 'companions': ('list[str]', []), 'protected': ('list[str]', [])},
     'history': {'vcs': ('str', 'none'), 'track': ('list[str]', [])},
@@ -237,8 +238,23 @@ class Config:
             if meaning not in DECISION_MEANINGS:
                 self._fail(f'[decisions] status {st} = {meaning!r}: the meaning must be one of '
                            f'{", ".join(DECISION_MEANINGS)}')
+        if not all(d['separators']):
+            self._fail('[decisions] separators must be non-empty strings')
         if d['sub_answers']:
-            compile_rx(d['sub_answers'], f'{self.name}: [decisions] sub_answers')
+            rx = compile_rx(d['sub_answers'], f'{self.name}: [decisions] sub_answers')
+            if rx.match(''):
+                self._fail('[decisions] sub_answers must not match an empty text')
+        if not d['deciders'] or not all(d['deciders']):
+            self._fail('[decisions] deciders must be non-empty strings, such as ["developer", "orchestrator"]')
+        for st, who in d['decided_by'].items():
+            if st not in d['status']:
+                self._fail(f'[decisions] decided_by names the status {st!r}, which is not in [decisions] status')
+            if who not in d['deciders']:
+                self._fail(f'[decisions] decided_by {st} = {who!r}: not one of [decisions] deciders')
+        try:
+            self.grammar = Grammar(d)
+        except re.error as e:
+            self._fail(f'[decisions] gives no valid mention pattern ({e})')
         if self.history['vcs'] not in HISTORY_VCS:
             self._fail(f'[history] vcs must be one of {", ".join(HISTORY_VCS)}')
         for k in self.brief['empty']:
@@ -320,6 +336,179 @@ def load_config(flag, plan_dir):
     return Config(data, name)
 
 
+# ---------------------------------------------------------------- decisions: values and the mention grammar
+
+CLOSERS = {'(': ')', '[': ']', '„': '“', '“': '”', '‚': '‘', '«': '»', '»': '«', '"': '"', "'": "'"}
+
+
+def alternation(words):
+    """A regex alternation of literal words, the longest first (so that '->' is tried before '-')."""
+    return '|'.join(re.escape(w) for w in sorted(set(words), key=lambda w: (-len(w), w)))
+
+
+def and_list(items):
+    items = list(items)
+    return ', '.join(items[:-1]) + ' and ' + items[-1] if len(items) > 1 else ''.join(items)
+
+
+class Mention(NamedTuple):
+    """A decision named with an answer in a line of text.
+
+    kind: 'choice' (the value is answer letters: compared), 'labels' (the value is labelled sub-answers such as
+    "Q1 a, Q2 b": compared per label), 'text' (a text value: not compared), 'replaced' (the decision is superseded:
+    an error) or 'unread' (a value-like token the grammar cannot read: problem says why). answer: the letters
+    (a frozenset), or for 'labels' a tuple of (label, letters)."""
+    col: int
+    name: str
+    did: str
+    kind: str
+    text: str
+    answer: object
+    problem: str
+
+
+class Grammar:
+    """How a text names a decision's answer ([decisions] in plan.toml). A known decision id or alias as a whole word,
+    then a separator ('=', ':', '(', quotes, arrows: [decisions] separators) or a space, then the answer: answer
+    letters joined by connectors for a choice value ("D2 b and c"), or labelled sub-answers for a value such as
+    "Q1 a, Q2 b" ("L1 Q1 a"); then a boundary (no letter, digit, '_' or '-' follows). A letter followed by a word is
+    still read as an answer ("D2 a short clip"): a true article needs an ignore directive."""
+
+    def __init__(self, d):
+        lc = '[' + ''.join(re.escape(c) for c in d['letters']) + ']'
+        conn = alternation(d['connectors'])
+        seps = alternation(d['separators'])
+        letters = lc + r'(?:\s*(?:' + conn + r')\s*' + lc + r')*(?![\w-])'
+        self.letters = re.compile(letters)
+        self.single = re.compile(r'(?<![^\W\d_])' + lc + r'(?![^\W\d_])')   # not the letters inside "and"
+        self.choice_value = re.compile(lc + r'(?:\+' + lc + r')*')          # a value, spaces removed: "b+c"
+        self.explicit = re.compile(r'(?:\s*(?:' + seps + r'))+\s*') if seps else None
+        self.space = re.compile(r'\s+')
+        self.label = self.label_value = None
+        if d['sub_answers']:
+            self.label = re.compile(r'(?:' + d['sub_answers'] + r')(?![\w-])')
+            self.label_value = re.compile(r'\s*(?P<label>(?:' + d['sub_answers'] + r'))\s*(?:[:=]\s*)?(?P<letters>' +
+                                          lc + r'(?:\s*\+\s*' + lc + r')*)\s*')
+        self.label_gap = re.compile(r'(?:\s*(?:' + seps + r'))*\s*' if seps else r'\s*')
+        self.group_gap = re.compile(r'\s*(?:;|' + conn + r')\s*')
+        letter_case = '[a-z]' if d['letters'].islower() else '[A-Z]' if d['letters'].isupper() else '[A-Za-z]'
+        self.odd = re.compile(r'(?!' + lc + r')' + letter_case + r'(?![\w-])')    # a letter that is no answer
+        self.letters_shown = d['letters']
+        self.marker = d['ignore']
+        self.ignore_ids = re.compile(r'\s+([^\s:,]+(?:\s*,\s*[^\s:,]+)*)\s*:')
+
+    @staticmethod
+    def names(names):
+        """The regex that finds these ids and aliases as whole words, or None."""
+        if not names:
+            return None
+        return re.compile(r'(?<![\w/.-])(' + alternation(names) + r')(?![\w-])')
+
+    def read_value(self, value):
+        """A decision value as the grammar reads it: ('choice', letters), ('labels', {label: letters}) or
+        ('text', None)."""
+        v = str(value).strip()
+        if self.choice_value.fullmatch(v.replace(' ', '')):
+            return 'choice', frozenset(v.replace(' ', '').split('+'))
+        if self.label_value is not None:
+            labels = {}
+            for part in re.split(r'[,;]', v):
+                m = self.label_value.fullmatch(part)
+                if not m or m.group('label') in labels:
+                    return 'text', None
+                labels[m.group('label')] = frozenset(self.single.findall(m.group('letters')))
+            return 'labels', labels
+        return 'text', None
+
+    def read_labels(self, line, pos):
+        """Labelled sub-answers from pos ("Q1 a, Q2 b+c"): ([(label, letters), ...], end), or ([], pos)."""
+        groups, end = [], pos
+        while self.label is not None:
+            lm = self.label.match(line, pos)
+            if not lm:
+                break
+            am = self.letters.match(line, self.label_gap.match(line, lm.end()).end())
+            if not am:
+                break
+            groups.append((lm.group(0), frozenset(self.single.findall(am.group(0)))))
+            end = am.end()
+            gap = self.group_gap.match(line, end)
+            if not gap:
+                break
+            pos = gap.end()
+        return groups, end
+
+    def odd_letter(self, line, pos):
+        """A single letter at pos that is no answer letter (after a separator: a value-like token), or None."""
+        m = self.odd.match(line, pos)
+        return m.group(0) if m else None
+
+    def read(self, line, m, did, kind, replaced):
+        """The Mention that starts with the id or alias match m in line, or None when no answer follows."""
+        pos = m.end()
+        sep = self.explicit.match(line, pos) if self.explicit else None
+        explicit = sep is not None
+        if sep is None:
+            sep = self.space.match(line, pos)
+            if sep is None:
+                return None
+        r = sep.end()
+        closers = [CLOSERS[c] for c in sep.group(0) if c in CLOSERS]
+
+        def mention(k, end, answer=None, problem=''):
+            if closers and line.startswith(closers[-1], end):
+                end += len(closers[-1])        # show "D2 (a)", not "D2 (a"
+            return Mention(m.start(1), m.group(1), did, k, line[m.start(1):end].rstrip(), answer, problem)
+
+        lm = self.letters.match(line, r)
+        if replaced:
+            groups, end = self.read_labels(line, r)
+            if lm or groups:
+                return mention('replaced', lm.end() if lm else end)
+            return None
+        if kind == 'choice':
+            if lm:
+                return mention('choice', lm.end(), frozenset(self.single.findall(lm.group(0))))
+            groups, end = self.read_labels(line, r)
+            if groups:
+                return mention('unread', end, problem=f'{did} has no labelled sub-answers')
+        elif kind == 'labels':
+            groups, end = self.read_labels(line, r)
+            if groups:
+                return mention('labels', end, tuple(groups))
+            if lm:
+                return mention('unread', lm.end(), problem=f'{did} is answered per label: name the label, such as '
+                                                           f'{did} <label> <letter>')
+            label = self.label.match(line, r)
+            if label:
+                p = self.label_gap.match(line, label.end()).end()
+                odd = self.odd_letter(line, p)
+                if odd:
+                    return mention('unread', p + 1, problem=f'{odd} is no answer letter ({self.letters_shown})')
+        elif lm:
+            return mention('text', lm.end())       # a text value: named, not compared
+        if explicit and kind in ('choice', 'labels'):
+            odd = self.odd_letter(line, r)
+            if odd:
+                return mention('unread', r + 1, problem=f'{odd} is no answer letter ({self.letters_shown})')
+        return None
+
+    def directive(self, line, known):
+        """A line's ignore directive ([decisions] ignore, such as "plan-check: ignore"): (the text to check, the ids
+        it names, whether the line holds one). "<marker> <id>[, <id>...]: <reason>", where every id is known, skips
+        only those ids' mentions and checks the text before the marker; any other form (v0's "<marker>" or
+        "<marker>: <reason>") skips the whole line: the text to check is None."""
+        i = line.find(self.marker) if self.marker else -1
+        if i < 0:
+            return line, frozenset(), False
+        m = self.ignore_ids.match(line, i + len(self.marker))
+        if m:
+            ids = [x.strip() for x in m.group(1).split(',')]
+            if all(known(x) for x in ids):
+                return line[:i], frozenset(ids), True
+        return None, frozenset(), True
+
+
 # ---------------------------------------------------------------- schema: step fields
 
 CORE_FIELDS = {
@@ -385,11 +574,13 @@ def check_step_fields(plan, sid, e, where):
         elif ref == 'decision':
             for x in values:
                 did = plan.aliases.get(x, x)
-                if did not in plan.decisions:
+                if x in plan.bad_names:
+                    plan.err('E-DECISION-ALIAS', where, f'{f}: {x} is ambiguous ({plan.bad_names[x]})', sid)
+                elif did not in plan.decisions:
                     plan.err('E-DECISION-UNKNOWN', where, f'decision {x} is not in decisions.toml', sid)
-                elif cfg.meaning(plan.decisions[did].get('status')) == 'replaced':
+                elif plan.is_replaced(did):
                     plan.err('E-DECISION-REPLACED', where, f'uses superseded decision {x} '
-                                                           f'(by {plan.decisions[did].get("superseded_by")})', sid)
+                                                           f'(by {plan.replaced_by_text(did)})', sid)
         elif ref:
             sec, known = cfg.section(ref), plan.sections.get(ref)
             for x in values:
@@ -415,9 +606,13 @@ class Plan:
         self.root, self.cfg = root, cfg
         self.findings = []
         self.decisions, self.aliases = {}, {}
+        self.bad_names = {}            # an alias that is also a decision id, or that two decisions claim -> message
         self.steps, self.done = {}, {}
         self.stages, self.runs, self.order = {}, {}, []
         self.sections = {}             # [[sections]] id -> {number: text}
+        self.mentions = []             # what check read: (where, Mention) of every decision mention it compared
+        self.suppressions = 0          # ignore directives in the texts check read
+        self._values, self._names_rx = {}, None
         self._load()
 
     def err(self, code, where, msg, step=''):
@@ -439,8 +634,11 @@ class Plan:
             self.err('E-TOML', os.path.relpath(path, self.root), f'TOML error: {e}')
             return None
 
-    def _load(self):
+    def _load_decisions(self):
+        """decisions.toml. An alias that equals a decision id, or that two decisions claim, is an error here and
+        resolves to nothing (bad_names): check reports it, and brief stops for a step that names it."""
         d = self._toml(self.path('decisions.toml')) or {}
+        owners = {}                    # alias -> the decisions that list it, in file order
         for e in d.get('decision', []):
             i = e.get('id')
             if not i:
@@ -449,8 +647,25 @@ class Plan:
             if i in self.decisions:
                 self.err('E-DECISION-DUP', 'decisions.toml', f'duplicate id {i}')
             self.decisions[i] = e
-            for a in e.get('aliases', []) or []:
-                self.aliases[a] = i
+            aliases = e.get('aliases', [])
+            if not is_type('list[str]', aliases):
+                self.err('E-DECISION-FIELD', 'decisions.toml', f'{i}: aliases must be a list of strings')
+                continue
+            for a in aliases:
+                if a != i and i not in owners.setdefault(a, []):
+                    owners[a].append(i)
+        for a, ids in owners.items():
+            if a in self.decisions:
+                self.bad_names[a] = f'alias {a} of {and_list(ids)} is also a decision id'
+            elif len(ids) > 1:
+                self.bad_names[a] = f'alias {a} is used by {and_list(ids)}'
+            else:
+                self.aliases[a] = ids[0]
+        for msg in self.bad_names.values():
+            self.err('E-DECISION-ALIAS', 'decisions.toml', msg)
+
+    def _load(self):
+        self._load_decisions()
         done_file = self.cfg.files['done']
         dn = self._toml(self.path(done_file)) or {}
         for e in dn.get('step', []):
@@ -554,27 +769,112 @@ class Plan:
                 out.append(s)
         return out
 
-    def letters_class(self):
-        return '[' + ''.join(re.escape(c) for c in self.cfg.decisions['letters']) + ']'
+    # ------------------------------------------------------------ decisions
 
-    def decision_value_letters(self, did):
-        """The answer letters of a choice value such as "b+c", or None for a text value."""
-        v = str(self.decisions[did].get('value', '')).strip().replace(' ', '')
-        lc = self.letters_class()
-        return set(v.split('+')) if re.fullmatch(f'{lc}(?:\\+{lc})*', v) else None
+    def value_of(self, did):
+        """('choice', letters), ('labels', {label: letters}) or ('text', None): see Grammar.read_value."""
+        if did not in self._values:
+            self._values[did] = self.cfg.grammar.read_value(self.decisions[did].get('value', ''))
+        return self._values[did]
 
-    def mention_regex(self):
-        ids = sorted(set(self.decisions) | set(self.aliases), key=len, reverse=True)
-        if not ids:
-            return None
-        alt = '|'.join(re.escape(i) for i in ids)
-        lc = self.letters_class()
-        conn = '|'.join(re.escape(c) for c in self.cfg.decisions['connectors'])
-        return re.compile(r'(?<![\w/.-])(' + alt + r')\s+(' + lc + r'(?:\s*(?:' + conn + r')\s*' + lc + r')*)(?![\w-])')
+    def is_replaced(self, did):
+        return self.cfg.meaning(self.decisions[did].get('status')) == 'replaced'
 
-    def mentioned_letters(self, text):
-        """The single answer letters of a mention's value part; the letters inside connector words do not count."""
-        return set(re.findall(r'(?<![A-Za-z])' + self.letters_class() + r'(?![A-Za-z])', text))
+    def decided_by(self, did):
+        """Who decided: the decision's own decided_by, else the one its status names ([decisions] decided_by), else
+        the first of [decisions] deciders."""
+        d, e = self.cfg.decisions, self.decisions[did]
+        return e.get('decided_by') or d['decided_by'].get(e.get('status')) or d['deciders'][0]
+
+    def chain(self, did):
+        """The supersession chain from did: [did, its superseded_by, ...] until a decision that is not replaced, a
+        missing id, or a repeat (a loop: the repeated id ends the list)."""
+        out = [did]
+        while self.is_replaced(out[-1]):
+            nxt = self.decisions[out[-1]].get('superseded_by')
+            if nxt not in self.decisions:
+                break
+            out.append(nxt)
+            if nxt in out[:-1]:
+                break
+        return out
+
+    def replaced_by_text(self, did):
+        """'D4' for a replaced decision, or 'D4, now D5' when its chain goes on to D5 in force; '?' when unknown."""
+        nxt = self.decisions[did].get('superseded_by') or '?'
+        chain = self.chain(did)
+        end = chain[-1]
+        if len(chain) > 2 and end not in chain[:-1] and self.cfg.meaning(self.decisions[end].get('status')) == \
+                'in_force':
+            return f'{nxt}, now {end}'
+        return nxt
+
+    def known_name(self, x):
+        """A decision id or alias, or a step id by the configured patterns: what an ignore directive may name."""
+        return x in self.decisions or x in self.aliases or x in self.bad_names or bool(self.cfg.step_id_rx.fullmatch(x))
+
+    def directive(self, line):
+        """Grammar.directive with aliases resolved: (the text to check, or None for a line-wide ignore; the names and
+        decision ids to skip; whether the line holds a directive)."""
+        body, skip, found = self.cfg.grammar.directive(line, self.known_name)
+        return body, skip | {self.aliases.get(x, x) for x in skip}, found
+
+    def mentions_in(self, line):
+        """The decision mentions in a line (the part an ignore directive leaves to check), as Mention records."""
+        if self._names_rx is None:
+            self._names_rx = Grammar.names(list(self.decisions) + list(self.aliases)) or False
+        if not self._names_rx:
+            return []
+        g, out, covered = self.cfg.grammar, [], 0
+        for m in self._names_rx.finditer(line):
+            if m.start(1) < covered:
+                continue               # inside the answer of the mention before ("L1 Q1 a" when Q1 is an id too)
+            did = self.aliases.get(m.group(1), m.group(1))
+            mn = g.read(line, m, did, self.value_of(did)[0], self.is_replaced(did))
+            if mn is not None:
+                out.append(mn)
+                covered = mn.col + len(mn.text)
+        return out
+
+    def agrees(self, mn):
+        """True when a compared mention's answer fits the decision's value."""
+        kind, value = self.value_of(mn.did)
+        if mn.kind == 'choice':
+            return mn.answer <= value
+        return all(label in value and letters <= value[label] for label, letters in mn.answer)
+
+    def step_texts(self, e):
+        """(field, text) of every text of a step: its body (field ''), then each field the schema marks text = true
+        (core and project fields, in schema order; a list gives one text per item)."""
+        out = [('', e.get('_body', ''))]
+        for f, spec in self.cfg.all_fields().items():
+            if spec['text'] and f in e:
+                for x in (e[f] if isinstance(e[f], list) else [e[f]]):
+                    if isinstance(x, str):
+                        out.append((f, x))
+        return out
+
+    def mentioned(self, e):
+        """The decisions a step's texts mention (ignore directives respected)."""
+        out = set()
+        for _, text in self.step_texts(e):
+            for line in text.splitlines():
+                body, skip, _ = self.directive(line)
+                if body is not None:
+                    out.update(mn.did for mn in self.mentions_in(body) if mn.name not in skip and mn.did not in skip)
+        return out
+
+    def bad_names_in(self, sid):
+        """The ambiguous decision names (bad_names) a step names in its front matter or its texts."""
+        if not self.bad_names:
+            return []
+        e = self.steps[sid]
+        named = [d for d in (e.get('decisions') if is_type('list[str]', e.get('decisions')) else [])
+                 if d in self.bad_names]
+        rx = Grammar.names(self.bad_names)
+        for _, text in self.step_texts(e):
+            named += rx.findall(text)
+        return [n for n in self.bad_names if n in named]
 
     def section_of(self, x):
         """(section, number) when x names a numbered section by its prefix, such as '<prefix>3', else (None, None)."""
@@ -614,45 +914,53 @@ class Plan:
 
 # ---------------------------------------------------------------- check
 
-def scan_text(plan, where, text, rx, used=None, step=''):
-    """Forbidden lines, decision mentions against their binding values, section numbers and step ids in a text."""
+def scan_text(plan, where, text, used=None, step=''):
+    """Forbidden lines, decision mentions against their binding values, section numbers and step ids in a text.
+
+    A line's ignore directive comes first (Grammar.directive): v0's form skips the line; "<marker> <id>: <reason>"
+    skips that id's mentions and leaves the text before the marker to the other checks (forbidden lines see the
+    whole line). Every directive counts in plan.suppressions; every compared mention goes to plan.mentions."""
     cfg = plan.cfg
-    ignore = cfg.decisions['ignore']
     for ln, line in enumerate(text.splitlines(), 1):
-        if ignore and ignore in line:
+        body, skip, directive = plan.directive(line)
+        plan.suppressions += directive
+        if body is None:
             continue
         at = f'{where}:{ln}'
         for rule in cfg.forbid:
             if rule['rx'].search(line):
                 plan.err('E-FORBID', at, rule['message'], step)
-        if rx:
-            for m in rx.finditer(line):
-                did = plan.aliases.get(m.group(1), m.group(1))
-                # single letters only: the letters inside connector words are not answers
-                letters = plan.mentioned_letters(m.group(2))
-                e = plan.decisions[did]
-                st = e.get('status')
-                if cfg.meaning(st) == 'replaced':
-                    plan.err('E-MENTION-REPLACED', at, f'mentions „{m.group(0).strip()}“ but {did} is {st}'
-                                                       f' (by {e.get("superseded_by") or "?"})', step)
-                    continue
-                allowed = plan.decision_value_letters(did)
-                if allowed is not None and not letters <= allowed:
-                    plan.err('E-MENTION-VALUE', at, f'mentions „{m.group(0).strip()}“ but {did} = {e.get("value")}'
-                                                    f' ({st})', step)
-                if used is not None:
-                    used.add(did)
+        for mn in plan.mentions_in(body):
+            if mn.name in skip or mn.did in skip:
+                continue
+            e = plan.decisions[mn.did]
+            st = e.get('status')
+            if mn.kind == 'replaced':
+                plan.mentions.append((at, mn))
+                plan.err('E-MENTION-REPLACED', at, f'mentions „{mn.text}“ but {mn.did} is {st}'
+                                                   f' (by {plan.replaced_by_text(mn.did)})', step)
+                continue
+            if mn.kind == 'unread':
+                plan.warn('W-MENTION-PARSE', at, f'mentions „{mn.text}“, which does not read as an answer: '
+                                                 f'{mn.problem}', step)
+            elif mn.kind in ('choice', 'labels'):
+                plan.mentions.append((at, mn))
+                if not plan.agrees(mn):
+                    plan.err('E-MENTION-VALUE', at, f'mentions „{mn.text}“ but {mn.did} = {e.get("value")} ({st})',
+                             step)
+            if used is not None:
+                used.add(mn.did)
         for sec in cfg.sections:
             known = plan.sections.get(sec['id'])
             if sec['mention_rx'] is None or not known:
                 continue
-            for m in sec['mention_rx'].finditer(line):
+            for m in sec['mention_rx'].finditer(body):
                 for g in m.groups():
                     if g and section_key(g) not in known:
                         plan.err('E-SECTION-MENTION', at, f'{sec["name"]} {g} does not exist in {sec["file"]}', step)
         if plan.steps or plan.done:
-            for m in cfg.step_mention_rx.finditer(line):
-                if m.group(1) not in plan.all_ids():
+            for m in cfg.step_mention_rx.finditer(body):
+                if m.group(1) not in plan.all_ids() and m.group(1) not in skip:
                     plan.warn('W-STEP-MENTION', at, f'mentions {m.group(1)}, which is neither a step file nor in '
                                                     f'{cfg.files["done"]}', step)
 
@@ -662,21 +970,53 @@ def read_text(path):
         return f.read()
 
 
-def cmd_check(plan, args):
+def check_decisions(plan):
+    """decisions.toml: the fields, the status names ([decisions] status), who decided, and the supersession chains:
+    each ends in a decision in force, without a loop."""
     cfg = plan.cfg
-    rx = plan.mention_regex()
-    done_file = cfg.files['done']
-    # decisions
+    deciders = cfg.decisions['deciders']
+    loops = set()
     for did, e in plan.decisions.items():
         for f in ('value', 'status', 'meaning', 'date'):
             if not str(e.get(f, '')).strip():
                 plan.err('E-DECISION-FIELD', 'decisions.toml', f'{did}: missing {f}')
-        if cfg.meaning(e.get('status')) is None:
+        st = e.get('status')
+        meaning = cfg.meaning(st)
+        if meaning is None:
             plan.err('E-DECISION-STATUS', 'decisions.toml',
-                     f'{did}: status {e.get("status")!r} not in {sorted(cfg.decisions["status"])}')
-        elif cfg.meaning(e.get('status')) == 'replaced' and e.get('superseded_by') not in plan.decisions:
+                     f'{did}: status {st!r} not in {sorted(cfg.decisions["status"])}')
+        who, implied = e.get('decided_by'), cfg.decisions['decided_by'].get(st)
+        if who is not None and who not in deciders:
+            plan.err('E-DECISION-FIELD', 'decisions.toml', f'{did}: decided_by {who!r} not in {deciders}')
+        elif who is not None and implied and who != implied:
+            plan.err('E-DECISION-FIELD', 'decisions.toml',
+                     f'{did}: decided_by {who!r}, but the status {st!r} says {implied!r}')
+        if meaning != 'replaced':
+            continue
+        if e.get('superseded_by') not in plan.decisions:
             plan.err('E-DECISION-SUPERSEDED-BY', 'decisions.toml',
                      f'{did}: superseded_by {e.get("superseded_by")!r} is not a decision')
+            continue
+        chain = plan.chain(did)
+        end = chain[-1]
+        if end in chain[:-1]:
+            loop = frozenset(chain[chain.index(end):])
+            if loop not in loops:
+                loops.add(loop)
+                plan.err('E-DECISION-CHAIN', 'decisions.toml', f'{did}: the supersession chain loops: '
+                                                               f'{" → ".join(chain)}')
+        elif plan.is_replaced(end):
+            continue                   # its own superseded_by is missing: reported for it
+        elif cfg.meaning(plan.decisions[end].get('status')) not in ('in_force', None):
+            plan.err('E-DECISION-CHAIN', 'decisions.toml', f'{did}: the supersession chain {" → ".join(chain)} ends '
+                                                           f'in {end}, which is {plan.decisions[end].get("status")}, '
+                                                           f'not in force')
+
+
+def cmd_check(plan, args):
+    cfg = plan.cfg
+    done_file = cfg.files['done']
+    check_decisions(plan)
     # the done file
     for sid, e in plan.done.items():
         if e.get('status', 'done') not in DONE_STATUS:
@@ -721,10 +1061,10 @@ def cmd_check(plan, args):
         if sid in plan.upstream(sid):
             plan.err('E-DEP-CYCLE', where, 'depends on itself through a cycle', sid)
         used = set()
-        scan_text(plan, where, e.get('_body', ''), rx, used, sid)
-        for s in e.get('stop_rules', []):
-            scan_text(plan, where + ' (stop_rules)', s, rx, used, sid)
-        missing = sorted(used - {plan.aliases.get(d, d) for d in e.get('decisions', [])})
+        for field, text in plan.step_texts(e):
+            scan_text(plan, f'{where} ({field})' if field else where, text, used, sid)
+        named = e.get('decisions') if is_type('list[str]', e.get('decisions')) else []
+        missing = sorted(used - {plan.aliases.get(d, d) for d in named})
         if missing:
             plan.warn('W-DECISION-UNNAMED', where, f'the text names {", ".join(missing)}; add to front matter '
                                                    f'decisions', sid)
@@ -734,9 +1074,9 @@ def cmd_check(plan, args):
         if any(c in pat for c in '*?['):
             for rel in sorted(glob.glob(pat, root_dir=plan.root)):
                 if os.path.isfile(plan.path(rel)):
-                    scan_text(plan, rel, read_text(plan.path(rel)), rx)
+                    scan_text(plan, rel, read_text(plan.path(rel)))
         elif os.path.isfile(plan.path(pat)):
-            scan_text(plan, pat, read_text(plan.path(pat)), rx)
+            scan_text(plan, pat, read_text(plan.path(pat)))
         elif not only:
             plan.warn('W-FILE-MISSING', pat, 'missing (named in [files] scan)')
             reported.add(pat)
@@ -745,7 +1085,7 @@ def cmd_check(plan, args):
             plan.warn('W-FILE-MISSING', sec['file'], f'missing (named in [[sections]] {sec["id"]})')
             reported.add(sec['file'])
     for f in args.scan or []:
-        scan_text(plan, f, read_text(f), rx)
+        scan_text(plan, f, read_text(f))
     findings = cfg.findings + plan.findings
     warnings = [f for f in findings if f.severity == 'warning']
     errors = [f for f in findings if f.severity == 'error']
@@ -753,7 +1093,8 @@ def cmd_check(plan, args):
         print(f.line())
     counts = [f'{len(plan.steps)} step files', f'{len(plan.done)} done entries', f'{len(plan.decisions)} decisions',
               f'{len(plan.runs)} runs'] + [f'{len(plan.sections[s["id"]])} {s["name"]}s' for s in cfg.sections]
-    print(f'{", ".join(counts)}; {len(errors)} errors, {len(warnings)} warnings')
+    print(f'{", ".join(counts)}; {len(errors)} errors, {len(warnings)} warnings; '
+          f'{len(plan.mentions)} mentions checked, {plan.suppressions} suppressions')
     return exit_code(findings)
 
 
@@ -788,6 +1129,14 @@ def cmd_brief(plan, args):
     if not e:
         print(f'no step file for {args.step}', file=sys.stderr)
         return 1
+    bad = plan.bad_names_in(args.step)
+    if bad:
+        # an ambiguous decision name: no brief rather than a wrong binding value
+        for name in bad:
+            print(error('E-DECISION-ALIAS', 'decisions.toml', plan.bad_names[name]).line(), file=sys.stderr)
+        print(f'plan.py: brief {args.step}: the step names {and_list(bad)}; fix decisions.toml first',
+              file=sys.stderr)
+        return EXIT_FINDINGS
     print(f'# Brief for {args.step}: {e.get("title")}  (stage {e.get("stage")}, run {e.get("run")}, {e.get("kind")}, '
           f'status {e.get("status")})')
     print()
@@ -931,18 +1280,19 @@ def cmd_who(plan, args):
 def cmd_affects(plan, args):
     x = args.id
     sec, n = plan.section_of(x)
+    if x in plan.bad_names:
+        print(error('E-DECISION-ALIAS', 'decisions.toml', plan.bad_names[x]).line(), file=sys.stderr)
+        return EXIT_FINDINGS
     if x in plan.decisions or x in plan.aliases:
         did = plan.aliases.get(x, x)
         d = plan.decisions[did]
         print(f'{did} = {d.get("value")} ({d.get("status")}): {d.get("meaning")}')
-        rx = plan.mention_regex()
         for sid in plan.ordered_step_ids():
             e = plan.steps.get(sid)
             if not e:
                 continue
             named = did in [plan.aliases.get(i, i) for i in e.get('decisions', [])]
-            mentioned = any(plan.aliases.get(mm.group(1), mm.group(1)) == did for mm in rx.finditer(e.get('_body', '')))
-            if named or mentioned:
+            if named or did in plan.mentioned(e):
                 print(f'  {sid:12} {e.get("status"):6} run {e.get("run")}  {e.get("title")}')
     elif sec is not None:
         print(plan.sections.get(sec['id'], {}).get(n, f'{x} missing').split('\n')[0])
@@ -1067,10 +1417,10 @@ def cmd_graph(plan, args):
         md.append('```')
         md.append('')
     md.append('## Decisions → steps')
-    rx = plan.mention_regex()
+    mentioned = {s: plan.mentioned(e) for s, e in plan.steps.items()}
     for did, d in plan.decisions.items():
         users = [s for s, e in plan.steps.items() if did in [plan.aliases.get(i, i) for i in e.get('decisions', [])]
-                 or (rx and any(plan.aliases.get(m.group(1), m.group(1)) == did for m in rx.finditer(e.get('_body', ''))))]
+                 or did in mentioned[s]]
         if users:
             md.append(f'- **{did} = {d.get("value")}** ({d.get("status")}): {", ".join(sorted(users))}')
     md.append('')

@@ -121,6 +121,13 @@ class BadConfig(ConfigCase):
         "[ids]\nstep = ['(?i)T-\\d+', 'U-\\d+']\n": 'not a valid regular expression',
         'forbid = "x"\n' + TWO_LINES: '[[forbid]] must be an array of tables',
         '[ids\nstep = 1\n': 'not valid TOML',
+        TWO_LINES + '[decisions]\nseparators = ["=", ""]\n': '[decisions] separators must be non-empty strings',
+        TWO_LINES + "[decisions]\nsub_answers = 'Q?'\n": 'sub_answers must not match an empty text',
+        TWO_LINES + "[decisions]\nsub_answers = 'Q('\n": 'not a valid regular expression',
+        TWO_LINES + "[decisions]\nsub_answers = '(?P<label>Q)\\d'\n": 'gives no valid mention pattern',
+        TWO_LINES + '[decisions]\ndeciders = []\n': '[decisions] deciders must be non-empty strings',
+        TWO_LINES + '[decisions]\ndecided_by = { orchestrator = "orchestrator" }\n': "the status 'orchestrator'",
+        TWO_LINES + '[decisions]\ndecided_by = { binding = "boss" }\n': 'not one of [decisions] deciders',
     }
 
     def test_each_bad_value_exits_2_with_its_message(self):
@@ -364,12 +371,16 @@ class Display(ConfigCase):
         self.assertEqual(res.out, 'Z9: not a decision, own call (OC-<n>) or step\n')
 
     def test_forbidden_lines_and_the_ignore_marker(self):
+        """v0's form of the ignore marker skips the whole line, forbidden lines included. (PT-4: a directive that
+        names an id, "plan-check: ignore Q1: <reason>", skips only that id's mentions: line 4 stays an error.)"""
         toml = TWO_LINES + '[[forbid]]\npattern = \'^TODO\\b\'\nmessage = "an open TODO: finish the text"\n'
         plan = self.two_step(toml, {'steps/T-2.md': step_file(body='Uses Q1 a.\nTODO later\nTODO now plan-check: '
-                                                                   'ignore Q1: a quote')})
+                                                                   'ignore: a quote\nTODO again plan-check: ignore '
+                                                                   'Q1: a quote')})
         found, code = check_findings(plan)
         self.assertEqual([(f.code, f.where, f.msg) for f in found],
-                         [('E-FORBID', 'steps/T-2.md:2', 'an open TODO: finish the text')])
+                         [('E-FORBID', 'steps/T-2.md:2', 'an open TODO: finish the text'),
+                          ('E-FORBID', 'steps/T-2.md:4', 'an open TODO: finish the text')])
         self.assertEqual(code, 1)
 
     def test_who_strips_the_configured_repository_folder(self):

@@ -5,8 +5,9 @@ one `plan.toml` per project. It checks a plan of small step files against its de
 schedule, says what is ready and why, and verifies "done" against git.
 
 **Status:** version 1 is being built step by step. Built so far: `plan.toml` with its schema, the finding record and
-exit codes, the version gate, and the conversion helper moved to `convert/notes.py` (PT-3). The other commands still
-behave as in the baseline (v0) until their steps; this file grows with every step.
+exit codes, the version gate, and the conversion helper moved to `convert/notes.py` (PT-3); the decision register and
+the mention grammar (PT-4). The other commands still behave as in the baseline (v0) until their steps; this file grows
+with every step.
 
 ## Run it
 
@@ -26,7 +27,7 @@ Python 3.11 or newer (`tomllib`); nothing to install. Under an older Python, `pl
 | File | Holds |
 | --- | --- |
 | `plan.toml` | the project's configuration (below); the minimal one is two lines |
-| `decisions.toml` | `[[decision]]`: `id`, `value`, `status` (names from `[decisions] status`), `meaning`, `date`; optional `aliases`, `superseded_by` |
+| `decisions.toml` | `[[decision]]`: `id`, `value`, `status` (names from `[decisions] status`), `meaning`, `date`; optional `aliases` (other names of the decision), `superseded_by` (required for a replaced status), `decided_by`; the register's rules are below |
 | `steps/<id>.md` | one step: TOML front matter between `+++` lines (core and project fields, below), then its text |
 | `stages/*.toml` | `[[stage]]` and `[[run]]` tables (a run lists its steps in order; optional `review` lenses and a `look` note); `order = [...]` orders the stages |
 | `done.toml` | `[[step]]` entries for steps finished before the plan folder existed (the name is `[files] done`) |
@@ -53,13 +54,15 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `[steps] kinds` | list, `[]` | the allowed step kinds; empty: any kind |
 | `[steps] need_may_change` | list of kinds, `[]` | an open step of these kinds without `may_change` is a warning |
 | `[steps] proceed_past_waits`, `close_without_commit` | lists of kinds, `[]` | kinds a waiting dependency does not block, kinds that may close without a commit (used from PT-5 and PT-10) |
-| `[fields] <name>` | inline table | a project field: `type` (`str`, `int`, `float`, `bool`, `list[str]`, `list[int]`, `list[float]`, `table`; required), `required` (false), `enum` (allowed values), `ref` (`step`, `decision` or a `[[sections]]` id: every value must exist), `text` (scanned for mentions, from PT-4), `brief` (a label: shown on the brief's `Hours:` line), `brief_section` (a heading: shown as a brief section), `run` (shown in `run <n>` unless empty or `none`) |
+| `[fields] <name>` | inline table | a project field: `type` (`str`, `int`, `float`, `bool`, `list[str]`, `list[int]`, `list[float]`, `table`; required), `required` (false), `enum` (allowed values), `ref` (`step`, `decision` or a `[[sections]]` id: every value must exist), `text` (`check` reads it for mentions, ids and forbidden lines, like the body), `brief` (a label: shown on the brief's `Hours:` line), `brief_section` (a heading: shown as a brief section), `run` (shown in `run <n>` unless empty or `none`) |
 | `[[sections]]` | `id`, `file`, `heading` required | numbered sections of a plan file: `heading` is a regex (multi-line) whose group 1 is the number; `name` (messages and the check summary; default: the id), `title` (the brief's heading), `prefix` (how `affects` and the graph name one, such as `S-3`), `mention` (a regex whose groups are numbers named in texts; each must exist) |
 | `[decisions] letters` | string, `"abcde"` | answer letters; a choice value is letters joined by `+` |
-| `[decisions] connectors` | list, `["+", "and", "or", ",", "/"]` | words and signs between letters in a mention such as `D2 a and c` |
-| `[decisions] status` | table, `{binding = "in_force", open = "open", superseded = "replaced", info = "not_ours"}` | the plan's status names and what each means; a `replaced` decision must name `superseded_by` and may not be used |
-| `[decisions] ignore` | string, `"plan-check: ignore"` | a line holding it is not checked |
-| `[decisions] separators`, `sub_answers` | list `[]`, regex `""` | mention forms and labelled sub-answers (used from PT-4) |
+| `[decisions] connectors` | list, `["+", "and", "or", ",", "/"]` | words and signs between letters in a mention such as `D2 a and c` (and between labelled sub-answers) |
+| `[decisions] separators` | list, `[]` | signs that may stand between an id and its answer besides a space, such as `["=", ":", "(", "„", "\"", "→", "->"]` (`D2 = b`, `D2: b`, `D2 (b)`; several in a row are fine) |
+| `[decisions] sub_answers` | regex, `""` | the labels of labelled sub-answers: with `'Q\d+'` the value `"Q1 a, Q2 b"` is checked per label (`L1 Q1 a`); empty: no labels |
+| `[decisions] status` | table, `{binding = "in_force", open = "open", superseded = "replaced", info = "not_ours"}` | the plan's status names and what each means (`in_force`, `open`, `replaced`, `not_ours`); a `replaced` decision names `superseded_by`, may not be used, and its chain must end in force |
+| `[decisions] deciders`, `decided_by` | list `["developer", "orchestrator"]`, table `{}` | who may decide, and the statuses that also say who decided (such as `{orchestrator = "orchestrator"}`): a decision's `decided_by` is its own field, else the one its status names, else the first decider |
+| `[decisions] ignore` | string, `"plan-check: ignore"` | the ignore directive's marker (below) |
 | `[files] scan` | list of paths or globs, `[]` | plan files `check` scans; a listed path that is missing is a warning |
 | `[files] done` | string, `"done.toml"` | the file of steps finished before the plan folder existed |
 | `[[forbid]]` | `pattern`, `message` | a line matching the regex is an error with that message |
@@ -74,17 +77,47 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 
 | Command | Does |
 | --- | --- |
-| `check [--stage S] [--scan FILE ...]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings`) |
+| `check [--stage S] [--scan FILE ...]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`) |
 | `ready [--all]` | open steps whose dependencies are done, in run order; `--all` adds the blocked ones |
-| `brief <step>` | what a build agent reads: the step, its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says |
+| `brief <step>` | what a build agent reads: the step, its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr) |
 | `done <step> <sha>` | marks a step done (front matter and change log) |
 | `who <path>` | the steps whose `may_change` covers a path (relative to the repository; an absolute path under `[project] repo` works too) |
-| `affects <id>`, `deps <step>`, `run <n>` | queries over decisions, sections, dependencies and runs |
+| `affects <id>`, `deps <step>`, `run <n>` | queries over decisions (the steps that name one or mention it in any text field), sections, dependencies and runs |
 | `graph [--out DIR]` | writes graph.json and graph.md |
 | `snapshot <label>` | copies the plan into `.history/` |
 
-**Exit codes:** 0 ok; 1 findings (check found an error), or an unknown step or run (until PT-8); 2 usage or
-configuration error; 3 refused state change; 4 environment (Python below 3.11).
+**Exit codes:** 0 ok; 1 findings (check found an error; brief or affects met an ambiguous alias), or an unknown step
+or run (until PT-8); 2 usage or configuration error; 3 refused state change; 4 environment (Python below 3.11).
+
+## Decisions and their mentions
+
+**The register.** Each decision has one id; `aliases` are other names for it. An alias that equals a decision id, or
+that two decisions list, is an error when the plan loads (`E-DECISION-ALIAS`): it names no decision, `check` reports
+it (and every step that names it), and `brief` of such a step stops with exit 1 instead of printing a value. A
+replaced decision's `superseded_by` must be a decision; following the chain must end in a decision in force, without
+a loop (`E-DECISION-CHAIN`).
+
+**Mentions.** `check` reads every step's text, every field the schema marks `text = true` (the core `stop_rules`, and
+project fields such as a free-text field), the files of `[files] scan` and `--scan` files. A mention is a decision id
+or alias as a whole word, then a space or separators, then the answer, then a boundary (no letter, digit, `_` or `-`):
+
+- a choice value (`D2 = "b+c"`): answer letters joined by connectors, such as `D2 b`, `D2 = b+c`, `D2 (c)`,
+  `D2: „b and c“`; every letter must be in the value, else `E-MENTION-VALUE`;
+- labelled sub-answers (`L1 = "Q1 a, Q2 b"`, with `[decisions] sub_answers`): `L1 Q1 a`, `L1: Q1 a, Q2 b`; each
+  label must be in the value and its letters in that label's answer, else `E-MENTION-VALUE`;
+- a text value (`X1 = "one table"`): named, never compared;
+- a replaced decision: any mention is `E-MENTION-REPLACED` (naming the decision now in force).
+
+A letter followed by a word is still an answer: `D2 a short clip` is checked like `D2 a`, and a mismatch is an error.
+When the letter is a true English article, add an ignore directive. A value-like token that does not read is a warning
+(`W-MENTION-PARSE`): a letter outside `[decisions] letters` after a separator (`D2 = f`), letters without a label for a
+labelled decision (`L1 a`), a label for a choice decision (`D2 Q1 b`). The summary counts the mentions compared.
+
+**Ignore directives** (the marker is `[decisions] ignore`). `plan-check: ignore D2: <reason>` (one or more known
+decision or step ids, then a colon) skips only those ids on its line: their mentions, and step-id warnings; the other
+checks still read the text before the marker, and forbidden-line patterns the whole line. The reason after the colon
+is not read. Any other form, such as v0's `plan-check: ignore` or `plan-check: ignore: <reason>`, skips the whole
+line. The summary counts every directive (`N suppressions`).
 
 **Findings.** Every check reports a record `(code, severity, where, step, msg)`: `code` is `E-<AREA>-<WHAT>` for an
 error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `where` is a plan-relative file with
@@ -95,10 +128,10 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | --- | --- |
 | configuration | `W-CONFIG-KEY` |
 | loading | `E-TOML`, `E-DECISION-ID`, `E-DECISION-DUP`, `E-DONE-DUP`, `E-STAGE-DUP`, `E-RUN-DUP`, `E-FRONT-MATTER`, `E-STEP-ID`, `E-STEP-DUP`, `E-SECTION-DUP` |
-| decisions and done entries | `E-DECISION-FIELD`, `E-DECISION-STATUS`, `E-DECISION-SUPERSEDED-BY`, `E-DONE-STATUS`, `E-DONE-TWICE` |
+| decisions and done entries | `E-DECISION-ALIAS`, `E-DECISION-FIELD` (also `aliases` and `decided_by`), `E-DECISION-STATUS`, `E-DECISION-SUPERSEDED-BY`, `E-DECISION-CHAIN`, `E-DONE-STATUS`, `E-DONE-TWICE` |
 | stages and runs | `W-ORDER-MISSING`, `E-RUN-STAGE`, `E-RUN-STEP`, `E-RUN-TWICE`, `W-DONE-NO-RUN`, `E-RUN-MISMATCH`, `E-STAGE-MISMATCH` |
-| step fields (the schema) | `E-STEP-ID-PATTERN`, `E-FIELD-MISSING`, `E-FIELD-TYPE`, `E-FIELD-ENUM`, `E-FIELD-REF`, `W-FIELD-UNKNOWN`, `E-KIND`, `E-STATUS`, `E-HOURS`, `E-DONE-NO-COMMIT`, `W-SCOPE-MISSING`, `E-DEP-UNKNOWN`, `E-DEP-CYCLE`, `E-DECISION-UNKNOWN`, `E-DECISION-REPLACED` |
-| texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
+| step fields (the schema) | `E-STEP-ID-PATTERN`, `E-FIELD-MISSING`, `E-FIELD-TYPE`, `E-FIELD-ENUM`, `E-FIELD-REF`, `W-FIELD-UNKNOWN`, `E-KIND`, `E-STATUS`, `E-HOURS`, `E-DONE-NO-COMMIT`, `W-SCOPE-MISSING`, `E-DEP-UNKNOWN`, `E-DEP-CYCLE`, `E-DECISION-UNKNOWN`, `E-DECISION-REPLACED`, `E-DECISION-ALIAS` |
+| texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
 
 ## Converting an old single-file plan: convert/notes.py
 
@@ -121,7 +154,8 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   `plan(dir, ...)` runs `python -I plan.py --plan dir ...`, `call_plan(dir, ...)` makes the same call inside the
   test process (a fresh load each time; for bulk comparisons), `assertGolden(rel, text)` compares with
   `tests/golden/<rel>`; also readers for check, ready and who output and scratch git repositories.
-- `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_python.py` (the version gate under
+- `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_mentions.py` (the decision
+  register, the mention grammar, ignore directives, text fields), `test_python.py` (the version gate under
   the Command Line Tools' Python 3.9 when present, no API newer than 3.11, no project words in `plan.py`),
   `test_convert_notes.py`; the other modules hold the defect tests by area.
 - `tests/golden/`: expected outputs. `PLAN_UPDATE_GOLDEN=1 python3 -I -m unittest discover -s tests` rewrites them;

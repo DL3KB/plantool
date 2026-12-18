@@ -32,6 +32,7 @@ connectors = ["+", "and", "or", ",", "/"]
 separators = ["=", ":", "(", "„", "\"", "→", "->"]
 sub_answers = 'Q\d+'               # labels inside a value such as "Q1 a, Q2 b"; checked per label
 status = { binding = "in_force", orchestrator = "in_force", open = "open", superseded = "replaced", info = "not_ours" }
+decided_by = { orchestrator = "orchestrator" }   # the status "orchestrator" also says who decided
 
 [files]
 scan = ["rules.md", "own-calls.md", "data.md", "mockups.md", "checklists/*.md"]
