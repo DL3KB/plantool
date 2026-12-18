@@ -1,0 +1,19 @@
+# Stage A: harbor lights.
+
+[[stage]]
+id = "A"
+title = "Harbor lights"
+
+[[run]]
+id = 1
+stage = "A"
+title = "Lamps and fog"
+steps = ["T-1", "T-2", "REV-1"]
+review = ["behaviour", "tests and goldens", "scope and safety"]
+look = "the lamp's glow and colour (LC1)"
+
+[[run]]
+id = 2
+stage = "A"
+title = "Gulls and tides"
+steps = ["T-3", "T-4"]

@@ -1,0 +1,8 @@
+[[step]]
+id = "T-1"
+title = "first, finished before the plan folder existed"
+stage = "S1"
+run = 1
+status = "done"
+commit = "a1b2c3d"
+summary = "the first step, done"

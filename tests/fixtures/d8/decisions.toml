@@ -1,0 +1,6 @@
+[[decision]]
+id = "Q1"
+value = "a"
+status = "binding"
+meaning = "The lamp is round (a), not square (b)."
+date = "2026-01-05"

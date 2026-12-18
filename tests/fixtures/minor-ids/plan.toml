@@ -1,0 +1,11 @@
+# plantool configuration of this fixture: a mention of a step id that does not exist.
+# Read by plan.py v1 (see README.md); the v0 baseline ignores this file.
+[ids]
+step = ['T-\d+']
+
+[fields]                           # the step fields v0 requires, declared as project fields
+own_calls = { type = "list[int]", required = true }
+merged_notes = { type = "list[str]", required = true }
+scenes = { type = "str", required = true, text = true, brief = "Scenes", run = true }
+playmode = { type = "bool", required = true, brief = "PlayMode classes needed" }
+look = { type = "str", text = true, brief_section = "Look checkpoint" }

@@ -1,0 +1,13 @@
+[[decision]]
+id = "D8"
+value = "b+c"
+status = "binding"
+meaning = "The lamp blinks in two colours: blue (b) and cyan (c), never amber (a)."
+date = "2026-01-05"
+
+[[decision]]
+id = "LC2"
+value = "Q1 a, Q2 a"
+status = "binding"
+meaning = "Look check two: keep the size (Q1 a) and keep the colour (Q2 a)."
+date = "2026-01-05"

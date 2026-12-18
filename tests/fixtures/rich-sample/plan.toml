@@ -1,0 +1,45 @@
+# plantool configuration of the rich-sample fixture: a small Unity-like project with five steps, eight decisions,
+# one stage and project fields. Read by plan.py v1 (see README.md); the v0 baseline ignores this file.
+[project]
+name = "rich-sample"
+
+[ids]
+step = ['T-\d+', 'REV-\d+']
+
+[steps]
+kinds = ["build", "review", "docs"]
+proceed_past_waits = ["review", "docs"]   # a waiting dependency is a note for these, not a blocker
+
+[fields]                           # project fields on top of the core fields; brief and run say where they show
+scenes = { type = "str", required = true, text = true, brief = "Scenes", run = true }
+playmode = { type = "bool", required = true, brief = "PlayMode classes needed" }
+own_calls = { type = "list[int]", required = true, ref = "own_call" }
+merged_notes = { type = "list[str]", required = true }
+look = { type = "str", text = true, brief_section = "Look checkpoint" }
+
+[[sections]]                       # numbered sections of a plan file that steps refer to by number
+id = "own_call"
+file = "own-calls.md"
+heading = '^## OC-(\d+)\b'
+
+[decisions]
+letters = "abcde"
+connectors = ["+", "and", "or", ",", "/"]
+separators = ["=", ":", "(", "„", "\"", "→", "->"]
+sub_answers = 'Q\d+'               # labels inside a value such as "Q1 a, Q2 b"; checked per label
+status = { binding = "in_force", orchestrator = "in_force", open = "open", superseded = "replaced", info = "not_ours" }
+
+[files]
+scan = ["rules.md", "own-calls.md", "data.md", "mockups.md", "checklists/*.md"]
+
+[[forbid]]
+pattern = '^\s*- (?:\*\*)?From\s+[^:]{1,80}?(?:\*\*)?:'
+message = "an appended „From …“ note: work it into the text instead"
+
+[git]
+trailer = "Plan-Step"
+companions = ["{path}.meta", "{dir}.meta"]
+protected = ["ProjectSettings/**", "Packages/**"]
+
+[history]
+vcs = "none"

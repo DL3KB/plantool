@@ -1,0 +1,6 @@
+[[external]]
+id = "parts-delivery"
+title = "The lamp parts from the supplier"
+kind = "resource"
+status = "open"
+mode = "start"

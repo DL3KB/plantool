@@ -1,0 +1,9 @@
+[[stage]]
+id = "S1"
+title = "Stage one"
+
+[[run]]
+id = 1
+stage = "S1"
+title = "Aliases"
+steps = ["T-1", "T-2"]

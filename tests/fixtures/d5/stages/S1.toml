@@ -1,0 +1,15 @@
+[[stage]]
+id = "S1"
+title = "Stage one"
+
+[[run]]
+id = 1
+stage = "S1"
+title = "First"
+steps = ["T-1", "T-3", "T-4"]
+
+[[run]]
+id = 2
+stage = "S1"
+title = "Second"
+steps = ["T-2", "T-5"]

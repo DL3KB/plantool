@@ -1,0 +1,6 @@
+[[decision]]
+id = "D2"
+value = "b"
+status = "binding"
+meaning = "The hall lamp hangs low (b), not high (a)."
+date = "2026-01-05"

@@ -1,0 +1,30 @@
+[[decision]]
+id = "D1"
+value = "a"
+status = "binding"
+meaning = "The lamp is round (a)."
+date = "2026-01-05"
+
+[[decision]]
+id = "D2"
+value = "b"
+status = "binding"
+meaning = "The pier is long (b)."
+date = "2026-01-05"
+aliases = ["D1"]
+
+[[decision]]
+id = "D3"
+value = "c"
+status = "binding"
+meaning = "The bell rings at noon (c)."
+date = "2026-01-05"
+aliases = ["W3"]
+
+[[decision]]
+id = "D4"
+value = "a"
+status = "binding"
+meaning = "The flag is red (a)."
+date = "2026-01-05"
+aliases = ["W3"]

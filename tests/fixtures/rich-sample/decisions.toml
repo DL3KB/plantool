@@ -1,0 +1,64 @@
+# The decisions of the rich-sample plan: every answer once, in date order.
+
+[[decision]]
+id = "D1"
+value = "b"
+status = "binding"
+meaning = "Lamps glow softly (b) instead of blinking (a)."
+date = "2026-01-05"
+aliases = ["W1"]
+topic = "How the lamps light up"
+verbatim = "b"
+
+[[decision]]
+id = "D2"
+value = "a+c"
+status = "binding"
+meaning = "Fog rolls in at dusk (a) and at night (c), not at noon (b)."
+date = "2026-01-05"
+topic = "When the fog comes"
+verbatim = "a and c"
+
+[[decision]]
+id = "D3"
+value = "a"
+status = "superseded"
+meaning = "Gulls sit on the lighthouse roof (a). Replaced by D4."
+date = "2026-01-05"
+superseded_by = "D4"
+
+[[decision]]
+id = "D4"
+value = "b"
+status = "binding"
+meaning = "Gulls sit on the pier (b), not on the roof (a)."
+date = "2026-01-12"
+
+[[decision]]
+id = "LC1"
+value = "Q1 a, Q2 b"
+status = "binding"
+meaning = "Keep the lamp's size as drawn (Q1 a); make its colour warmer (Q2 b)."
+date = "2026-01-12"
+topic = "Look checkpoint 1: the lamp's size (Q1) and colour (Q2)"
+
+[[decision]]
+id = "X1"
+value = "one tide table in data.md"
+status = "orchestrator"
+meaning = "The tide times live in one table in data.md; steps refer to it instead of copying times."
+date = "2026-01-12"
+
+[[decision]]
+id = "B1"
+value = "not answered yet"
+status = "open"
+meaning = "Asked: does the pier get a bell (a) or not (b)? Until it is answered no step adds one."
+date = "2026-01-14"
+
+[[decision]]
+id = "N1"
+value = "go"
+status = "info"
+meaning = "The sound team's go for their own plan, recorded so its id is not taken for one of this plan's."
+date = "2026-01-14"
