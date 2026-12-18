@@ -1,0 +1,6 @@
+# Local only, never committed
+handoff/
+tests/local/
+.DS_Store
+__pycache__/
+*.pyc
