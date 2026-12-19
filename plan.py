@@ -9,7 +9,8 @@ Commands (python3 -I plan.py <command> -h for details):
   check [--stage S] [--scan FILE ...] [--strict] [--git]   validate everything (--git: statuses against git); exit 1
                                         on errors (--strict: on any finding)
   ready [--all] [--run N]               open steps without a blocker, in run order; --all adds the blocked ones
-  brief <step>                          what a build agent reads: the step, its decisions' binding values, its sections
+  brief <step> [--raw]                  what a build agent reads: the step, its decisions' binding values, its sections;
+                                        last its size and that of the files every agent also reads ([brief])
   start <step> [--force REASON]         set an open step without blockers in progress (events.jsonl); refused when
                                         it is blocked, done, dropped or waits; in progress already: no-op
   done <step> <sha|none> [--force REASON]   verify the commit, then mark the step done (front matter, change log,
@@ -371,6 +372,8 @@ def write_text_atomic(path, text):
 # ---------------------------------------------------------------- configuration: plan.toml
 
 REQUIRED = None                    # a key without a default
+RULES_FILE = 'rules.md'            # the plan's standing rules: init writes a stub, brief counts it (the one place
+                                   # that names it)
 STEP_STATUS = ('open', 'in_progress', 'waits', 'done', 'dropped')     # fixed
 CLOSED = ('done', 'dropped')                                          # step statuses that need no more work
 DONE_STATUS = ('done', 'in_progress', 'dropped')                      # entries of the done file
@@ -392,7 +395,8 @@ CONFIG_KEYS = {                    # [table] key: (type, default)
     'files': {'scan': ('list[str]', []), 'done': ('str', 'done.toml')},
     'git': {'trailer': ('str', 'Plan-Step'), 'companions': ('list[str]', []), 'protected': ('list[str]', [])},
     'history': {'vcs': ('str', 'none'), 'track': ('list[str]', [])},
-    'brief': {'preamble': ('str', ''), 'empty': ('table[str]', {})},
+    'brief': {'preamble': ('str', ''), 'empty': ('table[str]', {}), 'also_read': ('list[str]', [RULES_FILE]),
+              'max_tokens': ('int', 0)},
 }
 ARRAY_KEYS = {                     # [[array]] key: (type, default)
     'sections': {'id': ('str', REQUIRED), 'file': ('str', REQUIRED), 'heading': ('str', REQUIRED),
@@ -445,6 +449,7 @@ class Config:
         self.tool, self.project, self.ids, self.steps = t['tool'], t['project'], t['ids'], t['steps']
         self.decisions, self.files, self.git = t['decisions'], t['files'], t['git']
         self.history, self.brief = t['history'], t['brief']
+        self.also_read_given = 'also_read' in self._table(data, 'brief')   # else the default, when the file exists
         self.sections = [self._fill(f'[[sections]] {i}:', s, ARRAY_KEYS['sections'])
                          for i, s in enumerate(self._array(data, 'sections'), 1)]
         self.forbid = [self._fill(f'[[forbid]] {i}:', s, ARRAY_KEYS['forbid'])
@@ -551,6 +556,10 @@ class Config:
             if k not in BRIEF_EMPTY:
                 self._unknown(f'[brief] empty {k}')
         self.brief_empty = dict(BRIEF_EMPTY, **{k: v for k, v in self.brief['empty'].items() if k in BRIEF_EMPTY})
+        if not all(self.brief['also_read']):
+            self._fail(f'[brief] also_read must name files relative to the plan folder, such as "{RULES_FILE}"')
+        if self.brief['max_tokens'] < 0:
+            self._fail('[brief] max_tokens must be 0 (no limit) or a number of tokens, such as 16000')
         seen = set()
         for s in self.sections:
             if s['id'] in seen or s['id'] in ('step', 'decision'):
@@ -3149,11 +3158,12 @@ def brief_texts(plan, e, raw=False):
     return show
 
 
-def brief_json(plan, sid, raw=False):
+def brief_json(plan, sid, raw=False, notes=None):
     """The data of brief --json: the step, its wait or the resume that ended it, its project fields, needs, blockers,
     notes and gates, its dependencies, its decisions with their binding values, its sections, may_change, tests,
-    stop rules, brief sections, its text and the later steps that depend on it (in plan order). The texts show
-    their decision references as the text output does (raw: as written)."""
+    stop rules, brief sections, its text, the later steps that depend on it (in plan order) and last the size of the
+    text brief prints and of the files every agent also reads (brief_size; its warnings go into notes when given).
+    The texts show their decision references as the text output does (raw: as written)."""
     cfg, e = plan.cfg, plan.steps[sid]
     show = brief_texts(plan, e, raw)
     decisions = []
@@ -3186,7 +3196,81 @@ def brief_json(plan, sid, raw=False):
         brief_sections=[{'field': f, 'heading': spec['brief_section'], 'value': show(f, e[f])}
                         for f, spec in cfg.fields.items() if spec['brief_section'] and e.get(f)],
         text=e.get('_body', '').strip() if raw else plan.shown(e.get('_body', '').strip()),
-        dependents=plan.plan_order(plan.downstream(sid)))
+        dependents=plan.plan_order(plan.downstream(sid)),
+        size=brief_size(plan, sid, brief_text(plan, sid, raw), notes))
+
+
+def brief_text(plan, sid, raw=False):
+    """The text brief prints for a step, up to its size line: v0's layout, with lines added (the wait or resume note
+    first, blockers, notes and gates; decision references shown unless raw)."""
+    cfg, e = plan.cfg, plan.steps[sid]
+    out = []
+
+    def say(line=''):
+        out.append(f'{line}\n')
+    show = brief_texts(plan, e, raw)
+    first = wait_lines(wait_json(plan, sid), resumed_json(plan, sid))     # the resume note comes first
+    if first:
+        say('\n'.join(first) + '\n')
+    say(f'# Brief for {sid}: {e.get("title")}  (stage {e.get("stage")}, run {e.get("run")}, {e.get("kind")}, '
+        f'status {e.get("status")})')
+    say()
+    if cfg.brief['preamble']:
+        say(cfg.brief['preamble'].rstrip('\n'))
+    say(f'Hours: {e.get("hours")}' + ''.join(f'   {spec["brief"]}: {show(f, e.get(f))}'
+                                             for f, spec in cfg.fields.items() if spec['brief']))
+    if e.get('needs'):
+        say('Outside prerequisites: ' + '; '.join(str(x) for x in as_list(e['needs'])))
+    if e.get('status') not in CLOSED:
+        r = plan.readiness(sid)
+        for label, items in (('Blocked by', r.blockers), ('Note', r.notes), ('Gate', r.gates)):
+            for b in items:
+                say(f'{label}: {b.reason}{plan.external_title(b)}')
+    empty = cfg.brief_empty
+    say('\n## Depends on')
+    deps = as_list(e.get('depends_on'))
+    if not deps:
+        say(f'- {empty["depends_on"]}')
+    for d in deps:
+        c = plan.entry(d).get('commit', '')
+        say(f'- {d} {plan.title(d)}: {plan.status(d)}{" at " + c if c and isinstance(c, str) else ""}')
+    say('\n## Decisions this step relies on (binding values)')
+    ids = as_list(e.get('decisions'))
+    if not ids:
+        say(f'- {empty["decisions"]}')
+    for d in ids:
+        did, x = plan.decision_named(d)
+        if not x:
+            say(f'- {d}: UNKNOWN (not in decisions.toml)')
+            continue
+        say(f'- {did} = {x.get("value")} ({x.get("status")}, {x.get("date")}): {x.get("meaning")}')
+    for f, spec in cfg.fields.items():
+        sec = cfg.section(spec['ref'])
+        if sec is None or not e.get(f):
+            continue
+        say(f'\n## {sec["title"]}')
+        texts = plan.sections.get(sec['id'], {})
+        for n in as_list(e[f]):
+            say(section_text(texts, n) or f'## {sec["prefix"]}{n}: MISSING in {sec["file"]}')
+            say()
+    say('\n## May change')
+    for g in as_list(e.get('may_change')) or [empty['may_change']]:
+        say(f'- {g}')
+    say('\n## Tests\n' + ('\n'.join(f'- {t}' for t in as_list(e.get('tests'))) or f'- {empty["tests"]}'))
+    say('\n## Stop rules\n' + ('\n'.join(f'- {s}' for s in as_list(show('stop_rules', e.get('stop_rules')))) or
+                                f'- {empty["stop_rules"]}'))
+    for f, spec in cfg.fields.items():
+        v = show(f, e.get(f))
+        if spec['brief_section'] and v:
+            body = '\n'.join(f'- {x}' for x in v) if isinstance(v, list) else str(v)
+            say(f'\n## {spec["brief_section"]}\n' + body)
+    body = e.get('_body', '').strip()
+    say('\n## The step\n' + (body if raw else plan.shown(body)))
+    down = plan.downstream(sid)
+    if down:
+        say('\n## Later steps that depend on this one (edit their text directly if your work changes what they need)')
+        say(', '.join(down))
+    return ''.join(out)
 
 
 def cmd_brief(plan, args):
@@ -3199,71 +3283,91 @@ def cmd_brief(plan, args):
         # an ambiguous decision name: no brief rather than a wrong binding value
         return refuse(plan, args, [error('E-DECISION-ALIAS', 'decisions.toml', plan.bad_names[name]) for name in bad],
                       f'brief {args.step}: the step names {and_list(bad)}; fix decisions.toml first')
+    notes = []                         # the size warnings (brief_size)
     if args.json:
-        return json_out('brief', cfg.findings, brief_json(plan, args.step, args.raw), EXIT_OK)
-    show = brief_texts(plan, e, args.raw)
-    first = wait_lines(wait_json(plan, args.step), resumed_json(plan, args.step))     # the resume note comes first
-    if first:
-        print('\n'.join(first) + '\n')
-    print(f'# Brief for {args.step}: {e.get("title")}  (stage {e.get("stage")}, run {e.get("run")}, {e.get("kind")}, '
-          f'status {e.get("status")})')
-    print()
-    if cfg.brief['preamble']:
-        print(cfg.brief['preamble'].rstrip('\n'))
-    print(f'Hours: {e.get("hours")}' + ''.join(f'   {spec["brief"]}: {show(f, e.get(f))}'
-                                               for f, spec in cfg.fields.items() if spec['brief']))
-    if e.get('needs'):
-        print('Outside prerequisites: ' + '; '.join(str(x) for x in as_list(e['needs'])))
-    if e.get('status') not in CLOSED:
-        r = plan.readiness(args.step)
-        for label, items in (('Blocked by', r.blockers), ('Note', r.notes), ('Gate', r.gates)):
-            for b in items:
-                print(f'{label}: {b.reason}{plan.external_title(b)}')
-    empty = cfg.brief_empty
-    print('\n## Depends on')
-    deps = as_list(e.get('depends_on'))
-    if not deps:
-        print(f'- {empty["depends_on"]}')
-    for d in deps:
-        c = plan.entry(d).get('commit', '')
-        print(f'- {d} {plan.title(d)}: {plan.status(d)}{" at " + c if c and isinstance(c, str) else ""}')
-    print('\n## Decisions this step relies on (binding values)')
-    ids = as_list(e.get('decisions'))
-    if not ids:
-        print(f'- {empty["decisions"]}')
-    for d in ids:
-        did, x = plan.decision_named(d)
-        if not x:
-            print(f'- {d}: UNKNOWN (not in decisions.toml)')
-            continue
-        print(f'- {did} = {x.get("value")} ({x.get("status")}, {x.get("date")}): {x.get("meaning")}')
-    for f, spec in cfg.fields.items():
-        sec = cfg.section(spec['ref'])
-        if sec is None or not e.get(f):
-            continue
-        print(f'\n## {sec["title"]}')
-        texts = plan.sections.get(sec['id'], {})
-        for n in as_list(e[f]):
-            print(section_text(texts, n) or f'## {sec["prefix"]}{n}: MISSING in {sec["file"]}')
-            print()
-    print('\n## May change')
-    for g in as_list(e.get('may_change')) or [empty['may_change']]:
-        print(f'- {g}')
-    print('\n## Tests\n' + ('\n'.join(f'- {t}' for t in as_list(e.get('tests'))) or f'- {empty["tests"]}'))
-    print('\n## Stop rules\n' + ('\n'.join(f'- {s}' for s in as_list(show('stop_rules', e.get('stop_rules')))) or
-                                  f'- {empty["stop_rules"]}'))
-    for f, spec in cfg.fields.items():
-        v = show(f, e.get(f))
-        if spec['brief_section'] and v:
-            body = '\n'.join(f'- {x}' for x in v) if isinstance(v, list) else str(v)
-            print(f'\n## {spec["brief_section"]}\n' + body)
-    body = e.get('_body', '').strip()
-    print('\n## The step\n' + (body if args.raw else plan.shown(body)))
-    down = plan.downstream(args.step)
-    if down:
-        print('\n## Later steps that depend on this one (edit their text directly if your work changes what they need)')
-        print(', '.join(down))
-    return 0
+        data = brief_json(plan, args.step, args.raw, notes)
+        return json_out('brief', cfg.findings + notes, data, EXIT_OK)
+    text = brief_text(plan, args.step, args.raw)
+    size = brief_size(plan, args.step, text, notes)
+    sys.stdout.write(text if args.quiet else f'{text}\n{size_line(size)}\n')
+    for f in notes:
+        print(f.line(), file=sys.stderr)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- brief size
+#
+# What an agent reads before it works on a step: the brief, plus the files every agent also reads ([brief] also_read,
+# by default the plan's rules file when the plan folder holds one). A size is UTF-8 bytes (the brief's: the text brief
+# prints, up to its size line; a file's: its text with LF line ends, as the tool reads every text); tokens are an
+# estimate, bytes / 4 rounded, since the real count depends on the model's tokenizer and the text (the tool has none).
+# Above [brief] max_tokens (0, the default: no limit) brief warns (W-BRIEF-SIZE); check computes no brief and reports
+# neither.
+
+TOKEN_BYTES = 4                    # bytes per token, the estimate of the brief's size
+
+
+def est_tokens(n):
+    """The estimated tokens of n bytes: n / TOKEN_BYTES, rounded half up."""
+    return (2 * n + TOKEN_BYTES) // (2 * TOKEN_BYTES)
+
+
+def text_size(path):
+    """The size of a file as the tool reads a text: its bytes with LF line ends ('\\r\\n' and '\\r' count as '\\n', so a
+    copy with CRLF line ends has the same size); None when it is no file or cannot be read."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+    except OSError:
+        return None
+    return len(data) if b'\r' not in data else len(data.replace(b'\r\n', b'\n').replace(b'\r', b'\n'))
+
+
+def brief_size(plan, sid, text, notes=None):
+    """The size of a step's brief text and of the files every agent also reads: {brief: {bytes, tokens}, also_read:
+    [{file, bytes, tokens}] (in [brief] also_read's order), total: {bytes, tokens}, max_tokens (null: no limit)}. A
+    file that [brief] also_read names and that is not there is left out with the warning W-BRIEF-READ (the default,
+    the rules file, silently); a total above max_tokens is the warning W-BRIEF-SIZE. The warnings go into notes when
+    given."""
+    cfg = plan.cfg
+    found, files = [], []
+    for rel in cfg.brief['also_read']:
+        size = text_size(plan.path(rel))
+        if size is not None:
+            files.append({'file': rel, 'bytes': size, 'tokens': est_tokens(size)})
+        elif cfg.also_read_given:
+            found.append(warning('W-BRIEF-READ', cfg.name, f'[brief] also_read names {rel}, which is not a file '
+                                                           f'(the paths are relative to the plan folder): its size '
+                                                           f'is left out'))
+    n = len(text.encode('utf-8'))
+    total = n + sum(f['bytes'] for f in files)
+    limit = cfg.brief['max_tokens'] or None
+    if limit and est_tokens(total) > limit:
+        what = f'the brief of {sid}' + (f' and {and_list([f["file"] for f in files])}' if files else '')
+        found.append(warning('W-BRIEF-SIZE', step_where(plan, sid),
+                             f'{what} come{"s"[:not files]} to ≈ {est_tokens(total)} tokens ({total} bytes), above '
+                             f'[brief] max_tokens = {limit}: every agent on this step reads all of it', sid))
+    if notes is not None:
+        notes.extend(found)
+    return {'brief': {'bytes': n, 'tokens': est_tokens(n)}, 'also_read': files,
+            'total': {'bytes': total, 'tokens': est_tokens(total)}, 'max_tokens': limit}
+
+
+def size_line(size):
+    """brief's last line: 'Brief size: 3210 bytes (≈ 803 tokens); also read: <file> 20480 bytes (≈ 5120 tokens);
+    total 23690 bytes (≈ 5923 tokens)'; the also-read part and the total only when there are such files, and
+    '; limit 16000 tokens' when [brief] max_tokens sets one."""
+    def amount(x):
+        return f'{x["bytes"]} bytes (≈ {x["tokens"]} tokens)'
+    line = f'Brief size: {amount(size["brief"])}'
+    if size['also_read']:
+        line += '; also read: ' + ', '.join(f'{f["file"]} {amount(f)}' for f in size['also_read'])
+        line += f'; total {amount(size["total"])}'
+    if size['max_tokens']:
+        line += f'; limit {size["max_tokens"]} tokens'
+    return line
 
 
 def repo_root(plan):
@@ -5478,7 +5582,6 @@ def cmd_diff(plan, args):
 # nothing; what it finds missing (git, a repository) is its finding (exit 1), never exit 4.
 
 GIT_MIN = (2, 22)                  # the oldest git the git link works with (%(trailers:key=...,valueonly,separator))
-RULES_FILE = 'rules.md'            # the plan's standing rules, a stub that init writes (the one place that names it)
 INIT_DIR = 'plan'                  # init's folder when none is given: ./plan
 INIT_EMPTY = ('.DS_Store',)        # files a folder may hold and still count as empty for init (macOS Finder's file)
 SHA256_TEXT = re.compile(r'[0-9a-fA-F]{64}')
@@ -5573,6 +5676,11 @@ def init_files(sha256):
             '# repo = ".."                      # the project repository\'s top folder, relative to this folder\n'
             '#                                  # (default: the repository that holds this folder)\n'
             '# branch = "main"                  # the integration branch (default: the current branch)\n'
+            '\n'
+            '# [brief]\n'
+            f'# also_read = ["{RULES_FILE}"]         # files every agent reads besides its brief (the default)\n'
+            '# max_tokens = 16000               # brief warns above this size of a brief and those files, in tokens\n'
+            '#                                  # of about 4 bytes (default 0: no limit)\n'
             '\n'
             '[tool]                             # the plan.py this plan is checked with: doctor compares it\n'
             f'version = "{VERSION}"\n'

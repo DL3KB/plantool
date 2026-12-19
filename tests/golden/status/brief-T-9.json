@@ -59,6 +59,18 @@
     "stop_rules": [],
     "brief_sections": [],
     "text": "The hinge.",
-    "dependents": ["T-10", "REV-3"]
+    "dependents": ["T-10", "REV-3"],
+    "size": {
+      "brief": {
+        "bytes": 655,
+        "tokens": 164
+      },
+      "also_read": [],
+      "total": {
+        "bytes": 655,
+        "tokens": 164
+      },
+      "max_tokens": null
+    }
   }
 }

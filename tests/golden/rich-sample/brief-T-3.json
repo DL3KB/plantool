@@ -82,6 +82,24 @@
       }
     ],
     "text": "## What to build\nGulls sit on the pier (D4 b), at most as many as own call 3 allows. They leave when the lamp switches on (own call 1).\nThe lamp keeps its size (LC1 Q1 a).\n\n## Tests and checks\nGullTests covers the spawn count; HarborSceneTests loads the scene.",
-    "dependents": ["T-4"]
+    "dependents": ["T-4"],
+    "size": {
+      "brief": {
+        "bytes": 1451,
+        "tokens": 363
+      },
+      "also_read": [
+        {
+          "file": "rules.md",
+          "bytes": 337,
+          "tokens": 84
+        }
+      ],
+      "total": {
+        "bytes": 1788,
+        "tokens": 447
+      },
+      "max_tokens": null
+    }
   }
 }

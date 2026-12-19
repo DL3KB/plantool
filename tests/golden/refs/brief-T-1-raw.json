@@ -65,6 +65,24 @@
     "stop_rules": ["the lamp no longer follows {D8}: stop and report"],
     "brief_sections": [],
     "text": "# T-1 Blink the lamp\n\nThe lamp follows {D8}, and the alias reads the same: {W8}.\nThe colours are {D8} a short blink each, not a mention.\nAn old answer: {D4}.\nStill open: {D7}.\nNot ours: {X3}.\nNo such decision: {D9}.\nTemplate literals stay: ${D8} and ${name}.\nPlaceholders stay: {path}, {dir}.md, { on = \"D8\" } and {\"D8\": 1}.\nDoubled braces stay: {{D8}}; so does the escape \\{D8}.",
-    "dependents": ["T-2"]
+    "dependents": ["T-2"],
+    "size": {
+      "brief": {
+        "bytes": 1138,
+        "tokens": 285
+      },
+      "also_read": [
+        {
+          "file": "rules.md",
+          "bytes": 71,
+          "tokens": 18
+        }
+      ],
+      "total": {
+        "bytes": 1209,
+        "tokens": 302
+      },
+      "max_tokens": null
+    }
   }
 }

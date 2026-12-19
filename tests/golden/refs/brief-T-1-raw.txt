@@ -35,3 +35,5 @@ Doubled braces stay: {{D8}}; so does the escape \{D8}.
 
 ## Later steps that depend on this one (edit their text directly if your work changes what they need)
 T-2
+
+Brief size: 1138 bytes (≈ 285 tokens); also read: rules.md 71 bytes (≈ 18 tokens); total 1209 bytes (≈ 302 tokens)

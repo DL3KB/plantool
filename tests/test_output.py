@@ -52,6 +52,7 @@ QUEUE = {'id': str, 'since': TEXT, 'age': Maybe(int), 'steps': [str], 'topic': T
 REMAINING = {'id': Maybe(int), 'steps': [str], 'hours': [NUM], 'remaining': {'median': NUM, 'low': NUM, 'high': NUM},
              'no_reference': [{'kind': TEXT, 'steps': [str], 'hours': [NUM]}], 'no_estimate': [str]}
 SNAPSHOT = {'sha': str, 'time': TEXT, 'label': str}
+SIZE = {'bytes': int, 'tokens': int}
 NEXT_RUN = {'id': int, 'stage': TEXT, 'title': TEXT, 'ready': [str], 'in_progress': [{'id': str, 'since': TEXT}],
             'decisions': [{'id': str, 'since': TEXT, 'age': Maybe(int), 'steps': [str]}],
             'externals': [{'id': str, 'title': TEXT, 'status': TEXT, 'steps': [str]}],
@@ -73,7 +74,8 @@ DATA = {
                     'meaning': TEXT}],
         sections=[{'section': str, 'field': str, 'number': (int, str), 'text': TEXT}],
         may_change=[str], tests=[str], stop_rules=[str],
-        brief_sections=[{'field': str, 'heading': str, 'value': ANY}], text=str, dependents=[str]),
+        brief_sections=[{'field': str, 'heading': str, 'value': ANY}], text=str, dependents=[str],
+        size={'brief': SIZE, 'also_read': [{'file': str, **SIZE}], 'total': SIZE, 'max_tokens': Maybe(int)}),
     'run': {'run': {'id': int, 'stage': TEXT, 'title': TEXT, 'review': [str], 'look': TEXT},
             'steps': [dict(STEP, commit=TEXT, fields=Mapping(ANY), ready=bool, **READINESS)], 'hours': Maybe([NUM])},
     'who': {'path': str, 'steps': [dict(STEP, via=str)]},

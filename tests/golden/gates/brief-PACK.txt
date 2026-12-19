@@ -25,3 +25,5 @@ Gate: field-measure of stage S2 is open: The developer's go for the field measur
 ## The step
 Builds the one package after the lanterns. Installing it waits for the checklist, measuring it for the
 developer's go: both are gates, listed here, and neither holds back the build.
+
+Brief size: 769 bytes (≈ 192 tokens)

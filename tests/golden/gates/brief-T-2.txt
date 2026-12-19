@@ -24,3 +24,5 @@ not approved yet holds back only itself, never the step.
 
 ## Later steps that depend on this one (edit their text directly if your work changes what they need)
 PACK
+
+Brief size: 701 bytes (≈ 175 tokens)

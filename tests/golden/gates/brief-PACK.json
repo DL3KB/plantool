@@ -66,6 +66,18 @@
     "stop_rules": [],
     "brief_sections": [],
     "text": "Builds the one package after the lanterns. Installing it waits for the checklist, measuring it for the\ndeveloper's go: both are gates, listed here, and neither holds back the build.",
-    "dependents": []
+    "dependents": [],
+    "size": {
+      "brief": {
+        "bytes": 769,
+        "tokens": 192
+      },
+      "also_read": [],
+      "total": {
+        "bytes": 769,
+        "tokens": 192
+      },
+      "max_tokens": null
+    }
   }
 }

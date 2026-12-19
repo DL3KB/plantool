@@ -15,8 +15,9 @@ repository, the commits of a run and `log` (PT-9); `verify`, the gated `done`, `
 queue with `decisions`, and each step's commit in `run --json` for a run script (PT-12); the plan history in a git
 repository of the plan's own with `snapshot` and `diff` (PT-13); `tests-for`, and `wait` and `resume` with a resume
 note at the top of the brief (PT-14); `init`, `doctor`, the version with its sha256 pin, CHANGELOG.md and the examples
-(PT-15); `agents-md` and the skill `skill/SKILL.md`, which tell agents how to use the tool (PT-16). This file grows
-with every step.
+(PT-15); `agents-md` and the skill `skill/SKILL.md`, which tell agents how to use the tool (PT-16); decision
+references such as `{D2}`, which `check` validates and `brief` shows with their values (PT-17); the size of what an
+agent reads, in `brief`, with a warning above a limit (PT-18). This file grows with every step.
 
 ## Run it
 
@@ -80,7 +81,8 @@ and nothing is installed.
 
        Read the file named on the command line and count its words, split at white space.
 
-   `check` validates it, `ready` lists it as `READY`, and `brief T-1` shows what an agent reads before it starts.
+   `check` validates it, `ready` lists it as `READY`, and `brief T-1` shows what an agent reads before it starts,
+   with the size of that read in its last line (below: brief size).
    `examples/minimal/` is a complete small plan: two steps, one decision.
 5. **The first run:** `start T-1`; do the work; commit it with the trailer that names the step (`git commit -m "Count
    the words" --trailer "Plan-Step: T-1"`); `done T-1 <sha>`, which checks the commit first (below: the git checks);
@@ -236,6 +238,8 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `[[forbid]]` | `pattern`, `message` | a line matching the regex is an error with that message |
 | `[brief] preamble` | string, `""` | lines printed under the brief's title |
 | `[brief] empty` | table, `{}` | the text for an empty `depends_on`, `decisions`, `may_change`, `tests` or `stop_rules` list (defaults: `nothing`, `none named`, `(nothing listed)`, `none listed`, `none`) |
+| `[brief] also_read` | list of paths, `["rules.md"]` | the files every agent reads besides its brief, relative to the plan folder (a path may leave it, such as `"../AGENTS.md"`): `brief` adds their size to the brief's (below: brief size). The default counts `rules.md` only when the plan folder holds one; a file you list that is not there is a warning (`W-BRIEF-READ`) and counts nothing; `[]` counts the brief alone. An empty path is a configuration error (exit 2) |
+| `[brief] max_tokens` | integer, `0` | the most tokens a brief and the `also_read` files may come to before `brief` warns (`W-BRIEF-SIZE`); `0`: no limit. Tokens are estimated as bytes / 4 (below: brief size). A negative number is a configuration error (exit 2) |
 | `[project] name`, `repo`, `branch` | strings, `""` | the name (graph title); the project repository's top folder, relative to the plan folder (an absolute path works too; `who` takes paths under it; empty: the repository that holds the plan folder, which a plan folder with a `.git` of its own may not use, below); the integration branch (a branch name, or any revision; empty: `HEAD`, the current branch). A branch with spaces or a leading `-` is a configuration error |
 | `[git] companions` | list, `[]` | files that go with a covered file or folder, such as `["{path}.meta", "{dir}.meta"]` for Unity's `.meta` files (below); a template holds `{path}` or `{dir}` once, with plain text around it (else exit 2) |
 | `[git] trailer` | string, `"Plan-Step"` | the commit trailer that names a step (`Plan-Step: T-3`; letters, digits and `-`, else exit 2) |
@@ -250,7 +254,7 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | --- | --- |
 | `check [--stage S] [--scan FILE ...] [--strict] [--git]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`). Exit 1 on an error; with `--strict` on any finding, warnings included (the launch gate). `--stage S` checks the steps of stage S; a stage the plan does not have is a usage error (exit 2), so a typo never passes the gate. `--git` also compares the steps' statuses with the integration branch (below: the git checks): a done step whose recorded commit names no commit (`V-SHA`, an error) or one the branch does not reach (`V-ANCESTOR`, an error); a step that is open, in progress or waits while commits on the branch carry its trailer (`V-ORPHAN`, a warning). Without `--git`, `check` never starts git |
 | `ready [--all] [--run N]` | the open steps without a blocker (`READY`), in plan order; `--all` adds the blocked ones; `--run N` keeps the steps run N lists. The step line keeps the baseline's layout (`waits for:` names the dependencies that block, `needs:` the raw needs); indented lines below it name the other blockers (`blocked by:`), the notes and the gates, each a list joined by `; `. Exit 0, also when nothing is ready (`nothing ready`) |
-| `brief <step> [--raw]` | what a build agent reads: first, before the baseline's layout, the resume note, as one line and a blank line: for a step that waits, `Waits on Q1 (decision, open): <note>` (what it waits on, its kind and status as the plan holds it; `(no decision or external of that name)` when its `wait.on` names none); for a step that is open or in progress again after `resume`, while its round of work is open (no `done` event since), `Resumed <date> <time> after a wait on Q1: <note>` (the resume event in `events.jsonl`, which keeps the wait's note, so an agent restarted on the step reads it); then the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says, and its text. In the step's texts (its text, its stop rules and the fields `[fields]` marks `text = true`) each decision reference such as `{D2}` shows the decision instead, `D2 = b+c (binding, 2026-12-10)` (below: decision references); `--raw` prints them as written. A step that names an ambiguous alias gets no brief (exit 1, the error on stderr); a step without a step file is a usage error (exit 2) |
+| `brief <step> [--raw]` | what a build agent reads: first, before the baseline's layout, the resume note, as one line and a blank line: for a step that waits, `Waits on Q1 (decision, open): <note>` (what it waits on, its kind and status as the plan holds it; `(no decision or external of that name)` when its `wait.on` names none); for a step that is open or in progress again after `resume`, while its round of work is open (no `done` event since), `Resumed <date> <time> after a wait on Q1: <note>` (the resume event in `events.jsonl`, which keeps the wait's note, so an agent restarted on the step reads it); then the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says, and its text. In the step's texts (its text, its stop rules and the fields `[fields]` marks `text = true`) each decision reference such as `{D2}` shows the decision instead, `D2 = b+c (binding, 2026-12-10)` (below: decision references); `--raw` prints them as written. Last, after a blank line, the size of what an agent reads: `Brief size: 3210 bytes (≈ 803 tokens); also read: rules.md 20480 bytes (≈ 5120 tokens); total 23690 bytes (≈ 5923 tokens)`, with `; limit N tokens` when `[brief] max_tokens` sets one, and the warning `W-BRIEF-SIZE` on stderr above it (below: brief size); `--quiet` leaves the line out. A step that names an ambiguous alias gets no brief (exit 1, the error on stderr); a step without a step file is a usage error (exit 2) |
 | `start <step> [--force REASON] [--by WHO]` | starts a step: `status = "in_progress"` in its front matter (a verified edit, below), then a `start` event in `events.jsonl`. A step in progress already changes nothing (exit 0). Refused, with nothing written (exit 3, the reasons on stderr): a step that is done, dropped or waits (`E-START-STATUS`), and an open step with a blocker, one `E-START-BLOCKED` per blocker as `ready` and `brief` find them, its kind in brackets (`T-9 is blocked (waits): dependency T-6 waits (on glass)`: a waiting dependency means wait, not fail). `--force REASON` starts it anyway: a `force` event (the reason and the refusals) comes before the `start` event. `--by WHO` fills the events' `by`. A step without a step file, an empty reason or a bad `PLAN_TEST_NOW` exits 2. No git |
 | `wait <step> --on ID [--note TEXT] [--by WHO]` | sets a step that is open or in progress to wait on a decision (its id or an alias; the id is written) or an external: `status = "waits"` and `wait = { on = "<id>", note = "<note>", was = "<the status it had>" }` in its front matter (a verified edit, below), then a `wait` event (its note: `on <id>: <note>`). The same wait again (the same `on` and note) changes nothing (exit 0). Refused, with nothing written (exit 3, on stderr): a step that waits already on something else or with another note (resume it first), and a step that is done, dropped or of another status (`E-WAIT-STATUS`). An `--on` that names no decision or external, or an ambiguous alias, and a step without a step file exit 2. A name that is both a decision and an external is the decision, as `status` counts it. `brief` prints the note first (above). No git |
 | `resume <step> [--by WHO]` | ends a step's wait: the `wait` table out of its front matter and `status` back to the table's `was` (`open` or `in_progress`; `open` when the table names neither, such as a wait set by hand), in one verified edit, then a `resume` event with the wait's note (`on <id>: <note>`), which `brief` prints first while the step's round of work is open. It says when the decision is still open or the external not met, and resumes the step anyway. A step that is open or in progress changes nothing (exit 0); one that is done, dropped or of another status is refused (exit 3, `E-RESUME-STATUS`); a step without a step file exits 2. No git |
@@ -297,7 +301,7 @@ read and show such a value as it is.
 
 **Global options**, before the command or after it: `--json` (below) and `--quiet`, which leaves out the lines that
 only sum up or confirm (`check`'s, `times`' and `diff`'s summary line, `start`'s, `wait`'s, `resume`'s, `done`'s,
-`snapshot`'s (with `nested-git`), `graph --out`'s and `init`'s confirmation, and `doctor`'s summary line);
+`snapshot`'s (with `nested-git`), `graph --out`'s and `init`'s confirmation, `doctor`'s summary line and `brief`'s size line);
 results and findings stay, and it changes nothing in JSON.
 
 ## Output: text, JSON and the order rule
@@ -314,7 +318,7 @@ or 1:
 
 The keys come in this order; `ok` is true exactly when the exit code is 0; `errors` and `warnings` hold the command's
 findings as `{"code", "where", "step", "msg"}` (for every command but `check`, `verify` and `doctor` that is the
-configuration's warnings, `agents-md`'s `W-AGENTS-PATH`, and the errors that made it exit 1, with `data` null then); a
+configuration's warnings, `agents-md`'s `W-AGENTS-PATH`, `brief`'s `W-BRIEF-SIZE` and `W-BRIEF-READ`, and the errors that made it exit 1, with `data` null then); a
 git check's `V-` code may stand in either list, since the command sets its severity. On exit 2, 3 or 4 stdout stays
 empty and stderr says why; `start`, `wait`, `resume`, `done`, `snapshot` and `init` have no JSON (exit 2). The text is
 UTF-8, whatever the locale says (text output too), indented by two spaces, with a list of plain values on one line.
@@ -334,7 +338,7 @@ no value; a blocker, note or gate is `{"kind", "id", "reason"}`):
 | --- | --- |
 | `check` | `{"counts": {"step_files", "done_entries", "decisions", "externals", "runs", "sections": {<id>: n}}, "mentions", "suppressions"}` |
 | `ready` | `{"steps": [step + "ready", "blockers", "notes", "gates"]}`, in plan order |
-| `brief` | `{"step": step + "commit", "wait": {"on", "kind", "status", "note"}, "resumed": {"ts", "by", "note"}, "preamble", "fields": {<project field>: value}, "needs", "blockers", "notes", "gates", "depends_on": [{"id", "title", "status", "commit"}], "decisions": [{"name", "id", "value", "status", "date", "decided_by", "meaning"}], "sections": [{"section", "field", "number", "text"}], "may_change", "tests", "stop_rules", "brief_sections": [{"field", "heading", "value"}], "text", "dependents"}`: `wait` null unless the step waits (`kind` and `status` those of the decision or external it waits on, null when `on` names none), `resumed` null unless the text's first line names a resume (the resume event's values, null where they are no text); `text`, `stop_rules` and the text fields in `fields` and `brief_sections` show decision references as the text output does (with `--raw` as written) |
+| `brief` | `{"step": step + "commit", "wait": {"on", "kind", "status", "note"}, "resumed": {"ts", "by", "note"}, "preamble", "fields": {<project field>: value}, "needs", "blockers", "notes", "gates", "depends_on": [{"id", "title", "status", "commit"}], "decisions": [{"name", "id", "value", "status", "date", "decided_by", "meaning"}], "sections": [{"section", "field", "number", "text"}], "may_change", "tests", "stop_rules", "brief_sections": [{"field", "heading", "value"}], "text", "dependents", "size": {"brief": {"bytes", "tokens"}, "also_read": [{"file", "bytes", "tokens"}], "total": {"bytes", "tokens"}, "max_tokens"}}`: `wait` null unless the step waits (`kind` and `status` those of the decision or external it waits on, null when `on` names none), `resumed` null unless the text's first line names a resume (the resume event's values, null where they are no text); `text`, `stop_rules` and the text fields in `fields` and `brief_sections` show decision references as the text output does (with `--raw` as written); `size` is that of the text `brief` prints with the same options (`also_read` in `[brief] also_read`'s order, only the files that are there; `max_tokens` null when there is no limit) |
 | `run` | `{"run": {"id", "stage", "title", "review", "look"}, "steps": [step + "commit", "fields", "ready", "blockers", "notes", "gates"], "hours": [low, high]}`: a run script's input (the steps in the run's order, the `run = true` fields, the review lenses; `hours` the sum of the steps' estimates, null when no step has one); `commit` is the step's `commit` as the plan holds it (null when empty), so a script that resumes a run builds on the done steps |
 | `who` | `{"path", "steps": [step + "via"]}` |
 | `tests-for` | `{"all", "paths", "tests": [{"name", "steps"}], "steps": [step + "tests", "covers": [{"path", "via", "companion"}]], "left_out", "unmatched"}`: `all` as given, `paths` as given (relative to the repository, each once, in their order), `tests` in natural order of `name`, each with the steps that list it (plan order), `steps` in plan order with their `tests` field and the paths they cover (`via` the entry, `companion` the template or null), `left_out` the steps that cover a path but are open or dropped (without `--all`; plan order), `unmatched` the paths no step covers |
@@ -625,6 +629,26 @@ plan folder (above: doctor).
 `status` reads git exactly when `times` would (a done step without a round of events that records a commit; `--source
 events` never does). Today is the date of the tool's clock, which `PLAN_TEST_NOW` sets in tests.
 
+## Brief size
+
+An agent reads a step's brief before it works on the step, and with it the files every agent reads, such as the
+plan's `rules.md`. A long read costs an agent accuracy, so `brief` says how big that read is. Its last line gives the
+size of the brief, of each file `[brief] also_read` lists, and their total, in bytes and in tokens:
+
+    Brief size: 3210 bytes (≈ 803 tokens); also read: rules.md 20480 bytes (≈ 5120 tokens); total 23690 bytes (≈ 5923 tokens)
+
+- **Bytes** are exact: the UTF-8 bytes of the text `brief` prints above this line (with `--raw`, of the text as
+  written), and of each file's text with LF line ends (a copy with CRLF line ends counts the same).
+- **Tokens** are an estimate: bytes / 4, rounded. The tool has no tokenizer; the real count depends on the model and
+  the text (4 bytes a token is the rule of thumb for English prose). Use them to compare steps and to watch a plan
+  grow, not as a model's exact count.
+- **What counts:** the brief and the files `[brief] also_read` lists (default: `rules.md`, when the plan folder
+  holds one). The prompt that starts the agent and the files a step's text sends it to are not counted.
+- **The limit:** with `[brief] max_tokens = N`, a total above N tokens is the warning `W-BRIEF-SIZE` (on stderr; with
+  `--json` in `warnings`), and the line ends with `; limit N tokens`; `brief` still prints the brief and exits 0. The
+  default, `0`, sets no limit. `check` builds no brief, so it reports no size, with or without `--strict`: run
+  `brief` (or `brief --json`, whose `size` holds the same numbers) on a run's steps before the run starts.
+
 ## Readiness: blockers, notes and gates
 
 One function (`Plan.readiness`) answers for `ready`, `brief` and `run`, and `check` applies the same rules to report
@@ -771,6 +795,7 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | the git checks (`done`, `verify`, `check --git`; the command sets the severity) | `V-SHA`, `V-ANCESTOR`, `V-TRAILER`, `V-DEPS`, `V-SCOPE`, `V-ORPHAN`, `V-LEFTOVER` |
 | `doctor` (a problem is an error, exit 1) | `E-DOCTOR-GIT` and `W-DOCTOR-GIT` (a version it cannot read), `E-DOCTOR-PLAN`, `E-DOCTOR-CONFIG` and `W-DOCTOR-CONFIG` (unknown keys), `E-DOCTOR-FILES`, `E-DOCTOR-VERSION` and `W-DOCTOR-VERSION` (none pinned), `E-DOCTOR-SHA256` and `W-DOCTOR-SHA256` (none pinned), `E-DOCTOR-REPO` and `W-DOCTOR-REPO` (a detached HEAD), `E-DOCTOR-HISTORY` and `W-DOCTOR-HISTORY` (no snapshot yet), `W-DOCTOR-IGNORE` |
 | `agents-md` (exit 0) | `W-AGENTS-PATH` (the block holds a placeholder for a path outside the working folder) |
+| `brief` (exit 0, on stderr or in the JSON) | `W-BRIEF-SIZE` (the brief and the `also_read` files come to more than `[brief] max_tokens`), `W-BRIEF-READ` (`[brief] also_read` names a file that is not there) |
 
 ## Converting an old single-file plan: convert/notes.py
 
@@ -856,7 +881,10 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   `test_times.py`).
 - `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_mentions.py` (the decision
   register, the mention grammar, ignore directives, text fields), `test_references.py` (decision references: what
-  `check` reports, the braces that are no reference, `brief` with and without `--raw`), `test_blockers.py`
+  `check` reports, the braces that are no reference, `brief` with and without `--raw`), `test_brief_size.py`
+  (`brief`'s size: bytes and estimated tokens of the brief and the `also_read` files, the default and a listed
+  file that is missing, UTF-8 and CRLF, `--raw`, `--quiet`, the `max_tokens` warning at and above the limit,
+  bad values, and `check` reporting none), `test_blockers.py`
   (readiness, externals, gates, notes, the schedule checks, cycles, and `ready` against a brute-force definition on
   200 seeded random plans),
   `test_globs.py` (the reading of `may_change` against `git ls-files ':(glob)…'` in a scratch repository and

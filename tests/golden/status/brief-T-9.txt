@@ -25,3 +25,5 @@ The hinge.
 
 ## Later steps that depend on this one (edit their text directly if your work changes what they need)
 T-10, REV-3
+
+Brief size: 655 bytes (≈ 164 tokens)

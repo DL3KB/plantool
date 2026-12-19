@@ -43,3 +43,5 @@ GullTests covers the spawn count; HarborSceneTests loads the scene.
 
 ## Later steps that depend on this one (edit their text directly if your work changes what they need)
 T-4
+
+Brief size: 1451 bytes (≈ 363 tokens); also read: rules.md 337 bytes (≈ 84 tokens); total 1788 bytes (≈ 447 tokens)

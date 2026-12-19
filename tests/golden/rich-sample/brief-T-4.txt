@@ -23,3 +23,5 @@ Blocked by: dependency T-3 is open
 ## The step
 ## What to write
 The tide table in data.md becomes TideTable.asset (X1), and Docs/Harbor.md describes T-3's gulls.
+
+Brief size: 757 bytes (≈ 189 tokens); also read: rules.md 337 bytes (≈ 84 tokens); total 1094 bytes (≈ 274 tokens)
