@@ -490,13 +490,21 @@ repository gets commits: `snapshot`, below: the plan history). One layer (`Git` 
     between two runs that names no step belongs to the later run (its gate sees it), one after the newest run's last
     step commit to that run.
   - `"steps"`: each run is its own span. Run N's commits are the ones its step commits reach and neither the step
-    commits of the runs before it nor the parents of run N's own earliest step commit reach, and no run reaches past
-    its last step commit; in a linear history `<the first step commit of run N>^..<the last step commit of run N>`. A
-    commit before a run's first or after its last step commit belongs to no run, so no gate sees it; one that names no
-    step between two step commits of the same run is still that run's (a `V-ORPHAN` there). Choose it for a branch
-    that several plans or other work share: the commits of the others between the runs (which no rule by path can
-    tell apart when their paths lie inside the steps' `may_change`) are then no `V-ORPHAN` of the next run. Check
-    the gaps with `verify --range A..B` when they matter.
+    commits of the runs before it nor the parents of its first step commits reach, and no run reaches past its last
+    step commits. A first step commit is one of run N's that reaches no other step commit of run N: the earliest in a
+    linear history, and one per line when a merge joins lines that hold step commits of run N, whichever parent the
+    merge names first. In a linear history run N is
+    `<the first step commit of run N>^..<the last step commit of run N>`. A commit before a run's first or after its
+    last step commit belongs to no run, so no gate sees it; one that names no step between two step commits of the
+    same run is still that run's (a `V-ORPHAN` there). Before and after follow ancestry, not time: a commit that a
+    merge brings in belongs to the first run whose step commits reach it, however old it is, unless it lies before one
+    of that run's first step commits (so a side line that forked long ago brings the branch's commits since the runs
+    before into its run). A merge after a run's last step commit belongs to no run, so the merge that brings a run's
+    side line in should carry a step's trailer: it is then one of the run's step commits, and `verify` checks what it
+    brings in (else check it with `verify --range A..B`). Choose `"steps"` for a branch that several plans or other
+    work share: the commits of the others between the runs (which no rule by path can tell apart when their paths lie
+    inside the steps' `may_change`) are then no `V-ORPHAN` of the next run. Check the gaps with `verify --range A..B`
+    when they matter.
 
   Under both, a run whose steps name no commit on the branch has no commits, and runs are taken to follow plan order
   on the branch. `run_commits` changes only `--run N`: plain `log` (every step of the plan, up to the branch's tip),
@@ -905,7 +913,8 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   plan as it was; `check --git`; every commit in exactly one run, merges that name a step or none, an "evil" merge,
   protected paths of commits that name no step, done steps that no commit names, `done` at a merge; `[git]
   run_commits` on a branch that another plan's commits share, as `branch` and as `steps`: each run's span, a review's
-  fix commit, a side line forked before an earlier run, a run without commits, an unknown value; paths with line
+  fix commit, a side line forked before an earlier run, step commits on two lines that a merge joins with its parents
+  in either order, a run without commits, any other value of any type; paths with line
   breaks or bytes that are not UTF-8; a filter `git status` cannot run), on one replayed invented history per
   class, and `test_times.py` (`start`: in
   progress and its event, a no-op the second time, refused for a blocker, a waiting dependency, a done or dropped

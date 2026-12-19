@@ -714,6 +714,20 @@ SIDE_LOG = invented_log([
     ('6', '5', 'Another plan: after run 2', (), ['A\tother/four.txt'])])
 SIDE_STEPS = {'T-1': (1, 'build', '2222222', ['src/**']), 'T-3': (2, 'build', '3333333', ['side/**']),
               'T-4': (2, 'review', '5555555', ['src/**']), 'T-5': (3, 'build', '', ['src/**'])}
+# Run 2's step commits c3 (after the other plan's c2) and c4 (on a side line forked from the base) do not reach each
+# other; the merge c5 (no step) joins them, c6 is run 2's review, c7 the other plan's. MERGE_LOGS: the merge names c3's
+# line first, or c4's (as a `git pull` names the local line first).
+MERGE_LOGS = {order: invented_log([
+    ('0', '', 'The base', (), ['A\tsrc/base.txt']),
+    ('1', '0', 'Run 1: the frame', ('T-1',), ['A\tsrc/a1.txt']),
+    ('2', '1', 'Another plan: between the runs', (), ['A\tother/two.txt']),
+    ('3', '2', 'Run 2: the handle', ('T-3',), ['A\tsrc/a3.txt']),
+    ('4', '0', 'Run 2: the side part', ('T-4',), ['A\tside/s4.txt']),
+    ('5', order, 'Merge the side part', (), []),
+    ('6', '5', 'Run 2 review: the hinge', ('T-5',), ['A\tsrc/a6.txt']),
+    ('7', '6', 'Another plan: after run 2', (), ['A\tother/seven.txt'])]) for order in ('34', '43')}
+MERGE_STEPS = {'T-1': (1, 'build', '1111111', ['src/**']), 'T-3': (2, 'build', '3333333', ['src/**']),
+               'T-4': (2, 'build', '4444444', ['side/**']), 'T-5': (2, 'review', '6666666', ['src/**'])}
 
 
 def runs_plan(folder, repo, steps, run_commits=None):
@@ -744,23 +758,28 @@ def runs_plan(folder, repo, steps, run_commits=None):
 class SharedBranch(PlanTestCase):
     """[git] run_commits (1.0.1) on a branch that the plan shares with another plan's commits: "branch", the default,
     gives 1.0.0's commits of a run (every commit after the plan's first belongs to one run, the newest run's up to the
-    tip); "steps" gives each run its own span, from its first step commit to its last, and the commits outside every
-    span to no run."""
+    tip); "steps" gives each run its own span, from its first step commits (one per line that a merge joins, whichever
+    parent the merge names first) to its last, and the commits outside every span to no run."""
+
+    # repository: (its log, the steps of its plans); plan: (its repository, [git] run_commits or None for no line)
+    REPOS = {'shared': (SHARED_LOG, SHARED_STEPS), 'side': (SIDE_LOG, SIDE_STEPS),
+             'merge-34': (MERGE_LOGS['34'], MERGE_STEPS), 'merge-43': (MERGE_LOGS['43'], MERGE_STEPS)}
+    PLANS = {'default': ('shared', None), 'branch': ('shared', 'branch'), 'steps': ('shared', 'steps'),
+             'side': ('side', 'steps'), 'merge-34': ('merge-34', 'steps'), 'merge-43': ('merge-43', 'steps')}
 
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp(prefix='plantest-shared-'))
-        cls.c, cls.side, cls.plans = {}, {}, {}
-        for log, repo, keys in ((SHARED_LOG, 'repo', cls.c), (SIDE_LOG, 'side-repo', cls.side)):
+        cls.shas, cls.plans = {}, {}
+        for repo, (log, _) in cls.REPOS.items():
             records = replay.parse_log(log)
-            shas = replay.replay(records, cls.tmp / repo, checkout=True)
-            keys.update({r.sha[0]: shas[r.sha] for r in records})
-        for name, value in (('default', None), ('branch', 'branch'), ('steps', 'steps'), ('side', 'steps')):
-            side = name == 'side'
-            plan = runs_plan(cls.tmp / name, cls.tmp / ('side-repo' if side else 'repo'),
-                             SIDE_STEPS if side else SHARED_STEPS, value)
-            replay.remap_recorded(plan, {k * 40: v for k, v in (cls.side if side else cls.c).items()})
+            shas = replay.replay(records, cls.tmp / f'{repo}-repo', checkout=True)
+            cls.shas[repo] = {r.sha[0]: shas[r.sha] for r in records}
+        for name, (repo, value) in cls.PLANS.items():
+            plan = runs_plan(cls.tmp / name, cls.tmp / f'{repo}-repo', cls.REPOS[repo][1], value)
+            replay.remap_recorded(plan, {k * 40: v for k, v in cls.shas[repo].items()})
             cls.plans[name] = plan
+        cls.c, cls.side = cls.shas['shared'], cls.shas['side']
 
     @classmethod
     def tearDownClass(cls):
@@ -775,8 +794,8 @@ class SharedBranch(PlanTestCase):
         return doc
 
     def keys(self, name, commits):
-        """The commits of a JSON result as the keys of the plan's log (side: SIDE_LOG's, else SHARED_LOG's)."""
-        back = {v: k for k, v in (self.side if name == 'side' else self.c).items()}
+        """The commits of a JSON result as the keys of the log of the plan's repository (PLANS, REPOS)."""
+        back = {v: k for k, v in self.shas[self.PLANS[name][0]].items()}
         return ''.join(back[c['sha']] for c in commits)
 
     def run_keys(self, name, *runs):
@@ -857,6 +876,18 @@ class SharedBranch(PlanTestCase):
                                                  'no_step': 0, 'plan_only': 0})
         self.assertEqual([c['scope'] for c in two['data']['commits']], ['checked', 'merge', 'checked'])
 
+    def test_a_runs_span_does_not_depend_on_the_order_of_a_merges_parents(self):
+        """c3 and c4 are both first step commits of run 2 (neither reaches another one of the run), so the parents of
+        both bound it: run 2 is c3 to c6 whichever line the merge c5 names first, and the other plan's c2 (before c3)
+        and c7 (after c6) are in no run."""
+        for name in ('merge-34', 'merge-43'):
+            with self.subTest(name):
+                two = self.doc(name, 'verify', '--run', '2')
+                self.assertEqual((two['errors'], sorted(self.keys(name, two['data']['commits']))), ([], list('3456')))
+                self.assertEqual(two['data']['counts'], {'commits': 4, 'scope_checked': 3, 'scope_not_recorded': 0,
+                                                         'no_step': 0, 'plan_only': 0})
+                self.assertEqual(self.run_keys(name, 1), ['1'])
+
     def test_a_run_without_step_commits_has_none_and_the_tip_is_in_no_run(self):
         """Run 3 has no step commit: no commits, also as the run after the newest run with step commits, whose span
         still ends at its last step commit (c8 is in no run)."""
@@ -865,20 +896,20 @@ class SharedBranch(PlanTestCase):
         self.assertEqual(self.run_keys('steps', 2, 3), ['567', ''])
 
     def test_an_unknown_value_exits_2_with_one_line_naming_both(self):
+        """Any other value, of any type, gets the one line that names both values (not "must be a string")."""
         plan = self.tempdir() / 'plan'
         shutil.copytree(self.plans['steps'], plan)
         toml = plan / 'plan.toml'
         text = toml.read_text(encoding='utf-8')
-        for value in ('"tip"', '"Steps"', '""', '1'):
+        for value in ('"tip"', '"Steps"', '""', '1', '["steps"]'):
             toml.write_text(text.replace('run_commits = "steps"', f'run_commits = {value}'), encoding='utf-8')
             for args in (('check',), ('log', '--run', '2'), ('verify', '--run', '2')):
                 with self.subTest(value=value, args=args):
                     res = self.plan(plan, *args)
                     self.assertEqual((res.code, res.out, len(res.err.splitlines())), (2, '', 1), res.text)
-                    self.assertIn('[git] run_commits', res.err)
-                    if value != '1':
-                        self.assertIn('must be "branch" (', res.err)
-                        self.assertIn(' or "steps" (', res.err)
+                    self.assertIn('[git] run_commits = ', res.err)
+                    self.assertIn('must be "branch" (', res.err)
+                    self.assertIn(' or "steps" (', res.err)
 
 
 @requires_git

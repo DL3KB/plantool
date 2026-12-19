@@ -10,7 +10,7 @@ built; its release sets the date and the final sha256.
 - `[git] run_commits = "steps"`: each run's commits (`log --run N`, `verify --run N`) span its first step commit to
   its last, for a branch that several plans share; the default `"branch"` keeps 1.0.0's commits of a run.
 
-plan.py sha256: 36d96c57248b76816f4e44ddc631127ffbb1648dd3534eb6d56c287261a4ddc7
+plan.py sha256: d05dbe8090355d63a0a5cc8b60ee474f617e374a651c6b370700b8553024f2a9
 
 ## 1.0.0 (2026-12-19)
 

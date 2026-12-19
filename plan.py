@@ -381,6 +381,8 @@ DECISION_MEANINGS = ('in_force', 'open', 'replaced', 'not_ours')      # what a d
 HISTORY_VCS = ('nested-git', 'none')      # PF3 picked nested-git; project-git is not built
 TRAILER_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*')                  # [git] trailer: a git trailer key
 RUN_COMMITS = ('branch', 'steps')  # [git] run_commits: the commits of a run (README; run_commits below)
+CHOICE_KEYS = {'[git] run_commits'}  # Config._derive's one line names the allowed values for any other value, of any
+                                     # type too (instead of _fill's "must be a string")
 CONFIG_KEYS = {                    # [table] key: (type, default)
     'tool': {'version': ('str', ''), 'sha256': ('str', '')},
     'project': {'name': ('str', ''), 'repo': ('str', ''), 'branch': ('str', '')},
@@ -488,7 +490,7 @@ class Config:
         out = {}
         for k, (kind, default) in keys.items():
             if k in raw:
-                if not is_type(kind, raw[k]):
+                if not is_type(kind, raw[k]) and f'{where} {k}' not in CHOICE_KEYS:
                     self._fail(f'{where} {k} must be {TYPE_WORDS[kind]}')
                 out[k] = raw[k]
             elif default is REQUIRED:
@@ -2736,11 +2738,12 @@ def run_commits(plan, git, n, walk=None):
     and neither the step commits of the runs before it (plan order) nor the parents of the plan's earliest step
     commit reach; the newest run with step commits also takes every commit up to the branch's tip. So every commit
     after the plan's first one belongs to exactly one run, and in a linear history run n is <the last step commit of
-    the run before>..<its last step commit> (the newest: ..<tip>). "steps" (a branch that several plans share): the
-    parents of run n's own earliest step commit instead of the plan's, and no run reaches past its last step commit,
-    so in a linear history run n is <its first step commit>^..<its last step commit>, and a commit outside every run's
-    span belongs to no run. Fatal (exit 2) for a run the plan does not have. walk: (tip, scan) when the caller has
-    walked the branch already."""
+    the run before>..<its last step commit> (the newest: ..<tip>). "steps" (a branch that several plans share):
+    instead of the plan's, the parents of each first step commit of run n (one that reaches no other step commit of
+    run n: one in a linear history, one per line when a merge joins lines that hold them, whichever parent the merge
+    names first), and no run reaches past its last step commits, so in a linear history run n is <its first step
+    commit>^..<its last step commit>, and a commit outside every run's span belongs to no run. Fatal (exit 2) for a
+    run the plan does not have. walk: (tip, scan) when the caller has walked the branch already."""
     run_or_fail(plan, n, f'run {n}')
     tip, scan = walk or (None, None)
     if walk is None:
@@ -2752,13 +2755,19 @@ def run_commits(plan, git, n, walk=None):
         return [], []
     order = [r['id'] for r in plan.runs_in_order()]
     before = set(order[:order.index(n)])
-    if plan.cfg.git['run_commits'] == 'steps':      # the run's own span, from its first step commit to its last
-        start, to_tip = mine[0], False
-    else:                                           # from the plan's first step commit; the newest run to the tip
-        start = next(sha for sha, _, _ in scan if sha in runs)
+    if plan.cfg.git['run_commits'] == 'steps':      # the run's own span: the parents of each first step commit
+        own, reach, bounds = set(mine), {}, []
+        for sha, parents, _ in scan:                # parents before children: does sha reach a step commit of run n?
+            below = any(reach.get(p, False) for p in parents)
+            reach[sha] = below or sha in own
+            if sha in own and not below:            # a first step commit: it reaches no other step commit of run n
+                bounds += parents
+        to_tip = False
+    else:                                           # the parents of the plan's first step commit; the newest run: tip
+        first = next(sha for sha, _, _ in scan if sha in runs)
+        bounds = list(next(parents for sha, parents, _ in scan if sha == first))
         to_tip = n == max(set(runs.values()), key=order.index)
-    exclude = [sha for sha, _, _ in scan if runs.get(sha) in before] + \
-        list(next(parents for sha, parents, _ in scan if sha == start))
+    exclude = [sha for sha, _, _ in scan if runs.get(sha) in before] + bounds
     return git.log(mine + ([tip] if to_tip else []), exclude), mine
 
 
