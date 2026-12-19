@@ -19,6 +19,8 @@ The first version as a tool of its own, built from a baseline that checked one p
   `tests-for`.
 - The plan history in a git repository of the plan's own (`snapshot`, `diff`).
 - Standalone use: `init`, `doctor`, `--version`, and the version and sha256 pin in `plan.toml`.
+- Agent instructions: `agents-md` prints the block for a project's `AGENTS.md` or `CLAUDE.md` (at most 10 lines), and
+  `skill/SKILL.md` is a portable skill with the agents' steps.
 - Safe writes: every write atomic, verified front-matter edits, an idempotent `done`; read commands write nothing.
 
-plan.py sha256: fed9e992c41f143529b5ec6eae613db889e930a99e5ff6e8e90c6b034b5101f2
+plan.py sha256: 6822cf3cc8ef74a3059a30ee8eb5fa37283736f9db73b069b7158ae3a96ffdb3

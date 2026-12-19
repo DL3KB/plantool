@@ -1,8 +1,10 @@
-"""Standalone use (PT-15): the version and the release (--version, CHANGELOG.md), init, doctor, and the examples.
+"""Standalone use (PT-15, PT-16): the version and the release (--version, CHANGELOG.md), init, doctor, the examples,
+and the agent instructions (agents-md and skill/SKILL.md).
 
 init writes a new plan folder that check finds clean; doctor checks Python, git, the plan folder and plan.toml, the
 running plan.py against the version and sha256 plan.toml pins, the project repository and the plan history, one line
-per check, and reports what is missing as its finding (exit 1), never as exit 4."""
+per check, and reports what is missing as its finding (exit 1), never as exit 4. agents-md prints at most 10 lines for
+AGENTS.md or CLAUDE.md and writes nothing; the skill's front matter holds only portable keys."""
 import hashlib
 import json
 import os
@@ -20,6 +22,25 @@ SHA256 = hashlib.sha256(PLAN_PY.read_bytes()).hexdigest()
 INIT_FILES = ['decisions.toml', 'externals.toml', 'plan.toml', 'rules.md', 'stages/order.toml']
 ENTRY = re.compile(r'^## (\S+) \((unreleased|\d{4}-\d\d-\d\d)\)$', re.M)
 EXAMPLES = ROOT / 'examples'
+SKILL = ROOT / 'skill' / 'SKILL.md'
+SKILL_KEYS = ['name', 'description', 'allowed-tools']     # PLAN S6: portable keys only (R2 4)
+YAML_INDICATORS = tuple('-?:,[]{}#&*!|>\'"%@`')          # a YAML plain scalar starts with none of these
+
+
+def skill_front_matter(text):
+    """{key: value} of a SKILL.md front matter: '---' lines around 'key: value' lines, each value a YAML plain scalar
+    on one line, checked to read as YAML reads it (no indicator at its start, no ': ' or ' #' inside, no key twice)."""
+    m = re.match(r'\A---\n(.*?)\n---\n', text, re.S)
+    assert m, 'no front matter between --- lines'
+    out = {}
+    for line in m.group(1).split('\n'):
+        key, sep, value = line.partition(': ')
+        assert sep and re.fullmatch(r'[a-z][a-z-]*', key), line
+        assert key not in out, f'{key} twice'
+        assert value and value == value.strip() and not value.startswith(YAML_INDICATORS), line
+        assert ': ' not in value and ' #' not in value, line
+        out[key] = value
+    return out
 
 
 def doctor_lines(text):
@@ -365,3 +386,152 @@ class Examples(PlanTestCase):
         self.assertEqual(sorted({(f['code'], f['where']) for f in doc['errors'] + doc['warnings']}),
                          [('W-FILE-MISSING', 'art-style.md')])
         self.assertEqual(json.loads(res.out)['data']['counts']['runs'], 1)
+
+
+class AgentInstructions(PlanTestCase):
+    """agents-md: at most 10 lines for AGENTS.md or CLAUDE.md, its commands as an agent in the working folder types
+    them, never a file written. skill/SKILL.md: portable keys only, linked as README shows."""
+
+    def project(self):
+        """A project folder with this plan.py vendored as tools/plan.py and a new plan in plan/: its path."""
+        project = self.tempdir() / 'project'
+        (project / 'tools').mkdir(parents=True)
+        shutil.copyfile(PLAN_PY, project / 'tools' / 'plan.py')
+        self.assertEqual(call_plan(None, 'init', project / 'plan', '--quiet'), (0, '', ''))
+        return project
+
+    def test_agents_md_names_the_projects_copy(self):
+        """The project's copy run in the project's top folder: the block (a golden) names tools/plan.py and no --plan
+        (the lookup finds plan/ next to tools/); at most 10 lines; brief first, then start, tests-for, the commit
+        with the trailer, done and check must pass; the read commands an agent may run; status only through the
+        tool. --json holds the same lines; --plan plan gives the same block; nothing is written."""
+        project = self.project()
+        before = tree_bytes(project)
+        text, as_json, flagged = run_many([['agents-md'], ['agents-md', '--json'], ['--plan', 'plan', 'agents-md']],
+                                          tool=project / 'tools' / 'plan.py', cwd=project)
+        self.assertEqual(tree_bytes(project), before)
+        self.assertEqual((text.code, text.err), (0, ''), text.text)
+        self.assertLessEqual(PLAN.AGENTS_MD_LINES, 10)
+        lines = text.out.splitlines()
+        self.assertLessEqual(len(lines), PLAN.AGENTS_MD_LINES)
+        self.assertGolden('standalone/agents-md.md', text.out)
+        tool = 'python3 -I tools/plan.py'
+        order = [text.out.index(s) for s in (f'`{tool} brief <step>`', f'`{tool} start <step>`',
+                                             f'`{tool} tests-for <changed paths>`', '--trailer "Plan-Step: <step>"',
+                                             f'`{tool} done <step> <sha>`', f'`{tool} check` must pass')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("a step's status only through the tool", text.out)
+        self.assertIn('`plan/rules.md`', text.out)
+        for name in PLAN.AGENT_READS:
+            self.assertIn(f'`{name}`', text.out)
+            self.assertIn(name, PLAN.READ_COMMANDS)
+        doc = envelope(as_json, 'agents-md')
+        self.assertEqual(doc['data'], {'call': tool, 'plan': 'plan', 'trailer': 'Plan-Step', 'lines': lines})
+        self.assertEqual(flagged, text)
+
+    def test_a_path_outside_the_working_folder_is_a_placeholder(self):
+        """This plan.py, outside the project, run in the project: <path to plan.py> and --plan plan, and the warning
+        W-AGENTS-PATH (on stderr; with --json in the envelope); PLAN_DIR set changes nothing (the agents may not have
+        it). From a folder outside the project the plan folder is <plan folder>; a --config file outside the project
+        is <plan.toml>, the plan folder's own plan.toml needs no --config. The plan's [git] trailer is the block's;
+        without rules.md the block does not name it. Always at most 10 lines and exit 0; nothing written."""
+        if (Path(PLAN.DEFAULT_PLAN) / 'plan.toml').exists():
+            self.skipTest('a plan folder next to this repository: the lookup would find it')
+        project = self.project()
+        plan = project / 'plan'
+        toml = plan / 'plan.toml'
+        toml.write_text(toml.read_text(encoding='utf-8') + '\n[git]\ntrailer = "Task-Id"\n', encoding='utf-8')
+        (plan / 'rules.md').unlink()
+        outside = self.tempdir()
+        shutil.copyfile(toml, outside / 'other.toml')
+        before = tree_bytes(project)
+        res = call_plan(plan, 'agents-md', cwd=project)
+        self.assertEqual(res.code, 0, res.text)
+        self.assertEqual(res.err, 'warning: agents-md: <path to plan.py> stands for a path outside the working '
+                                  'folder, which the block cannot name for the agents: run agents-md in the folder the '
+                                  "agents work in, with the project's copy of plan.py, or replace it in the block "
+                                  '(README.md: "Agent instructions")\n')
+        lines = res.out.splitlines()
+        self.assertLessEqual(len(lines), PLAN.AGENTS_MD_LINES)
+        self.assertIn('run its tool as `python3 -I <path to plan.py> --plan plan <command>`', lines[1])
+        self.assertIn('--trailer "Task-Id: <step>"', res.out)
+        self.assertNotIn('Plan-Step', res.out)
+        self.assertNotIn('rules.md', res.out)
+        cases = (
+            (plan, (), project, {}, 'python3 -I <path to plan.py> --plan plan', 'plan', ['<path to plan.py>']),
+            (None, (), project, {'PLAN_DIR': str(plan)}, 'python3 -I <path to plan.py> --plan plan', 'plan',
+             ['<path to plan.py>']),
+            (plan, (), outside, {}, 'python3 -I <path to plan.py> --plan <plan folder>', '<plan folder>',
+             ['<path to plan.py>', '<plan folder>']),
+            (plan, ('--config', outside / 'other.toml'), project, {},
+             'python3 -I <path to plan.py> --plan plan --config <plan.toml>', 'plan',
+             ['<path to plan.py>', '<plan.toml>']),
+            (plan, ('--config', toml), project, {}, 'python3 -I <path to plan.py> --plan plan', 'plan',
+             ['<path to plan.py>']),
+        )
+        for plan_dir, extra, cwd, env, call, folder, used in cases:
+            with self.subTest(cwd=cwd.name, extra=extra, env=env):
+                doc = envelope(call_plan(plan_dir, *extra, 'agents-md', '--json', cwd=cwd, env=env), 'agents-md')
+                data = doc['data']
+                self.assertEqual((data['call'], data['plan'], data['trailer']), (call, folder, 'Task-Id'))
+                self.assertLessEqual(len(data['lines']), PLAN.AGENTS_MD_LINES)
+                self.assertIn(f'`{call} check` must pass', data['lines'][-1])
+                self.assertEqual([(f['code'], f['where']) for f in doc['warnings']], [('W-AGENTS-PATH', '')])
+                self.assertTrue(doc['warnings'][0]['msg'].startswith(f'agents-md: {PLAN.and_list(used)} stand'),
+                                doc['warnings'][0]['msg'])
+        self.assertEqual(tree_bytes(project), before)
+
+    def test_the_skill_holds_only_portable_keys(self):
+        """skill/SKILL.md: a front matter of exactly name, description and allowed-tools (R2 4: the keys allowed
+        outside Claude Code); the name in the Agent Skills form and equal to the links' name in README; the
+        description says when to use it, within 1,024 characters; allowed-tools only runs the tool; the body gives
+        the build agent's steps in order, each command one plan.py has."""
+        text = SKILL.read_text(encoding='utf-8')
+        keys = skill_front_matter(text)
+        self.assertEqual(list(keys), SKILL_KEYS)
+        self.assertRegex(keys['name'], r'^[a-z0-9]+(-[a-z0-9]+)*$')
+        self.assertLessEqual(len(keys['name']), 64)
+        self.assertEqual(keys['name'], 'plan')
+        self.assertTrue(80 <= len(keys['description']) <= 512, len(keys['description']))
+        self.assertIn('Use it when', keys['description'])
+        self.assertEqual(keys['allowed-tools'], 'Bash(python3 -I tools/plan.py:*)')
+        readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+        links = re.findall(r'^ +ln -s \S+ (\.claude|\.agents)/skills/(\S+)$', readme, re.M)
+        self.assertEqual(sorted(links), [('.agents', keys['name']), ('.claude', keys['name'])])
+        body = text[text.index('\n---\n') + 5:]
+        order = [body.index(s) for s in ('`brief <step>` first', '`start <step>`', '`tests-for <changed paths>`',
+                                         '`git commit -m "<subject>" --trailer "Plan-Step: <step>"`',
+                                         '`done <step> <sha>`', '`check` must pass')]
+        self.assertEqual(order, sorted(order))
+        named = re.findall(r'`([a-z][a-z-]*) (?:<|--)', body)
+        self.assertTrue({'brief', 'start', 'tests-for', 'done', 'verify', 'diff'} <= set(named), named)
+        self.assertEqual([n for n in named if n not in PLAN.COMMANDS], [])
+
+    def test_the_links_the_readme_shows_resolve(self):
+        """README's commands replayed in a temporary project: the skill copied next to tools/plan.py and linked as
+        .claude/skills/plan and .agents/skills/plan by relative links, which resolve to it, also after the project
+        folder moved (as in another clone); each link's name is the skill's name."""
+        readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+        shown = re.search(r'^ +cp -R <plantool>/skill (\S+)\n +mkdir -p (.+)\n((?: +ln -s .+\n)+)', readme, re.M)
+        self.assertTrue(shown, 'README shows no commands that link the skill')
+        project = self.tempdir() / 'project'
+        shutil.copytree(SKILL.parent, project / shown.group(1))
+        for folder in shown.group(2).split():
+            (project / folder).mkdir(parents=True)
+        links = []
+        for line in shown.group(3).splitlines():
+            _, _, target, link = line.split()
+            try:
+                os.symlink(target, project / link)
+            except (OSError, NotImplementedError) as e:
+                self.skipTest(f'no symbolic links here: {e}')
+            links.append(link)
+        self.assertEqual(sorted(links), ['.agents/skills/plan', '.claude/skills/plan'])
+        clone = project.rename(project.parent / 'clone')
+        for link in links:
+            path = clone / link
+            self.assertTrue(path.is_symlink())
+            self.assertFalse(os.path.isabs(os.readlink(path)))
+            self.assertEqual(path.resolve(), (clone / shown.group(1)).resolve())
+            self.assertEqual((path / 'SKILL.md').read_bytes(), SKILL.read_bytes())
+            self.assertEqual(skill_front_matter((path / 'SKILL.md').read_text(encoding='utf-8'))['name'], path.name)

@@ -120,6 +120,7 @@ DATA = {
                'checks': [{'name': OneOf(tuple(PLAN.DOCTOR_CHECKS)), 'status': OneOf(tuple(PLAN.DOCTOR_STATUS)),
                            'value': TEXT, 'msg': str}],
                'counts': {'ok': int, 'warning': int, 'problem': int, 'skipped': int}},
+    'agents-md': {'call': str, 'plan': str, 'trailer': str, 'lines': [str]},
 }
 TARGETS = {     # affects: the target's shape by data.type
     'decision': {'id': str, 'value': ANY, 'status': TEXT, 'meaning': TEXT},
@@ -268,11 +269,12 @@ READ_CALLS = {  # every read command, in text and as JSON, on the two richest fi
                     ('tests-for', 'Assets/Scenes/Harbor.unity.meta', 'Assets/Beacon/Fog/Mist.cs', 'Docs/x.md'),
                     ('tests-for', 'Assets/Scenes/Harbor.unity', '--all'),
                     ('deps', 'T-3'), ('affects', 'D4'), ('affects', 'W1'), ('affects', 'OC-1'), ('affects', 'T-1'),
-                    ('graph',), ('graph', '--mermaid')],
+                    ('graph',), ('graph', '--mermaid'), ('agents-md',)],
     'gates': [('check',), ('ready', '--all'), ('brief', 'T-2'), ('brief', 'PACK'), ('brief', 'REV-1'), ('run', '1'),
               ('run', '2'), ('run', '3'), ('who', 'src/lanterns/red.cs'), ('tests-for', 'src/lanterns/red.cs'),
               ('deps', 'PACK'), ('affects', 'Q2'),
-              ('affects', 'model-blue'), ('affects', 'workshop-ready'), ('affects', 'T-3'), ('graph',)],
+              ('affects', 'model-blue'), ('affects', 'workshop-ready'), ('affects', 'T-3'), ('graph',),
+              ('agents-md',)],
 }
 
 

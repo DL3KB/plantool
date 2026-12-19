@@ -15,7 +15,8 @@ repository, the commits of a run and `log` (PT-9); `verify`, the gated `done`, `
 queue with `decisions`, and each step's commit in `run --json` for a run script (PT-12); the plan history in a git
 repository of the plan's own with `snapshot` and `diff` (PT-13); `tests-for`, and `wait` and `resume` with a resume
 note at the top of the brief (PT-14); `init`, `doctor`, the version with its sha256 pin, CHANGELOG.md and the examples
-(PT-15). This file grows with every step.
+(PT-15); `agents-md` and the skill `skill/SKILL.md`, which tell agents how to use the tool (PT-16). This file grows
+with every step.
 
 ## Run it
 
@@ -87,6 +88,8 @@ and nothing is installed.
 6. **A plan history of its own** (optional): set `[history] vcs = "nested-git"` and, under `[project]`, `repo = ".."`
    in `plan.toml`; run `snapshot --init-repo start`; add `plan/` to the project's `.gitignore`. `doctor` checks all
    three (below: the plan history).
+7. **Tell the agents:** put the block that `agents-md` prints into the project's `AGENTS.md` (or `CLAUDE.md`), and
+   copy and link the skill (below: agent instructions).
 
 `examples/unity-like.plan.toml` is a fuller configuration, for a Unity-like project with invented names: step kinds,
 project fields shown in the brief, `.meta` companions, the protected `ProjectSettings/**` and `Packages/**`, and the
@@ -125,6 +128,41 @@ checks, in this order:
 repository among them, is its finding: exit 1 when a check found a problem, else 0 (warnings or not), never 4 for
 what it diagnoses. With `--json` each warning and problem is also a finding of the envelope (`W-DOCTOR-...`,
 `E-DOCTOR-...`).
+
+### Agent instructions
+
+Agents learn the tool from two short texts: a block in the project's `AGENTS.md` or `CLAUDE.md`, which every agent
+reads at the start, and a skill, which an agent loads when its work needs it.
+
+- **The block.** `python3 -I tools/plan.py agents-md` prints at most 10 lines of Markdown, ready to paste: read the
+  brief first, the commands an agent may run, a step's status changes only through the tool, the commit trailer
+  (`[git] trailer`, default `Plan-Step`) and `check` must pass. It never writes a file: paste the block yourself, or
+  append it with `python3 -I tools/plan.py agents-md >> AGENTS.md`. Run it in the folder the agents work in (usually
+  the project's top folder) with the project's copy of `plan.py`: its commands then name that copy and the plan
+  folder relative to that folder, without `--plan` when the tool finds the plan folder from there by itself, and
+  without `--config` when the configuration is the plan folder's `plan.toml`. A path outside that folder cannot be
+  named for the agents: the block then holds a placeholder, `<path to plan.py>`, `<plan folder>` or `<plan.toml>`, to
+  replace by hand, and `agents-md` warns (`W-AGENTS-PATH`: on stderr, with `--json` in the envelope). Exit 0.
+- **`AGENTS.md` or `CLAUDE.md`.** Many agent tools read `AGENTS.md`. Claude Code reads `CLAUDE.md`, and `AGENTS.md`
+  only when the project has no `CLAUDE.md`. So put the block into `AGENTS.md`; a project that has a `CLAUDE.md` adds
+  the line `@AGENTS.md` to it, which imports `AGENTS.md` there (or puts the block into `CLAUDE.md` instead).
+- **The skill.** `skill/SKILL.md` is the longer form: the build agent's steps (brief, start, tests-for, the commit
+  with the trailer, done, check), what a review agent reads, and the exit codes. Its front matter holds three keys,
+  all of the portable kind (outside Claude Code a skill may hold only `name`, `description`, `license`,
+  `compatibility`, `metadata` and `allowed-tools`; any other key is an error there): `name` (`plan`), `description`
+  (what it is for and when to use it) and `allowed-tools` (running the tool: `Bash(python3 -I tools/plan.py:*)`).
+  Copy the folder next to the project's copy of `plan.py`, then link it where the agent tools look for skills:
+  Claude Code in `.claude/skills/`, others (Codex, for one) in `.agents/skills/`. From the project's top folder, with
+  `<plantool>` the folder of this repository:
+
+      cp -R <plantool>/skill tools/skill
+      mkdir -p .claude/skills .agents/skills
+      ln -s ../../tools/skill .claude/skills/plan
+      ln -s ../../tools/skill .agents/skills/plan
+
+  The links are relative, so they hold in every clone; commit them with the folder. A link's name is the skill's
+  name, `plan`. If the project keeps `plan.py` somewhere else than `tools/plan.py`, change the path in
+  `allowed-tools` and in the text. Where links are no option, copy the folder to both places instead.
 
 ## Versions and releases
 
@@ -232,6 +270,7 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `diff [A] [B] [--stat \| --full]`, `diff --run N [--stat \| --full]` | what changed in the plan history (`vcs = "nested-git"`; else exit 2): `diff` the last snapshot against the files now, `diff A` snapshot A against the files now, `diff A B` A against B (a snapshot's sha, `HEAD~2`, ...; the files now as git sees the files the history tracks: take a snapshot to include new files); `--run N`: the run's span from `events.jsonl` (the first `start` event of its steps, else the first `done` event, to the last `done` event; open while there is none), the snapshots taken inside it, and the change from the last snapshot at or before its start (none: the first one inside it) to the first snapshot at or after its end (none, or no end: the last snapshot). Text: the span and the snapshots (`--run`), `from <sha> <time> <label>` and `to ...`, one line per changed step (`T-3  M steps/T-3.md`; steps in plan order), `other files: M done.toml, ...`, a summary line `N steps changed, N other files`; `--full` adds the whole diff (`git diff`, without external diff tools or text conversion). `--stat` is the default. Against the files now, git works on a copy of the plan repository's index (below), so nothing in the plan folder changes. A run whose steps have no event, or with no snapshot before or during it, says so (exit 0). An unknown run, a revision that names no snapshot, a history without a snapshot, or revisions with `--run`: exit 2. Reads only |
 | `init [DIR]` | a new plan folder: DIR, else the `--plan` folder, else `./plan`, created when missing (with its parents), with `plan.toml`, `decisions.toml`, `externals.toml`, `stages/order.toml`, an empty `steps/` and `rules.md` (above: use in a new project), each file written atomically and `plan.toml` last; then a line naming them and a line saying what to do next. A folder that holds anything but `.DS_Store`, or a path that is a file, is refused (exit 3) and nothing is written. No git |
 | `doctor` | the environment and the plan's setup, one line per check, then a summary (above: doctor); exit 1 when a check found a problem, else 0. Reads only |
+| `agents-md` | prints the block for the project's `AGENTS.md` or `CLAUDE.md` (above: agent instructions): at most 10 lines of Markdown that tell an agent to read the brief first, which commands it may run, that a step's status changes only through the tool, the commit trailer (`[git] trailer`) and that `check` must pass. Its commands name this `plan.py` and the plan folder relative to the working folder, with `--plan` and `--config` only when the tool would not find them from there; a path outside the working folder is a placeholder (the warning `W-AGENTS-PATH`, on stderr). Writes nothing; exit 0 |
 
 **Exit codes:** 0 ok (also `ready` with nothing ready); 1 findings (`check` found an error, or with `--strict` any
 finding; `brief` or `affects` met an ambiguous alias; `affects` or `deps` of an unknown id; `doctor` found a
@@ -268,18 +307,18 @@ its findings), a refused or failed command's messages. `brief`, `ready`, `run` a
 layout and only add lines.
 
 **`--json`** on `check`, `ready`, `brief`, `run`, `who`, `tests-for`, `deps`, `affects`, `graph`, `log`, `verify`,
-`times`, `status`, `decisions`, `diff` and `doctor` prints one JSON document
-whenever the command exits 0 or 1:
+`times`, `status`, `decisions`, `diff`, `doctor` and `agents-md` prints one JSON document whenever the command exits 0
+or 1:
 
     {"schema": "plan/1", "command": "ready", "ok": true, "errors": [], "warnings": [], "data": {...}}
 
 The keys come in this order; `ok` is true exactly when the exit code is 0; `errors` and `warnings` hold the command's
 findings as `{"code", "where", "step", "msg"}` (for every command but `check`, `verify` and `doctor` that is the
-configuration's warnings, and the errors that made it exit 1, with `data` null then); a git check's `V-` code may stand in either
-list, since the command sets its severity. On exit 2, 3 or 4 stdout stays empty and stderr says why;
-`start`, `wait`, `resume`, `done`, `snapshot` and `init` have no JSON (exit 2). The text is UTF-8, whatever the locale says (text output too), indented by
-two spaces, with a list of plain values on one line. Values the plan holds as TOML dates become ISO text; `nan` and
-`inf` become text.
+configuration's warnings, `agents-md`'s `W-AGENTS-PATH`, and the errors that made it exit 1, with `data` null then); a
+git check's `V-` code may stand in either list, since the command sets its severity. On exit 2, 3 or 4 stdout stays
+empty and stderr says why; `start`, `wait`, `resume`, `done`, `snapshot` and `init` have no JSON (exit 2). The text is
+UTF-8, whatever the locale says (text output too), indented by two spaces, with a list of plain values on one line.
+Values the plan holds as TOML dates become ISO text; `nan` and `inf` become text.
 
 **The order rule.** Lists of steps keep plan order (the runs in order, by stage order and run number, each run's
 steps as it lists them, then the steps in no run); a field's list keeps the field's order (`depends_on`, `needs`,
@@ -308,6 +347,7 @@ no value; a blocker, note or gate is `{"kind", "id", "reason"}`):
 | `decisions` | `{"open", "decisions": [{"id", "value", "status", "means", "date", "decided_by", "superseded_by", "aliases", "topic", "meaning"}], "queue": [Q]}` with Q = `{"id", "since", "age", "steps", "topic"}`: `open` as given; the register in natural id order (with `--open` the open decisions only), its fields as decisions.toml holds them, `means` what the status means (`in_force`, `open`, `replaced`, `not_ours`; null for a status `[decisions] status` does not name) and `decided_by` who decided (below); the queue oldest first (`since` the date as ISO text, null when it does not read, and then last; `age` whole days from it to today; `steps` the steps it blocks, in plan order) |
 | `diff` | `{"run", "span": {"start", "end"}, "from": S, "to": S, "snapshots": [S], "steps": [ids], "files": [{"path", "change", "step"}], "diff", "note"}` with S = `{"sha", "time", "label"}`: `run` as given (else null), `span` null without `--run` or without events (`end` null while the run has no `done` event), `from` and `to` the snapshots compared (`to` null: the files now; both null when no snapshot covers the run), `snapshots` the ones inside the run's span, `steps` the changed step ids in plan order, `files` every changed path (natural order; `change` git's `A`, `M`, `D`, `T`; `step` the step id of a step file, else null), `diff` the whole diff with `--full` (else null), `note` why there is nothing to compare (else null) |
 | `doctor` | `{"tool": {"version", "sha256", "path"}, "checks": [{"name", "status", "value", "msg"}], "counts": {"ok", "warning", "problem", "skipped"}}`: `tool` the running `plan.py`; `checks` always the ten checks in their order (`status` one of `ok`, `warning`, `problem`, `skipped`; `value` the main fact as text: a version, a path, the pinned value, or null); each warning and problem is also a finding of the envelope (`W-DOCTOR-...` or `E-DOCTOR-...`, its `msg` the check's name and message) |
+| `agents-md` | `{"call", "plan", "trailer", "lines"}`: `call` the command line that runs this `plan.py` on the plan from the working folder (`python3 -I tools/plan.py`, plus `--plan` or `--config` when needed), `plan` the plan folder as the block names it, `trailer` the trailer key, `lines` the block, one line each (what the text prints) |
 | `times` | `{"source", "run", "steps": [{"id", "run", "kind", "status", "hours", "start", "end", "minutes", "source", "includes_waiting", "between_runs", "ratio", "note"}], "runs": [{"id", "start", "end", "minutes", "includes_waiting", "steps"}], "gaps": [{"from", "to", "minutes"}], "kinds": [{"kind", "steps", "median", "low", "high"}], "remaining": {"runs": [R], "total": R}}` with R = `{"id", "steps", "hours", "remaining": {"median", "low", "high"}, "no_reference": [{"kind", "steps", "hours"}], "no_estimate"}`: every section whatever the flags (they choose the text's sections); `source` and `run` as given (else null); the done steps in plan order (`hours` null without an estimate; `minutes`, `start`, `end`, `source` and `ratio` null without a time, `note` saying why, or what a time leaves out; `between_runs` true for a git time that includes the wait between runs); a gap's `minutes` null when it is unknown (by git), negative when the runs overlap; a run's `steps` is how many of its steps have a time; times in ISO 8601 with their offset; minutes whole, ratios and hours rounded to 2 decimals, the same numbers the text shows |
 
 ## The graph
@@ -704,6 +744,7 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | `done` refuses (exit 3, on stderr) | `E-DONE-CONFLICT` (done at another commit), `E-DONE-DROPPED`, `E-DONE-NONE` (`none` for a kind that must close with a commit); and the git checks `V-SHA`, `V-ANCESTOR`, `V-DEPS` |
 | the git checks (`done`, `verify`, `check --git`; the command sets the severity) | `V-SHA`, `V-ANCESTOR`, `V-TRAILER`, `V-DEPS`, `V-SCOPE`, `V-ORPHAN`, `V-LEFTOVER` |
 | `doctor` (a problem is an error, exit 1) | `E-DOCTOR-GIT` and `W-DOCTOR-GIT` (a version it cannot read), `E-DOCTOR-PLAN`, `E-DOCTOR-CONFIG` and `W-DOCTOR-CONFIG` (unknown keys), `E-DOCTOR-FILES`, `E-DOCTOR-VERSION` and `W-DOCTOR-VERSION` (none pinned), `E-DOCTOR-SHA256` and `W-DOCTOR-SHA256` (none pinned), `E-DOCTOR-REPO` and `W-DOCTOR-REPO` (a detached HEAD), `E-DOCTOR-HISTORY` and `W-DOCTOR-HISTORY` (no snapshot yet), `W-DOCTOR-IGNORE` |
+| `agents-md` (exit 0) | `W-AGENTS-PATH` (the block holds a placeholder for a path outside the working folder) |
 
 ## Converting an old single-file plan: convert/notes.py
 
@@ -807,8 +848,10 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   envelope; and a waiting step with its wait table of each shape, read by `brief` and `status` and resumed),
   `test_convert_notes.py`, `test_standalone.py` (`--version` and CHANGELOG.md's top entry, `init` and `check` on the new
   plan, the folder `init` takes and the ones it refuses, `doctor` on new plans: a project repository, the plan
-  history, a changed copy of `plan.py`, the pins, git missing, a plan that does not load; the two examples); the other
-  modules hold the defect tests by area.
+  history, a changed copy of `plan.py`, the pins, git missing, a plan that does not load; the two examples;
+  `agents-md` on a project with a copy of `plan.py`: at most 10 lines, the paths an agent types, the trailer, the
+  placeholders, nothing written; the skill's front matter, three keys, its name, the links); the other modules hold
+  the defect tests by area.
 - `tests/golden/`: expected outputs. `PLAN_UPDATE_GOLDEN=1 python3 -I -m unittest discover -s tests` rewrites them;
   a commit that changes goldens lists them in its message.
 - Known defects of the baseline are tests marked `@unittest.expectedFailure`, each naming the step that fixes it;

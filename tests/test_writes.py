@@ -530,7 +530,8 @@ class ReadCommandsNeverWrite(PlanTestCase):
                  ('status', '--source', 'events'), ('status', '--source', 'events', '--run', '2', '--json'),
                  ('decisions',), ('decisions', '--open', '--json'),
                  ('tests-for', 'Assets/Scenes/Harbor.unity', 'Assets/Beacon/Fog.meta', 'Docs/x.md'),
-                 ('tests-for', 'Assets/Scenes/Harbor.unity', '--json'), ('doctor',), ('doctor', '--json')]
+                 ('tests-for', 'Assets/Scenes/Harbor.unity', '--json'), ('doctor',), ('doctor', '--json'),
+                 ('agents-md',), ('agents-md', '--json')]
         calls += [('brief', p.stem) for p in sorted((plan / 'steps').iterdir())]
         for args in calls:
             with self.subTest(args=args):

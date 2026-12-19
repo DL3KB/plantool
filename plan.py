@@ -43,6 +43,8 @@ Commands (python3 -I plan.py <command> -h for details):
   doctor                                Python, git, the plan folder and plan.toml, this plan.py against the pinned
                                         version and sha256, the project repository and the plan history; exit 1 on a
                                         problem
+  agents-md                             the block for a project's AGENTS.md or CLAUDE.md (at most 10 lines of
+                                        Markdown: how agents run this tool); prints it, writes nothing
   --version                             this plan.py's version
 Output: results on stdout, diagnostics on stderr. --json (before or after the command) gives the read commands' result
 as one JSON document, {"schema": "plan/1", "command", "ok", "errors", "warnings", "data"}; --quiet leaves out
@@ -597,6 +599,16 @@ def locate_plan_dir(flag):
             if not os.path.isdir(given):
                 raise Fatal(EXIT_USAGE, f'{what} {given}: no such folder')
             return given, what
+    found = lookup_plan_dir()
+    if found:
+        return found
+    raise Fatal(EXIT_USAGE, 'no plan folder found: pass --plan DIR, set PLAN_DIR, or work inside a folder that holds '
+                            'a plan.toml')
+
+
+def lookup_plan_dir():
+    """(the plan folder, how it was found) without --plan and PLAN_DIR: the nearest folder upwards from the working
+    directory with a plan.toml, else ../plan next to plan.py when that holds one; None when neither has one."""
     d = os.getcwd()
     while True:
         if os.path.isfile(os.path.join(d, 'plan.toml')):
@@ -607,8 +619,7 @@ def locate_plan_dir(flag):
         d = parent
     if os.path.isfile(os.path.join(DEFAULT_PLAN, 'plan.toml')):
         return DEFAULT_PLAN, '../plan next to the folder that holds plan.py'
-    raise Fatal(EXIT_USAGE, 'no plan folder found: pass --plan DIR, set PLAN_DIR, or work inside a folder that holds '
-                            'a plan.toml')
+    return None
 
 
 def config_path(flag, plan_dir):
@@ -5727,16 +5738,122 @@ def doctor_out(args, checks, why):
     return code
 
 
+# ---------------------------------------------------------------- agent instructions: agents-md
+#
+# agents-md prints the block a project puts into its AGENTS.md or CLAUDE.md: at most AGENTS_MD_LINES lines of
+# Markdown (brief first, the commands an agent may run, status only through the tool, the commit trailer of
+# [git] trailer, check must pass). It never writes a file: the user pastes the block. Its commands name this plan.py
+# and the plan folder as an agent in the working folder types them: paths relative to the working folder, and
+# --plan (or --config) only when the lookup would not find the plan folder (or its plan.toml) from there without
+# them. A path outside the working folder cannot be named for the agents, so a placeholder stands for it
+# (AGENTS_PLACEHOLDERS), with the warning W-AGENTS-PATH (README.md: "Agent instructions"). The skill, skill/SKILL.md
+# next to plan.py in this tool's repository, holds the longer form.
+
+AGENTS_MD_LINES = 10               # the most lines agents-md prints: a small, fixed cost in every agent's context
+AGENTS_PLACEHOLDERS = {'tool': '<path to plan.py>', 'plan': '<plan folder>', 'config': '<plan.toml>'}
+AGENT_READS = ('brief', 'ready', 'run', 'who', 'tests-for', 'deps', 'affects', 'check', 'verify', 'status',
+               'decisions')        # the read commands the block offers an agent
+
+
+def under_cwd(path):
+    """path relative to the working folder, with '/' between its parts, when it lies inside it, else None. Both are
+    compared with their links resolved (on macOS /var is a link to /private/var, and the working folder is given
+    resolved)."""
+    try:
+        rel = os.path.relpath(os.path.realpath(path), os.path.realpath(os.getcwd()))
+    except ValueError:             # another drive (Windows)
+        return None
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+        return None
+    return rel.replace(os.sep, '/')
+
+
+def agents_call(plan, args):
+    """(the command line that runs this plan.py on this plan from the working folder, the plan folder as the block
+    names it, the placeholders used): 'python3 -I <plan.py>', plus '--plan <folder>' when the lookup without --plan
+    and PLAN_DIR finds another folder or none, plus '--config <file>' when the configuration is not the plan folder's
+    plan.toml."""
+    here = os.path.abspath(__file__)
+    used = []
+
+    def shown(path, what, name=''):
+        """path as the block names it: relative to the working folder (name, a file in that folder, kept as it is,
+        so a linked plan.py keeps its own name), else the placeholder of what."""
+        rel = under_cwd(path)
+        if rel is None:
+            used.append(AGENTS_PLACEHOLDERS[what])
+            return AGENTS_PLACEHOLDERS[what]
+        return shlex.quote((name if rel == '.' else f'{rel}/{name}') if name else rel)
+
+    call = f'python3 -I {shown(os.path.dirname(here), "tool", os.path.basename(here))}'
+    folder = shown(plan.root, 'plan')
+    found = lookup_plan_dir()
+    if not (found and same_folder(found[0], plan.root)):
+        call += f' --plan {folder}'
+    config = args.config or os.environ.get('PLAN_CONFIG') or ''
+    if config and not (os.path.isfile(config) and os.path.isfile(os.path.join(plan.root, 'plan.toml')) and
+                       os.path.samefile(config, os.path.join(plan.root, 'plan.toml'))):
+        call += f' --config {shown(config, "config")}'
+    return call, folder, sorted(set(used), key=natural_key)
+
+
+def agents_lines(plan, call, folder):
+    """The block's Markdown lines (at most AGENTS_MD_LINES)."""
+    base = folder if folder.endswith('/') else ('./' if folder == '.' else folder + '/')
+    rules = f', and `{base}{RULES_FILE}` (the plan\'s standing rules)' \
+        if os.path.isfile(os.path.join(plan.root, RULES_FILE)) else ''
+    key = plan.cfg.git['trailer']
+    reads = and_list(f'`{c}`' for c in AGENT_READS)
+    return [
+        '## The plan',
+        f'- The work follows the plan in `{base}`; run its tool as `{call} <command>` (exit 0 ok, 1 findings, '
+        f'2 usage error, 3 refused, 4 environment).',
+        f'- Before any work on a step, read its brief first, `{call} brief <step>`{rules}; then '
+        f'`{call} start <step>`.',
+        f'- You may run {reads} (`--json`: one JSON document), and `start` and `done` for your own step.',
+        '- Change a step\'s status only through the tool, never by editing its file; `wait`, `resume`, `snapshot`, '
+        '`--force` and `verify --record` are the orchestrator\'s.',
+        f'- Change only the files the brief\'s `may_change` lists; `{call} tests-for <changed paths>` names the tests '
+        f'to run.',
+        f'- Commit with the trailer that names the step, `git commit -m "<subject>" --trailer "{key}: <step>"`, then '
+        f'`{call} done <step> <sha>`.',
+        '- If `start` or `done` refuses (exit 3), report what it names; never rewrite a commit to get past it.',
+        f'- `{call} check` must pass (exit 0) before you report a step as finished.',
+    ]
+
+
+def cmd_agents_md(plan, args):
+    """agents-md: the block for AGENTS.md or CLAUDE.md (agents_lines), on stdout; --json: {call, plan, trailer,
+    lines}. A placeholder in it is the warning W-AGENTS-PATH (stderr in text). Writes nothing; exit 0."""
+    call, folder, used = agents_call(plan, args)
+    lines = agents_lines(plan, call, folder)
+    findings = list(plan.cfg.findings)
+    if used:
+        findings.append(warning('W-AGENTS-PATH', '', f'agents-md: {and_list(used)} stand{"s"[:len(used) == 1]} for '
+                                                     f'a path outside the working folder, which the block cannot '
+                                                     f'name for the agents: run agents-md in the folder the agents '
+                                                     f'work in, with the project\'s copy of plan.py, or replace '
+                                                     f'{"them" if len(used) > 1 else "it"} in the block (README.md: '
+                                                     f'"Agent instructions")'))
+    if args.json:
+        return json_out('agents-md', findings, {'call': call, 'plan': folder, 'trailer': plan.cfg.git['trailer'],
+                                                'lines': lines}, EXIT_OK)
+    for f in findings[len(plan.cfg.findings):]:
+        print(f.line(), file=sys.stderr)
+    print('\n'.join(lines))
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------- command line
 
 COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'start': cmd_start, 'done': cmd_done,
             'wait': cmd_wait, 'resume': cmd_resume, 'who': cmd_who, 'tests-for': cmd_tests_for,
             'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph, 'log': cmd_log,
             'verify': cmd_verify, 'times': cmd_times, 'status': cmd_status, 'decisions': cmd_decisions,
-            'snapshot': cmd_snapshot, 'diff': cmd_diff}
+            'snapshot': cmd_snapshot, 'diff': cmd_diff, 'agents-md': cmd_agents_md}
 SETUP_COMMANDS = {'init': cmd_init, 'doctor': cmd_doctor}        # they find (or make) the plan folder themselves
 READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'tests-for', 'affects', 'deps', 'run', 'graph', 'log', 'verify',
-                 'times', 'status', 'decisions', 'diff', 'doctor')                                   # with --json
+                 'times', 'status', 'decisions', 'diff', 'doctor', 'agents-md')                      # with --json
 JSON_HELP = 'print the result as one JSON document (schema plan/1; see README.md)'
 QUIET_HELP = 'leave out summary and confirmation lines (check\'s summary, done\'s and graph --out\'s confirmation)'
 
@@ -5848,6 +5965,7 @@ def parser():
     p.add_argument('dir', nargs='?', metavar='DIR', help='the new plan folder, created when missing; it must be empty '
                                                          '(default: the --plan folder, else ./plan)')
     p = sub.add_parser('doctor', parents=read)
+    p = sub.add_parser('agents-md', parents=read)
     p = sub.add_parser('diff', parents=read)
     p.add_argument('a', nargs='?', metavar='A', help='a snapshot (sha, HEAD~1, ...); default: the last one')
     p.add_argument('b', nargs='?', metavar='B', help='another snapshot; default: the files now')
