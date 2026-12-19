@@ -5,7 +5,7 @@ project can tell which copy it holds: `python3 -I plan.py doctor` compares the r
 sha256 its `plan.toml` pins (README.md: "Versions and releases"). A version marked "(unreleased)" is still being
 built; its release sets the date and the final sha256.
 
-## 1.0.0 (unreleased)
+## 1.0.0 (2026-12-19)
 
 The first version as a tool of its own, built from a baseline that checked one project's plan from inside it:
 - `plan.toml` per project: step id patterns, kinds, project fields, decision statuses, scanned files, the git link
