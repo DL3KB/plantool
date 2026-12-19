@@ -67,7 +67,8 @@
       "commits": 3,
       "scope_checked": 2,
       "scope_not_recorded": 1,
-      "no_step": 0
+      "no_step": 0,
+      "plan_only": 0
     }
   }
 }

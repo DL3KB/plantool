@@ -19,9 +19,11 @@ import tempfile
 from pathlib import Path
 
 import replay
-from plantest import PlanTestCase, link_plan, read_front_matter, requires_git, shared, tree_bytes
+from plantest import (PLAN_PY, PlanTestCase, link_plan, load_module, read_front_matter, requires_git, shared,
+                      tree_bytes)
 from test_output import envelope
 
+PLAN = load_module(PLAN_PY)
 NOW = '2026-03-04T09:05:00+01:00'
 LOG = """# An invented log in the format of tests/local/real-commits.txt.
 @@commit 0000000000000000000000000000000000000000
@@ -208,6 +210,64 @@ class Times(History):
         self.assertIn(f'  run 3    5 open steps, 4.5-8 h estimated: {round(med, 2)} h ({round(low, 2)}-'
                       f'{round(high, 2)} h); no reference: refresh (T-7, 0.5-1 h)\n', text)
 
+    def test_done_entries_carry_kind_and_hours_which_check_validates(self):
+        """README: done.toml: an entry may carry kind and hours, which count for times as a step file's do (the run 3
+        review's COV-1). T-1 moves into the done file with its kind and hours: its ratio and the build reference stay
+        as they were. check validates the two keys and warns about an unknown one."""
+        plan = self.plan_copy()
+        (plan / 'steps' / 'T-1.md').unlink()
+        with open(plan / 'done.toml', 'a', encoding='utf-8') as f:
+            f.write(f'\n[[step]]\nid = "T-1"\ntitle = "The first frame"\nstage = "S1"\nrun = 1\nstatus = "done"\n'
+                    f'commit = "{self.s["1"]}"\nkind = "build"\nhours = [1.0, 2.0]\n')
+        res = self.run_t(plan, 'check')
+        self.assertEqual(res.code, 0, res.text)
+        self.assertIn('0 errors, 0 warnings', res.out)
+        data = self.data(plan)
+        t1 = next(x for x in data['steps'] if x['id'] == 'T-1')
+        self.assertEqual((t1['kind'], t1['hours'], t1['minutes'], t1['ratio']), ('build', [1.0, 2.0], 30, 0.33))
+        self.assertEqual(data['kinds'][0], {'kind': 'build', 'steps': 4, 'median': 0.5, 'low': 0.31, 'high': 0.67})
+        text = (plan / 'done.toml').read_text(encoding='utf-8')
+        (plan / 'done.toml').write_text(text.replace('kind = "build"\nhours = [1.0, 2.0]',
+                                                     'kind = "bild"\nhours = [3.0, 1.0]\nhourz = [1, 2]'),
+                                        encoding='utf-8')
+        res = self.run_t(plan, '--json', 'check')
+        self.assertEqual(res.code, 1, res.text)
+        found = json.loads(res.out)
+        self.assertEqual([(f['code'], f['where'], f['msg']) for f in found['errors']], [
+            ('E-HOURS', 'done.toml', 'T-1: hours = [3, 1]: hours must be [low, high]; low is above high'),
+            ('E-KIND', 'done.toml', "T-1: kind 'bild' not in ['build', 'review', 'docs', 'refresh']")])
+        self.assertEqual([(f['code'], f['msg']) for f in found['warnings']], [('W-FIELD-UNKNOWN',
+                                                                                'T-1: unknown key hourz')])
+        (plan / 'done.toml').write_text(text.replace('kind = "build"\nhours = [1.0, 2.0]',
+                                                     'kind = 7\nhours = "two"'), encoding='utf-8')
+        res = self.run_t(plan, '--json', 'check')
+        self.assertEqual([(f['code'], f['msg']) for f in json.loads(res.out)['errors']], [
+            ('E-FIELD-TYPE', 'T-1: hours = "two" should be list[float]'), ('E-FIELD-TYPE', 'T-1: kind = 7 should '
+                                                                                         'be str')])
+
+    def test_an_unknown_remaining_time_is_null_not_zero(self):
+        """The run 3 review's NUM-1: open steps whose kinds have no reference have an unknown remaining time (null in
+        JSON, "remaining unknown" in status), not 0 h; open steps without any estimate have hours null ("no
+        estimate"); 0 h stays for no open step."""
+        plan = self.plan_copy([(f'steps/{s}.md', f'kind = "{k}"', 'kind = "refresh"')
+                               for s, k in (('T-6', 'build'), ('T-8', 'build'), ('T-9', 'build'), ('REV-3', 'review'))])
+        data = self.data(plan, '--remaining')
+        self.assertEqual([(r['id'], r['hours'], r['remaining']) for r in data['remaining']['runs']],
+                         [(3, [4.5, 8.0], None)])
+        self.assertEqual((data['remaining']['total']['hours'], data['remaining']['total']['remaining']),
+                         ([4.5, 8.0], None))
+        status = envelope(self.run_t(plan, '--json', 'status'), 'status')['data']
+        self.assertEqual(status['remaining']['total']['remaining'], None)
+        self.assertIn('remaining unknown, no reference for', self.run_t(plan, 'status').out)
+        loaded = PLAN.Plan(str(plan), PLAN.load_config(None, str(plan)))
+        none = PLAN.remaining_of(loaded, None, [], {})
+        self.assertEqual((none['hours'], none['remaining']), ([0.0, 0.0], {'median': 0.0, 'low': 0.0, 'high': 0.0}))
+        self.assertEqual(PLAN.remaining_text(none), 'no open step')
+        loaded.steps['T-6']['hours'] = 'none'
+        bare = PLAN.remaining_of(loaded, 3, ['T-6'], {})
+        self.assertEqual((bare['hours'], bare['remaining']), (None, None))
+        self.assertEqual(PLAN.remaining_text(bare), '1 open step; no estimate: T-6')
+
     def test_the_git_source_includes_waiting(self):
         """By git a step's time runs from the commit before. T-3's commit before is REV-1's, the last of run 1, so its
         1320 minutes include the night between the runs: kept, but marked and left out of build's reference, run 2's
@@ -246,7 +306,15 @@ class Times(History):
         self.assertEqual({s: (rows[s]['minutes'], rows[s]['source'], rows[s]['includes_waiting'], rows[s]['note'])
                           for s in ('T-3', 'T-4', 'T-5')}, {
             'T-3': (30, 'events', False, '20 min of waiting left out (wait to resume)'),
-            'T-4': (0, 'events', False, ''), 'T-5': (30, 'events', False, 'the last of 2 rounds of work')})
+            'T-4': (0, 'events', False, 'under a minute: not in the reference'),             # NUM-2: says so
+            'T-5': (30, 'events', False, 'the last of 2 rounds of work')})
+        run2 = next(r for r in envelope(self.run_t(plan, '--json', 'status'), 'status')['data']['runs']
+                    if r['id'] == 2)
+        timed = [x for x in data['steps'] if x['run'] == 2 and x['minutes'] and x['hours'] and not x['between_runs']]
+        self.assertNotIn('T-4', [x['id'] for x in timed])
+        self.assertEqual((run2['actual']['steps'], run2['actual']['estimate']),
+                         (len(timed), round(sum(sum(x['hours']) / 2 for x in timed), 2)),
+                         'status\'s actual time leaves out the 0-minute T-4, as the reference does')
         self.assertEqual(data['kinds'][0], {'kind': 'build', 'steps': 3, 'median': 0.33, 'low': 0.2, 'high': 0.67},
                          'T-1 0.33 and T-2 0.67 by git, T-3 0.2; T-4\'s 0 minutes are no measure')
         self.assertEqual(data['gaps'], [{'from': 1, 'to': 2, 'minutes': -5}])
@@ -316,7 +384,7 @@ class Start(History):
         before = tree_bytes(plan)
         res = self.run_t(plan, 'start', 'T-9')
         self.assertEqual((res.code, res.out), (3, ''), res.text)
-        self.assertEqual(res.err, 'ERROR: steps/T-9.md: T-9 is blocked (dep): dependency T-6 is open\n'
+        self.assertEqual(res.err, 'ERROR: steps/T-9.md: T-9 is blocked (dependency): dependency T-6 is open\n'
                                   'plan.py: start T-9: refused, nothing was written (--force REASON starts it '
                                   'anyway)\n')
         self.assertEqual(tree_bytes(plan), before)
@@ -326,7 +394,7 @@ class Start(History):
         self.assertEqual(read_front_matter(plan / 'steps' / 'T-9.md')['status'], 'in_progress')
         self.assertEqual(self.events(plan)[-2:], [
             {'ts': NOW, 'event': 'force', 'step': 'T-9', 'sha': '', 'by': 'orchestrator',
-             'note': 'the handle needs no frame; E-START-BLOCKED T-9 is blocked (dep): dependency T-6 is open'},
+             'note': 'the handle needs no frame; E-START-BLOCKED T-9 is blocked (dependency): dependency T-6 is open'},
             {'ts': NOW, 'event': 'start', 'step': 'T-9', 'sha': '', 'by': 'orchestrator', 'note': ''}])
 
     def test_a_waiting_dependency_reads_as_a_wait(self):

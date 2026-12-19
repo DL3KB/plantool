@@ -160,9 +160,9 @@ class NewProject(PlanTestCase):
         link; the template holds the [project] lines a newcomer uncomments."""
         res = self.r['init']
         self.assertEqual((res.code, res.err), (0, ''), res.text)
-        self.assertEqual(res.out.splitlines()[1], 'next: write the first step, steps/T-1.md, list it in run 1 of '
-                                                  'stages/order.toml, then run python3 -I tools/plan.py check '
-                                                  '(README.md: "Use in a new project")')
+        self.assertEqual(res.out.splitlines()[1], 'next: write the first step, plan/steps/T-1.md, list it in run 1 '
+                                                  'of plan/stages/order.toml, then run python3 -I tools/plan.py check '
+                                                  '(README.md: "Use in a new project")')      # NEW-14: plan/
         self.assertIn('# [project]\n# repo = ".."  ', self.template)
         self.assertIn('[project]\nrepo = ".."', (self.plan_dir / 'plan.toml').read_text(encoding='utf-8'))
 
@@ -224,7 +224,7 @@ class NewProject(PlanTestCase):
         self.assertEqual((res.code, res.err), (1, ''), res.text)
         self.assertEqual(res.out.splitlines()[-2:], [
             f'ERROR: commit {self.sha2[:7]}: {finding}',
-            'verify --run 1: 2 commits: 2 scope checked, 0 scope not recorded, 0 naming no step; 1 errors, 0 warnings'])
+            'verify --run 1: 2 commits: 2 scope checked, 0 scope not recorded, 0 naming no step; 1 error, 0 warnings'])
         doc = envelope(self.r['verify json'], 'verify')
         self.assertEqual([(f['code'], f['where'], f['step']) for f in doc['errors']],
                          [('V-SCOPE', f'commit {self.sha2[:7]}', 'T-2')])
@@ -258,7 +258,8 @@ class NewProject(PlanTestCase):
         status = self.r['status']
         self.assertEqual((status.code, status.err), (0, ''), status.text)
         self.assertIn('next run 1 (S1): The first run\n  ready: T-3\n', status.out)
-        self.assertIn('remaining: 3 open steps, 1.5-3.5 h estimated: 1.02 h (0.88-1.17 h); no reference: docs (T-5, '
+        self.assertIn('remaining (all runs): 3 open steps, 1.5-3.5 h estimated: 1.02 h (0.88-1.17 h); no reference: '
+                      'docs (T-5, '
                       '0.5-1 h)', status.out)
         doctor = self.r['doctor']
         self.assertEqual((doctor.code, doctor.err), (0, ''), doctor.text)

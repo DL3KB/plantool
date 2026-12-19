@@ -156,7 +156,7 @@ class NestedGit(PlanTestCase):
         self.assertRegex(lines[2], rf'^  from {shas[0]}\w* 2026-03-03T08:00:00\+01:00 before run 2$')
         self.assertRegex(lines[3], rf'^  to   {shas[2]}\w* 2026-03-03T10:00:00\+01:00 after run 2$')
         self.assertEqual(lines[4:], ['T-3          M steps/T-3.md', 'T-5          M steps/T-5.md',
-                                     'other files: M done.toml', '2 steps changed, 1 other files'])
+                                     'other files: M done.toml', '2 steps changed, 1 other file'])
         doc = test_output.envelope(self.plan(plan, '--json', 'diff', '--run', '3'), 'diff')
         data = doc['data']
         self.assertEqual((data['span'], data['steps'], data['diff'], data['note']),

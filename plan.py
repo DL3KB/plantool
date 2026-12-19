@@ -122,7 +122,7 @@ class Finding(NamedTuple):
         return ('ERROR: ' if self.severity == 'error' else 'warning: ') + text
 
     def as_dict(self):
-        """The JSON form (section 5.4 of the build plan): the severity is the list the finding is in."""
+        """The JSON form (README: output, the JSON envelope): the severity is the list the finding is in."""
         return {'code': self.code, 'where': self.where, 'step': self.step, 'msg': self.msg}
 
 
@@ -611,8 +611,10 @@ def locate_plan_dir(flag):
     found = lookup_plan_dir()
     if found:
         return found
+    hint = f' (./{INIT_DIR} holds a plan.toml: pass --plan {INIT_DIR})' if os.path.isfile(
+        os.path.join(INIT_DIR, 'plan.toml')) else f', or make a plan folder with init (python3 -I plan.py init)'
     raise Fatal(EXIT_USAGE, 'no plan folder found: pass --plan DIR, set PLAN_DIR, or work inside a folder that holds '
-                            'a plan.toml')
+                            'a plan.toml' + hint)
 
 
 def lookup_plan_dir():
@@ -890,6 +892,23 @@ CORE_FIELDS = {k: dict({key: default for key, (kind, default) in FIELD_KEYS.item
                for k, v in CORE_FIELDS.items()}
 
 
+def entry_text(e):
+    """A TOML table as a message names it: its keys and values as TOML-like text (id = "two words", title = "x"), the
+    first four keys, not Python's dict form."""
+    if not isinstance(e, dict):
+        return json.dumps(e, ensure_ascii=False, default=str)
+    keys = [k for k in e if not str(k).startswith('_')]
+    parts = [f'{k} = {json.dumps(e[k], ensure_ascii=False, default=str)}' for k in keys[:4]]
+    return ', '.join(parts) + (', ...' if len(keys) > 4 else '') if parts else 'an empty table'
+
+
+def decision_tag(x):
+    """A decision's status and date as brief shows them, "binding, 2026-01-05"; the status alone when it has no date
+    (check: missing date)."""
+    date = x.get('date')
+    return f'{x.get("status")}, {date}' if date not in (None, '') else f'{x.get("status")}'
+
+
 def section_text(texts, n):
     """The text of number n of a numbered-sections file (texts: {number: text}), or None (also for a value that is
     no number or text)."""
@@ -951,14 +970,44 @@ def check_step_fields(plan, sid, e, where):
     kind, status = e.get('kind'), e.get('status')
     if status == 'done' and not e.get('commit'):
         plan.err('E-DONE-NO-COMMIT', where, 'done without a commit', sid)
-    h = e.get('hours')
-    if is_type('list[float]', h) and (len(h) != 2 or h[0] > h[1]):
-        plan.err('E-HOURS', where, 'hours must be [low, high]', sid)
-    elif is_type('list[float]', h) and not (all(math.isfinite(x) for x in h) and h[0] >= 0 and h[1] > 0):
-        plan.err('E-HOURS', where, 'hours must be two finite numbers with 0 <= low <= high and high > 0 (times and '
-                                   'status take these as no estimate)', sid)
+    check_hours(plan, e.get('hours'), where, sid)
     if kind in cfg.steps['need_may_change'] and status == 'open' and not e.get('may_change'):
         plan.warn('W-SCOPE-MISSING', where, f'an open {kind} step without may_change', sid)
+
+
+def check_hours(plan, h, where, sid, label=''):
+    """E-HOURS for hours that are a list of numbers but not [low, high] with 0 <= low <= high and high > 0 (another
+    type is E-FIELD-TYPE); label: the start of the message (a done-file entry's id)."""
+    if not is_type('list[float]', h):
+        return
+    shown = f'{label}hours = [{", ".join(num(x) for x in h)}]'
+    if len(h) != 2:
+        plan.err('E-HOURS', where, f'{shown}: hours must be [low, high], two numbers', sid)
+    elif h[0] > h[1]:
+        plan.err('E-HOURS', where, f'{shown}: hours must be [low, high]; low is above high', sid)
+    elif not (all(math.isfinite(x) for x in h) and h[0] >= 0 and h[1] > 0):
+        plan.err('E-HOURS', where, f'{shown}: hours must be two finite numbers with 0 <= low <= high and high > 0 '
+                                   f'(times and status take these as no estimate)', sid)
+
+
+DONE_KEYS = ('id', 'title', 'stage', 'run', 'status', 'commit', 'summary', 'kind', 'hours')   # README: done.toml
+
+
+def check_done_entry(plan, sid, e, where):
+    """A done-file entry's keys (README: done.toml): kind (one of [steps] kinds) and hours ([low, high], as in a step
+    file) count for times; commit is a string; any key that is neither one of DONE_KEYS nor a step field warns."""
+    cfg = plan.cfg
+    for k in e:
+        if not k.startswith('_') and k not in DONE_KEYS and k not in CORE_FIELDS and k not in cfg.fields:
+            plan.warn('W-FIELD-UNKNOWN', where, f'{sid}: unknown key {k}', sid)
+    for k in ('kind', 'hours', 'commit'):
+        if k in e and not is_type(CORE_FIELDS[k]['type'], e[k]):
+            plan.err('E-FIELD-TYPE', where, f'{sid}: {k} = {json.dumps(e[k], default=str)} should be '
+                                            f'{CORE_FIELDS[k]["type"]}', sid)
+    kind = e.get('kind')
+    if isinstance(kind, str) and cfg.steps['kinds'] and kind not in cfg.steps['kinds']:
+        plan.err('E-KIND', where, f'{sid}: kind {kind!r} not in {cfg.steps["kinds"]}', sid)
+    check_hours(plan, e.get('hours'), where, sid, f'{sid}: ')
 
 
 def in_stages(e, stages):
@@ -1276,7 +1325,8 @@ class Plan:
         the strings stay; None, after the error, for a table without such an id."""
         kind_id = fields['id']
         if not is_type(kind_id, table.get('id')) or table.get('id') == '':
-            self.err('E-STAGE-FIELD', rel, f'a [[{kind}]] without an id ({TYPE_WORDS[kind_id]}): {table}')
+            self.err('E-STAGE-FIELD', rel, f'a [[{kind}]] without an id ({TYPE_WORDS[kind_id]}): '
+                                           f'{entry_text(table)}')
             return None
         out, bad = dict(table), []
         for key, kind_v in fields.items():
@@ -1300,7 +1350,7 @@ class Plan:
         for e in self._tables(d, 'decision', 'decisions.toml', 'E-DECISION-FIELD'):
             i = e.get('id')
             if not isinstance(i, str) or not i:
-                self.err('E-DECISION-ID', 'decisions.toml', f'an entry without id: {e}')
+                self.err('E-DECISION-ID', 'decisions.toml', f'an entry without id: {entry_text(e)}')
                 continue
             if i in self.decisions:
                 self.err('E-DECISION-DUP', 'decisions.toml', f'duplicate id {i}')
@@ -1336,7 +1386,8 @@ class Plan:
         for e in entries:
             i = e.get('id')
             if not isinstance(i, str) or not i or re.search(r'\s', i):
-                self.err('E-EXTERNAL-ID', EXTERNALS_FILE, f'an entry without an id of one word (no spaces): {e}')
+                self.err('E-EXTERNAL-ID', EXTERNALS_FILE, f'an entry without an id of one word (no spaces): '
+                                                          f'{entry_text(e)}')
                 continue
             if i in self.externals:
                 self.err('E-EXTERNAL-DUP', EXTERNALS_FILE, f'duplicate id {i}')
@@ -1353,7 +1404,8 @@ class Plan:
                     self.err('E-DONE-DUP', done_file, f'duplicate id {e["id"]}', e['id'])
                 self.done[e['id']] = e
             elif 'id' in e:
-                self.err('E-DONE-FIELD', done_file, f'an entry whose id is no step id (a string): {e}')
+                self.err('E-DONE-FIELD', done_file, f'an entry whose id is no step id (a string): '
+                                                    f'{entry_text(e)}')
         sd = self.path('stages')
         if os.path.isdir(sd):
             for fn in sorted(os.listdir(sd)):
@@ -1533,9 +1585,10 @@ class Plan:
         return out
 
     def replaced_by_text(self, did):
-        """'D4' for a replaced decision, or 'D4, now D5' when its chain goes on to D5 in force; '?' when unknown."""
+        """'D4' for a replaced decision, or 'D4, now D5' when its chain goes on to D5 in force; '?: superseded_by is
+        missing' when it names none."""
         nxt = self.decisions[did].get('superseded_by')
-        nxt = nxt if isinstance(nxt, str) and nxt else '?'
+        nxt = nxt if isinstance(nxt, str) and nxt else '?: superseded_by is missing'
         chain = self.chain(did)
         end = chain[-1]
         if len(chain) > 2 and end not in chain[:-1] and self.cfg.meaning(self.decisions[end].get('status')) == \
@@ -1611,7 +1664,7 @@ class Plan:
         for r in self.references_in(text):
             if r.did is not None:
                 x = self.decisions[r.did]
-                out += [text[at:r.start], f'{r.did} = {x.get("value")} ({x.get("status")}, {x.get("date")})']
+                out += [text[at:r.start], f'{r.did} = {x.get("value")} ({decision_tag(x)})']
                 at = r.end
         return ''.join(out) + text[at:] if out else text
 
@@ -1897,7 +1950,9 @@ def check_decisions(plan):
         e = plan.decisions[did]
         for f in ('value', 'status', 'meaning', 'date'):
             if not str(e.get(f, '')).strip():
-                plan.err('E-DECISION-FIELD', 'decisions.toml', f'{did}: missing {f}')
+                plan.err('E-DECISION-FIELD', 'decisions.toml', f'{did}: missing {f}' + (
+                    ': write the answer, or for an open decision (status "open") its options, such as "a, b or c"'
+                    if f == 'value' else ''))
         st = e.get('status')
         meaning = cfg.meaning(st)
         if meaning is None:
@@ -2132,9 +2187,11 @@ def cmd_check(plan, args):
             plan.err('E-DONE-TWICE', done_file, f'{sid}: both in {done_file} and steps/', sid)
         if not cfg.step_id_rx.fullmatch(str(sid)):
             plan.err('E-STEP-ID-PATTERN', done_file, f'{sid}: the id matches no [ids] step pattern', sid)
+        check_done_entry(plan, sid, e, done_file)
     # stages and runs
     if not plan.order:
-        plan.warn('W-ORDER-MISSING', 'stages/order.toml', 'no order list')
+        plan.warn('W-ORDER-MISSING', 'stages/order.toml', 'no order = [...] list: list the stage ids in their '
+                                                          'order')
     run_of = {}
     for r in plan.runs_in_order():     # plan order, whatever the order of the [[run]] tables
         rid, where = r.get('id'), f'stages/{r["_file"]}'
@@ -2236,7 +2293,7 @@ def cmd_check(plan, args):
 # than GIT_TIMEOUT seconds, or that fails, stops the command with one line and exit 4. Calls are batched: one `log`
 # for all commits of a range with their trailers, one `diff-tree --stdin` for the changes of many commits, one
 # `cat-file --batch-check` for many revisions. The tool never writes into a project repository; only the plan's own
-# history repository (PT-13) gets commits. A path from git goes into a message as path_text shows it (C-quoted when
+# history repository (nested-git) gets commits. A path from git goes into a message as path_text shows it (C-quoted when
 # it holds a control character or bytes that are not UTF-8), so every message stays on one line.
 
 GIT_TIMEOUT = 30.0                 # seconds for one git call
@@ -2311,6 +2368,20 @@ class Git:
                         GIT_NO_LAZY_FETCH='1')
         self.ambiguous = set()         # abbreviations resolve() found to start more than one commit
         self.leftover_problem = ''     # why the last leftovers() could not tell (git status failed)
+        self.plan_rel = None           # the plan folder relative to top, when it lies inside the work tree (open_repo)
+
+    def is_plan_path(self, p):
+        """True when the repository path p is the plan folder (a gitlink) or lies inside it, when the plan folder lies
+        inside this work tree below its top (plan_rel): the plan's own files, never the product's (README: the plan
+        folder in the project repository)."""
+        r = self.plan_rel
+        return bool(r) and (p == r or p.startswith(r + '/'))
+
+    def plan_only(self, changes):
+        """True when a commit changes something and every path it changes (Change records, both sides of a rename)
+        lies inside the plan folder (is_plan_path)."""
+        return bool(self.plan_rel) and bool(changes) and all(
+            self.is_plan_path(p) for ch in changes for p in (ch.path, ch.old) if p)
 
     def run(self, args, stdin=None, cwd=None, ok=(0,), env=None):
         """git <args> in cwd (default: top) as a CompletedProcess with bytes (env: more variables for this call).
@@ -2571,6 +2642,8 @@ def open_repo(plan, notes=None):
                               f'(commits beyond the clone\'s boundary would look missing); run git fetch --unshallow '
                               f'there')
     g.top, g.git_dir = top, lines[2]
+    rel = os.path.relpath(os.path.realpath(root), os.path.realpath(top)).replace(os.sep, '/')
+    g.plan_rel = None if rel == '.' or rel == '..' or rel.startswith('../') else rel
     head = g.head_ref() if not cfg.project['branch'] else None
     if head and head[0] == 'sha':
         msg = (f'HEAD is detached at {head[1][:7]} in {top}: the integration branch is that commit; set [project] '
@@ -2722,7 +2795,9 @@ def now():
 
 
 def event(kind, step='', sha='', by='', note='', when=None):
-    """One events.jsonl entry, stamped with when (default: now())."""
+    """One events.jsonl entry, stamped with when (default: now()); kind is one of EVENT_TYPES."""
+    if kind not in EVENT_TYPES:
+        raise ValueError(f'event type {kind!r} is not one of {EVENT_TYPES}')
     return {'ts': (when or now()).isoformat(), 'event': kind, 'step': step, 'sha': sha, 'by': by, 'note': note}
 
 
@@ -2864,7 +2939,7 @@ class Checks:
         names, out, seen = and_list(sids), [], set()
         for ch in changes:
             for p in ([ch.old] if ch.kind == 'R' and ch.old else []) + [ch.path]:
-                if p in seen:
+                if p in seen or self.git.is_plan_path(p):          # the plan's own files: never flagged
                     continue
                 seen.add(p)
                 covered = scope_glob(globs, p, cfg.companions) is not None
@@ -2886,7 +2961,7 @@ class Checks:
             'a protected path ([git] protected), changed by a merge that names no step' if any(
                 glob_match(g, p) for g in cfg.git['protected']) else
             'changed by a merge that names no step (a change of its own, against every parent)'))
-            for p in dict.fromkeys(paths)]
+            for p in dict.fromkeys(paths) if not self.git.is_plan_path(p)]
 
     def leftovers(self, sids, found=False):
         """V-LEFTOVER (warnings): the work tree's uncommitted changes (found: Git.leftovers' result, else it runs
@@ -2899,12 +2974,19 @@ class Checks:
             return [warning('V-LEFTOVER', '', f'not checked: {self.git.leftover_problem}')] if sids else []
         for xy, path, old in found:
             for p in [path] + ([old] if old else []):
+                if self.git.is_plan_path(p):
+                    continue
                 hit = next((s for s, gs in globs if scope_glob(gs, p, self.cfg.companions)), None)
                 if hit:
-                    out.append(warning('V-LEFTOVER', '', f'{xy.strip() or xy} {path_text(p)}: uncommitted, under '
-                                                         f'the may_change of {hit}', hit))
+                    state = xy.strip() or xy
+                    out.append(warning('V-LEFTOVER', '', f'{LEFTOVER_WORDS.get(state[:1], state)} {path_text(p)}: '
+                                                         f'uncommitted, under the may_change of {hit}', hit))
                     break
         return out
+
+
+LEFTOVER_WORDS = {'?': 'untracked', 'M': 'modified', 'A': 'added', 'D': 'deleted', 'R': 'renamed', 'C': 'copied',
+                  'T': 'type changed', 'U': 'unmerged'}       # git status --porcelain's first letter, in V-LEFTOVER
 
 
 def dep_findings(plan, sid, sha='', where='', checks=None):
@@ -2951,15 +3033,19 @@ def done_checks(plan, sid, fm, sha):
     old, status, kind = fm.get('commit'), fm.get('status'), fm.get('kind')
     out = []
     if status == 'done' and isinstance(old, str) and old and not same_commit(old, sha):
-        out.append(error('E-DONE-CONFLICT', rel, f'{sid} is done at {old} already; {sha} is another commit', sid))
+        out.append(error('E-DONE-CONFLICT', rel, f'{sid} is done at {old} already; ' + (
+            f'done {sid} none would close it without that commit' if sha == 'none' else f'{sha} is another commit'),
+            sid))
     elif status == 'dropped':
         out.append(error('E-DONE-DROPPED', rel, f'{sid} is dropped', sid))
     if sha == 'none':
         if kind not in plan.cfg.steps['close_without_commit']:
-            kinds = ', '.join(plan.cfg.steps['close_without_commit']) or 'none'
+            kinds = ', '.join(plan.cfg.steps['close_without_commit'])
             what = f'a {kind} step' if isinstance(kind, str) and kind else 'a step without a kind'
-            out.append(error('E-DONE-NONE', rel, f'{sid} is {what}; only these kinds close without a commit '
-                                                 f'([steps] close_without_commit): {kinds}', sid))
+            out.append(error('E-DONE-NONE', rel, f'{sid} is {what}; ' + (
+                f'only these kinds close without a commit ([steps] close_without_commit): {kinds}' if kinds else
+                '[steps] close_without_commit lists no kind, so every step closes with a commit: give its sha'),
+                sid))
         return out + dep_findings(plan, sid, '', rel)
     git = plan.repo()
     resolved = dict.fromkeys([sha] + plan_revs(plan, [sid]))
@@ -3246,7 +3332,7 @@ def brief_text(plan, sid, raw=False):
         if not x:
             say(f'- {d}: UNKNOWN (not in decisions.toml)')
             continue
-        say(f'- {did} = {x.get("value")} ({x.get("status")}, {x.get("date")}): {x.get("meaning")}')
+        say(f'- {did} = {x.get("value")} ({decision_tag(x)}): {x.get("meaning")}')
     for f, spec in cfg.fields.items():
         sec = cfg.section(spec['ref'])
         if sec is None or not e.get(f):
@@ -3573,13 +3659,16 @@ def cmd_log(plan, args):
     if args.json:
         return json_out('log', plan.cfg.findings, {'run': args.run, 'range': args.range, 'commits': [
             commit_json(c, steps, known) for c, steps in rows]}, EXIT_OK)
-    vias = {'trailer': 0, 'recorded': 0, '': 0}
+    bare = [c.sha for c, steps in rows if not steps] if git.plan_rel else []
+    only = {sha for sha, ch in git.changes(bare).items() if git.plan_only(ch)} if bare else set()
+    vias = {'trailer': 0, 'recorded': 0, '': 0, 'plan': 0}
     for c, steps in rows:
-        vias[steps[0][1] if steps else ''] += 1
-        print(commit_line(c, steps, known))
+        vias[steps[0][1] if steps else 'plan' if c.sha in only else ''] += 1
+        print(commit_line(c, steps, known, c.sha in only))
     if not args.quiet:
         print(f'{len(rows)} commit{"" if len(rows) == 1 else "s"}: {vias["trailer"]} with a trailer, '
-              f'{vias["recorded"]} by a recorded commit, {vias[""]} naming no step')
+              f'{vias["recorded"]} by a recorded commit, {vias[""]} naming no step' +
+              (f', {vias["plan"]} plan only' if vias['plan'] else ''))
     return EXIT_OK
 
 
@@ -3597,11 +3686,13 @@ def commit_json(c, steps, known):
             'subject': c.subject, 'steps': [{'id': s, 'via': via, 'known': s in known} for s, via in steps]}
 
 
-def commit_line(c, steps, known):
-    """A commit in log's and verify's text: the short sha, the commit date, its steps (or 'no step'), the subject."""
+def commit_line(c, steps, known, plan_only=False):
+    """A commit in log's and verify's text: the short sha, the commit date, its steps (or 'no step'; 'plan only' for
+    a commit that names no step and changes only the plan's own files), the subject."""
     names = ', '.join(s if s in known else f'{s} (not in the plan)' for s, _ in steps)
     via = steps[0][1] if steps else ''
-    label = names + (' (recorded)' if via == 'recorded' else '') if steps else 'no step'
+    label = names + (' (recorded)' if via == 'recorded' else '') if steps else 'plan only' if plan_only else \
+        'no step'
     return f'{c.sha[:7]}  {c.commit_date[:10]} {c.commit_date[11:16]}  {label}  {c.subject}'
 
 
@@ -3661,7 +3752,7 @@ def cmd_verify(plan, args):
     merges = [(c, any(s in known for s, _ in steps)) for c, steps in rows if len(c.parents) > 1]
     changes = git.changes([c.sha for c in commits], {c.sha: c.parents[0] for c, named in merges if named})
     own = git.own_changes([c.sha for c, named in merges if not named])
-    counts = dict.fromkeys(('commits', 'scope_checked', 'scope_not_recorded', 'no_step'), 0)
+    counts = dict.fromkeys(('commits', 'scope_checked', 'scope_not_recorded', 'no_step', 'plan_only'), 0)
     counts['commits'] = len(rows)
     listed, off_branch = [], set()
     for c, steps in rows:
@@ -3675,6 +3766,9 @@ def cmd_verify(plan, args):
             scope = 'merge' if len(c.parents) > 1 else 'no step'
             if scope == 'merge':       # a merge that names no step: only a change of its own is reported
                 cf += ck.merge_scope(c.sha, own.get(c.sha, []))
+            elif not steps and git.plan_only(changes.get(c.sha, [])):
+                scope = 'plan only'    # the plan's own files only (start, done, a snapshot): no V-ORPHAN
+                counts['plan_only'] += 1
             else:                      # its trailer names only ids the plan does not have: V-TRAILER says so
                 counts['no_step'] += 1
                 if not steps:
@@ -3728,9 +3822,12 @@ def cmd_verify(plan, args):
     findings = [f for _, _, _, cf in listed for f in cf] + late
     errors = sum(f.severity == 'error' for f in findings)
     code = EXIT_FINDINGS if errors else EXIT_OK
+    warns = len(findings) - errors
     summary = (f'{what}: {counts["commits"]} commit{"s" if counts["commits"] != 1 else ""}: '
                f'{counts["scope_checked"]} scope checked, {counts["scope_not_recorded"]} scope not recorded, '
-               f'{counts["no_step"]} naming no step; {errors} errors, {len(findings) - errors} warnings')
+               f'{counts["no_step"]} naming no step' +
+               (f', {counts["plan_only"]} plan only' if counts['plan_only'] else '') +
+               f'; {errors} error{"s"[:errors != 1]}, {warns} warning{"s"[:warns != 1]}')
     if args.record:
         last = sha or (commits[-1].sha if commits else '')
         append_events(plan, [event('verify', args.step or '', last, by, summary)])
@@ -3740,7 +3837,8 @@ def cmd_verify(plan, args):
             'commits': [dict(commit_json(c, steps, known), scope=scope) for c, steps, scope, _ in listed],
             'counts': counts}, code)
     for c, steps, scope, cf in listed:
-        print(commit_line(c, steps, known) + ('  (scope not recorded)' if scope == 'not recorded' else ''))
+        print(commit_line(c, steps, known, scope == 'plan only') +
+              ('  (scope not recorded)' if scope == 'not recorded' else ''))
         for f in cf:
             print(f.line())
     for f in late:
@@ -4096,7 +4194,9 @@ def git_gaps(plan, sids):
     that commit, by author date, in three git calls (one cat-file, two git log --no-walk). No time when the step
     records no commit, the commit is not in the repository or is a root commit, another step records it too, or it is
     older than the commit before it. A step of a run whose commit before names no step of that run (by trailer or
-    recorded commit) is marked between: its time includes the wait between the runs."""
+    recorded commit) is marked between: its time includes the wait between the runs. When the plan folder lies in the
+    project repository, a commit that names no step and changes only the plan's own files is no work: the commit
+    before is the first one before it that is not such a commit (plan_before)."""
     rec = {s: recorded_commit(plan, s) for s in sids}
     out = {s: Timing(None, None, None, 'git', 'it records no commit') for s, c in rec.items() if not c}
     rec = {s: c for s, c in rec.items() if c}
@@ -4108,8 +4208,9 @@ def git_gaps(plan, sids):
     commits = {c.sha: c for c in git.log(shas, walk=False)} if shas else {}
     before = list(dict.fromkeys(c.parents[0] for c in commits.values() if c.parents and c.parents[0] not in commits))
     commits.update((c.sha, c) for c in (git.log(before, walk=False) if before else []))
+    prev = plan_before(plan, git, commits, shas)
     sharing = recorded_steps(plan, shas)
-    parents = recorded_steps(plan, [c.parents[0] for c in commits.values() if c.parents])
+    parents = recorded_steps(plan, [x for x in prev.values() if x])
     run_of = step_runs(plan)
     for s, c in rec.items():
         sha = full.get(c)
@@ -4119,7 +4220,7 @@ def git_gaps(plan, sids):
                 'is ambiguous (it starts more than one commit)' if c in git.ambiguous else 'is not in the repository'))
             continue
         others = [x for x in sharing.get(sha, []) if x != s]
-        parent = commits.get(commit.parents[0]) if commit.parents else None
+        parent = commits.get(prev.get(sha)) if prev.get(sha) else None
         start, end = (parse_time(parent.author_date) if parent else None), parse_time(commit.author_date)
         if others:
             note = f'it shares its commit {sha[:7]} with {and_list(others)}'
@@ -4137,6 +4238,33 @@ def git_gaps(plan, sids):
             continue
         out[s] = Timing(None, None, None, 'git', note)
     return out
+
+
+def plan_before(plan, git, commits, shas, limit=50):
+    """{sha: the sha of the commit before it} for the commits shas (in commits, {sha: Commit}, which this fills with
+    the commits it reads): the first parent, and while that names no step (no trailer, no step records it) and
+    changes only the plan's own files (Git.plan_only: the plan folder lies in the project repository), its first
+    parent in turn, at most limit times; None for a root commit."""
+    prev = {sha: (commits[sha].parents[0] if commits[sha].parents else None) for sha in shas if sha in commits}
+    todo = dict(prev) if git.plan_rel else {}
+    for _ in range(limit):
+        todo = {sha: p for sha, p in todo.items() if p}
+        if not todo:
+            break
+        need = [p for p in dict.fromkeys(todo.values()) if p not in commits]
+        commits.update((c.sha, c) for c in (git.log(need, walk=False) if need else []))
+        bare = [p for p in dict.fromkeys(todo.values()) if p in commits and not commits[p].trailers]
+        named = recorded_steps(plan, bare)
+        bare = [p for p in bare if not named.get(p)]
+        changes = git.changes(bare) if bare else {}
+        skip = {p for p in bare if git.plan_only(changes.get(p, []))}
+        todo = {sha: p for sha, p in todo.items() if p in skip}
+        for sha, p in todo.items():
+            nxt = commits[p].parents[0] if commits[p].parents else None
+            prev[sha] = todo[sha] = nxt
+    need = [p for p in dict.fromkeys(prev.values()) if p and p not in commits]
+    commits.update((c.sha, c) for c in (git.log(need, walk=False) if need else []))
+    return prev
 
 
 def step_timings(plan, sids, source=None):
@@ -4192,12 +4320,15 @@ def times_data(plan, source=None, run=None):
         e, t = plan.entry(s), timing[s]
         est = estimate_of(e)
         ratio = t.minutes / ((est[0] + est[1]) * 30) if est and t.minutes is not None else None
+        note = t.note
+        if ratio is not None and t.minutes == 0:          # no measure: left out of the reference and status's actual
+            note = '; '.join(x for x in (note, 'under a minute: not in the reference') if x)
         rows[s] = {'id': s, 'run': run_of.get(s), 'kind': kind_of(e), 'status': 'done',
                    'hours': list(est) if est else None,
                    'start': t.start.isoformat() if t.start else None, 'end': t.end.isoformat() if t.end else None,
                    'minutes': t.minutes, 'source': t.source if t.minutes is not None else None,
                    'includes_waiting': t.minutes is not None and t.source == 'git',
-                   'between_runs': t.minutes is not None and t.between, 'ratio': ratio, 'note': t.note}
+                   'between_runs': t.minutes is not None and t.between, 'ratio': ratio, 'note': note}
 
     def counts(s):                     # a ratio the reference takes: not between runs, not under a minute
         return rows[s]['ratio'] is not None and not rows[s]['between_runs'] and rows[s]['minutes'] > 0
@@ -4246,8 +4377,9 @@ def times_data(plan, source=None, run=None):
 def remaining_of(plan, n, ids, reference):
     """The remaining time of the open steps ids (of run n, or None for a total): their hours, the sums of median,
     lowest and highest ratio times each midpoint (in hours) over the steps whose kind has a reference, the steps
-    without one by kind, and the steps without an estimate."""
-    hours, med, low, high, unref, no_est = [0.0, 0.0], 0.0, 0.0, 0.0, {}, []
+    without one by kind, and the steps without an estimate. hours is None when open steps have no estimate at all,
+    and remaining None when no open step has an estimate and a reference: unknown, not 0 (0 h: no open step)."""
+    hours, med, low, high, unref, no_est, known = [0.0, 0.0], 0.0, 0.0, 0.0, {}, [], 0
     for s in ids:
         e = plan.entry(s)
         est, kind = estimate_of(e), kind_of(e)
@@ -4258,11 +4390,13 @@ def remaining_of(plan, n, ids, reference):
         k, m, lo, hi = reference.get(kind, (0, None, None, None))
         mid = (est[0] + est[1]) / 2
         if k:
-            med, low, high = med + m * mid, low + lo * mid, high + hi * mid
+            med, low, high, known = med + m * mid, low + lo * mid, high + hi * mid, known + 1
         else:
             unref.setdefault(kind, []).append(s)
-    return {'id': n, 'steps': list(ids), 'hours': [rounded(hours[0]), rounded(hours[1])],
-            'remaining': {'median': rounded(med), 'low': rounded(low), 'high': rounded(high)},
+    unknown = bool(ids) and not known
+    return {'id': n, 'steps': list(ids),
+            'hours': None if ids and len(no_est) == len(ids) else [rounded(hours[0]), rounded(hours[1])],
+            'remaining': None if unknown else {'median': rounded(med), 'low': rounded(low), 'high': rounded(high)},
             'no_reference': [{'kind': k, 'steps': unref[k], 'hours': [
                 rounded(sum(estimate_of(plan.entry(s))[0] for s in unref[k])),
                 rounded(sum(estimate_of(plan.entry(s))[1] for s in unref[k]))]} for k in kind_order(plan, unref)],
@@ -4285,7 +4419,7 @@ def remaining_text(r):
     n = len(r['steps'])
     if not n:
         return 'no open step'
-    line = f'{n} open step{"" if n == 1 else "s"}, {hours_text(r["hours"])} estimated'
+    line = f'{n} open step{"" if n == 1 else "s"}' + (f', {hours_text(r["hours"])} estimated' if r['hours'] else '')
     rem = r['remaining']
     if n - len(r['no_estimate']) - sum(len(x['steps']) for x in r['no_reference']):
         line += f': {num(rem["median"])} h ({num(rem["low"])}-{num(rem["high"])} h)'
@@ -4589,8 +4723,8 @@ def status_data(plan, source=None, run=None):
             st = plan.status(s)
             counts[st if st in counts else 'other'] += 1
         ests = [e for e in (estimate_of(plan.entry(s)) for s in ids) if e]
-        timed = [rows[s] for s in ids if s in rows and rows[s]['minutes'] is not None and rows[s]['hours'] and
-                 not rows[s]['between_runs']]
+        timed = [rows[s] for s in ids if s in rows and rows[s]['minutes'] and rows[s]['hours'] and
+                 not rows[s]['between_runs']]     # as the reference: no time under a minute
         actual = None
         if timed:
             minutes, mid = sum(x['minutes'] for x in timed), sum(sum(x['hours']) / 2 for x in timed)
@@ -4699,7 +4833,7 @@ def cmd_status(plan, args):
         out.append(f'last recorded verify: {when}  {v["note"]}' + (f' (by {v["by"]})' if v['by'] else ''))
     else:
         out.append('last recorded verify: none')
-    out.append(f'remaining: {remaining_text(data["remaining"]["total"])}')
+    out.append(f'remaining (all runs): {remaining_text(data["remaining"]["total"])}')
     print('\n'.join(out))
     return EXIT_OK
 
@@ -5039,7 +5173,8 @@ def start_refusals(plan, sid, status, rel):
         on = f' (on {w["on"]})' if status == 'waits' and isinstance(w, dict) and w.get('on') else ''
         what = 'waits' if status == 'waits' else f'is {status}'
         return [error('E-START-STATUS', rel, f'{sid} {what}{on}; only an open step starts', sid)]
-    return [error('E-START-BLOCKED', rel, f'{sid} is blocked ({b.kind}): {b.reason}', sid) for b in plan.blockers(sid)]
+    return [error('E-START-BLOCKED', rel, f'{sid} is blocked ({"dependency" if b.kind == "dep" else b.kind}): '
+                                          f'{b.reason}', sid) for b in plan.blockers(sid)]
 
 
 def cmd_start(plan, args):
@@ -5569,7 +5704,8 @@ def cmd_diff(plan, args):
     if others:
         print('other files: ' + ', '.join(f'{f["change"]} {f["path"]}' for f in others))
     if not args.quiet:
-        print(f'{len(step_ids)} steps changed, {len(others)} other files')
+        print(f'{len(step_ids)} step{"s"[:len(step_ids) != 1]} changed, {len(others)} other '
+              f'file{"s"[:len(others) != 1]}')
     if full:
         print(full, end='' if full.endswith('\n') else '\n')
     return EXIT_OK
@@ -5585,6 +5721,7 @@ def cmd_diff(plan, args):
 # nothing; what it finds missing (git, a repository) is its finding (exit 1), never exit 4.
 
 GIT_MIN = (2, 22)                  # the oldest git the git link works with (%(trailers:key=...,valueonly,separator))
+GIT_TRAILER_OPTION = (2, 32)       # git commit --trailer, which agents-md and SKILL.md tell agents to use
 INIT_DIR = 'plan'                  # init's folder when none is given: ./plan
 INIT_EMPTY = ('.DS_Store',)        # files a folder may hold and still count as empty for init (macOS Finder's file)
 SHA256_TEXT = re.compile(r'[0-9a-fA-F]{64}')
@@ -5628,6 +5765,7 @@ def init_files(sha256):
             '# id = "D1"\n'
             '# value = "b"                      # answer letters (a choice, such as "a+c"), or a text\n'
             '# status = "binding"               # binding, open, superseded (then superseded_by) or info\n'
+            '#                                  # an open question: status = "open", value = the options ("a or b")\n'
             '# meaning = "what the answer means for the steps"\n'
             '# date = "2026-01-31"\n'),
         EXTERNALS_FILE: (
@@ -5650,7 +5788,8 @@ def init_files(sha256):
             'answer must carry its binding value.\n'
             '\n'
             '## Before a step\n'
-            '- Read the step\'s brief first (`plan.py brief <step>`), then start it (`plan.py start <step>`).\n'
+            '- Read the step\'s brief first (the plan tool\'s `brief <step>`, as the block agents-md prints\n'
+            '  names it), then start it (`start <step>`).\n'
             '\n'
             '## During a step\n'
             '- Change only the files the step\'s `may_change` names; run the tests its brief lists.\n'
@@ -5722,8 +5861,9 @@ def cmd_init(args):
         where = '' if found and same_folder(found, path) else f' --plan {shlex.quote(given)}'
         print(f'init: a new plan in {given.rstrip(os.sep) or given}{os.sep}: plan.toml (version {VERSION}, its '
               f'sha256 pinned), decisions.toml, {EXTERNALS_FILE}, stages/order.toml, steps/, {RULES_FILE}')
-        print(f'next: write the first step, steps/T-1.md, list it in run 1 of stages/order.toml, then run python3 -I '
-              f'{tool}{where} check (README.md: "Use in a new project")')
+        base = given.rstrip(os.sep) or given
+        print(f'next: write the first step, {base}/steps/T-1.md, list it in run 1 of {base}/stages/order.toml, then '
+              f'run python3 -I {tool}{where} check (README.md: "Use in a new project")')
     return EXIT_OK
 
 
@@ -5764,6 +5904,13 @@ def doctor_git():
         return Check('git', 'problem', m.group(1), f'{m.group(1)} at {g.exe} is older than {need}, which the git '
                                                    f'link needs (its trailer format): install a newer git',
                      'E-DOCTOR-GIT'), True
+    if (int(m.group(2)), int(m.group(3))) < GIT_TRAILER_OPTION:
+        return Check('git', 'warning', m.group(1), f'{m.group(1)} at {g.exe}: the git link works, but git commit '
+                                                   f'--trailer needs {GIT_TRAILER_OPTION[0]}.{GIT_TRAILER_OPTION[1]} '
+                                                   f'or newer: end a step\'s commit message with its trailer as a '
+                                                   f'paragraph of its own ("Plan-Step: <step>", [git] trailer) '
+                                                   f'instead, or install a newer git',
+                     'W-DOCTOR-GIT'), True
     return Check('git', 'ok', m.group(1), f'{m.group(1)} at {g.exe} (plan.py needs {need} or newer)'), True
 
 
@@ -5862,7 +6009,7 @@ def doctor_repos(place):
         out.append(Check('plan folder ignored', 'skipped', None, 'not checked: no project repository'))
         return out
     rel = os.path.relpath(os.path.realpath(place.root), os.path.realpath(g.top)).replace(os.sep, '/')
-    if rel == '.':
+    if rel == '.':                     # a guard: open_repo and repo_is_plan_folder refuse this setup under nested-git
         out.append(Check('plan folder ignored', 'skipped', None, 'not checked: the plan folder is the project '
                                                                  'repository\'s top folder'))
     elif rel == '..' or rel.startswith('../'):
@@ -6024,7 +6171,7 @@ def agents_call(plan, args):
 
 
 def agents_lines(plan, call, folder):
-    """The block's Markdown lines (at most AGENTS_MD_LINES)."""
+    """The block's Markdown lines (at most AGENTS_MD_LINES, which tests/test_standalone.py holds it to)."""
     base = folder if folder.endswith('/') else ('./' if folder == '.' else folder + '/')
     rules = f', and `{base}{RULES_FILE}` (the plan\'s standing rules)' \
         if os.path.isfile(os.path.join(plan.root, RULES_FILE)) else ''
@@ -6043,7 +6190,8 @@ def agents_lines(plan, call, folder):
         f'to run.',
         f'- Commit with the trailer that names the step, `git commit -m "<subject>" --trailer "{key}: <step>"`, then '
         f'`{call} done <step> <sha>`.',
-        '- If `start` or `done` refuses (exit 3), report what it names; never rewrite a commit to get past it.',
+        '- If `start` or `done` refuses (exit 3), report what it names; never rewrite a commit to get past it. If '
+        '`done` prints warnings (exit 0), name them in your report.',
         f'- `{call} check` must pass (exit 0) before you report a step as finished.',
     ]
 
@@ -6081,7 +6229,24 @@ SETUP_COMMANDS = {'init': cmd_init, 'doctor': cmd_doctor}        # they find (or
 READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'tests-for', 'affects', 'deps', 'run', 'graph', 'log', 'verify',
                  'times', 'status', 'decisions', 'diff', 'doctor', 'agents-md')                      # with --json
 JSON_HELP = 'print the result as one JSON document (schema plan/1; see README.md)'
-QUIET_HELP = 'leave out summary and confirmation lines (check\'s summary, done\'s and graph --out\'s confirmation)'
+QUIET_HELP = 'leave out the summary and confirmation lines (README.md: "Output", --quiet, names them per command)'
+
+
+def command_help():
+    """{command: what it does}: the command list of this file's docstring (the main help), each entry's description
+    joined from its lines, for the command's own -h."""
+    out, name = {}, None
+    text = (__doc__ or '').split('Commands (', 1)[-1]
+    for line in text.split('\n')[1:]:
+        if not line.startswith('  '):
+            break
+        m = re.match(r'  (\S+) .*?\s{3,}(\S.*)$', line) if not line.startswith('   ') else None
+        if m:
+            name = m.group(1)
+            out[name] = m.group(2).strip()
+        elif name and line.strip():
+            out[name] += ' ' + line.strip()
+    return out
 
 
 def parser():
@@ -6098,7 +6263,7 @@ def parser():
     as_json.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help=JSON_HELP)
     quiet = argparse.ArgumentParser(add_help=False)
     quiet.add_argument('--quiet', action='store_true', default=argparse.SUPPRESS, help=QUIET_HELP)
-    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub = ap.add_subparsers(dest='cmd', required=True, metavar='<command>')
     read = [as_json, quiet]
     p = sub.add_parser('check', parents=read)
     p.add_argument('--stage', action='append', help='only check the steps of this stage; repeatable')
@@ -6202,6 +6367,9 @@ def parser():
     how = p.add_mutually_exclusive_group()
     how.add_argument('--stat', action='store_true', help='the changed step ids and other files (the default)')
     how.add_argument('--full', action='store_true', help='also the whole diff')
+    for name, text in command_help().items():          # each command's -h says what it does, as the main help does
+        if name in sub.choices:
+            sub.choices[name].description = text
     return ap
 
 
@@ -6253,7 +6421,9 @@ def main(argv=None):
         print(e.msg if e.plain else f'plan.py: {e.msg}', file=sys.stderr)
         return e.code
     except OSError as e:               # a file the command needs cannot be written (or read): the environment
-        print(f'plan.py: {e}', file=sys.stderr)
+        why = e.strerror or str(e)
+        print(f'plan.py: {args.cmd}: {why[:1].lower()}{why[1:]}' + (f': {e.filename}' if e.filename else '') +
+              (f' -> {e.filename2}' if e.filename2 else ''), file=sys.stderr)
         return EXIT_ENV
     except Exception as e:             # a defect of plan.py: one line, and an exit code that is no finding
         print(internal_error(e), file=sys.stderr)

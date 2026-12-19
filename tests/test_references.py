@@ -125,6 +125,22 @@ class References(PlanTestCase):
         self.assertEqual([(code, where) for code, where, _ in added], [('E-REF-REPLACED', f'{script}:3')])
 
 
+class NoDate(PlanTestCase):
+    def test_a_decision_without_a_date_shows_its_status_alone(self):
+        """The run 3 review's NUM-3: a decision without a date (check: missing date) showed as "(binding, None)"."""
+        plan = self.fixture('refs')
+        with open(plan / 'decisions.toml', 'a', encoding='utf-8') as f:
+            f.write('\n[[decision]]\nid = "D5"\nvalue = "a"\nstatus = "binding"\nmeaning = "Without a date."\n')
+        step = plan / 'steps' / 'T-1.md'
+        text = step.read_text(encoding='utf-8')
+        step.write_text(text.replace('decisions = [', 'decisions = ["D5", ', 1) + 'No date: {D5}.\n', encoding='utf-8')
+        res = self.plan(plan, 'brief', 'T-1')
+        self.assertEqual(res.code, 0, res.text)
+        self.assertIn('No date: D5 = a (binding).\n', res.out)
+        self.assertIn('- D5 = a (binding): Without a date.\n', res.out)
+        self.assertNotIn('None', res.out)
+
+
 class Ambiguous(PlanTestCase):
     def test_a_reference_to_an_ambiguous_alias(self):
         """W8 also named by D4: check reports the reference's line (E-DECISION-ALIAS) and brief stops (exit 1)."""

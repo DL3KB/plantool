@@ -52,7 +52,7 @@ class BriefSize(PlanTestCase):
     def test_the_rules_file_counts_by_default_in_utf8_bytes_with_lf_line_ends(self):
         self.write('rules.md', RULES, newline='\r\n')            # 4002 bytes on disk, read as 4000
         step = self.p / 'steps' / 'T-2.md'
-        step.write_text(step.read_text(encoding='utf-8') + 'Größe: ü counts two bytes.\n', encoding='utf-8')
+        step.write_text(step.read_text(encoding='utf-8') + 'café: é counts two bytes.\n', encoding='utf-8')
         text, line, size, warnings, err = self.brief()
         n = len(text.encode('utf-8'))
         self.assertGreater(n, len(text))

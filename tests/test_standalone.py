@@ -11,6 +11,8 @@ import os
 import re
 import shutil
 import tomllib
+import unittest
+import unittest.mock
 from pathlib import Path
 
 from plantest import (PLAN_PY, ROOT, PlanTestCase, call_plan, counts, git, load_module, make_repo, requires_git,
@@ -84,6 +86,21 @@ class Release(PlanTestCase):
 
 
 class Init(PlanTestCase):
+    def test_an_open_question_says_what_its_value_holds(self):
+        """The run 3 review's NEW-12: init's decisions.toml shows how to write an open question, and an empty value
+        says what to write."""
+        root = self.tempdir()
+        self.assertEqual(call_plan(None, 'init', 'p', cwd=root).code, 0)
+        decisions = root / 'p' / 'decisions.toml'
+        self.assertIn('an open question: status = "open", value = the options ("a or b")',
+                      decisions.read_text(encoding='utf-8'))
+        decisions.write_text('[[decision]]\nid = "D1"\nvalue = ""\nstatus = "open"\nmeaning = "Which lamp?"\n'
+                             'date = "2026-01-31"\n', encoding='utf-8')
+        res = call_plan(root / 'p', 'check')
+        self.assertEqual(res.code, 1, res.text)
+        self.assertIn('ERROR: decisions.toml: D1: missing value: write the answer, or for an open decision (status '
+                      '"open") its options, such as "a, b or c"\n', res.out)
+
     def test_init_then_check_is_clean(self):
         """init writes the plan folder (its plan.toml pins this plan.py's version and sha256); check finds 0 errors
         and 0 warnings, also with --strict; ready, run, status and doctor run on it."""
@@ -169,6 +186,40 @@ class Init(PlanTestCase):
 
 
 @requires_git
+class EnvironmentMessages(PlanTestCase):
+    @unittest.skipIf(hasattr(os, 'geteuid') and os.geteuid() == 0, 'root writes into a read-only folder')
+    def test_a_folder_init_cannot_write_and_a_missing_command(self):
+        """The run 3 review's NEW-6: an OSError names the command, the reason and the path, without "[Errno 13]";
+        argparse names the missing command as <command>, not by its dest."""
+        root = self.tempdir()
+        ro = root / 'ro'
+        ro.mkdir()
+        ro.chmod(0o555)
+        self.addCleanup(ro.chmod, 0o755)
+        res = call_plan(None, 'init', ro / 'plan', cwd=root)
+        self.assertEqual(res.code, 4, res.text)
+        self.assertNotIn('[Errno', res.err)
+        self.assertIn(f'plan.py: init: permission denied: {ro / "plan"}', res.err)
+        self.assertEqual(sorted(p.name for p in ro.iterdir()), [])
+        res = call_plan(None, cwd=root)
+        self.assertEqual(res.code, 2, res.text)
+        self.assertIn('the following arguments are required: <command>', res.err)
+        self.assertNotIn('cmd', res.err)
+
+
+    def test_each_command_says_what_it_does(self):
+        """The run 3 review's NEW-7: <command> -h starts with the line the main help gives the command, and --quiet's
+        help names no other command's lines."""
+        helps = PLAN.command_help()
+        names = sorted(PLAN.COMMANDS) + sorted(PLAN.SETUP_COMMANDS)
+        self.assertEqual(sorted(n for n in helps if n in names), sorted(names))
+        for name in ('init', 'doctor', 'agents-md', 'verify'):
+            res = call_plan(None, name, '-h', cwd=self.tempdir())
+            self.assertEqual(res.code, 0, res.text)
+            self.assertIn(' '.join(helps[name].split()[:6]), ' '.join(res.out.split()))
+            self.assertNotIn("check's summary", res.out)
+
+
 class Doctor(PlanTestCase):
     """doctor on new plans: a project repository with the plan folder inside it, the plan history (nested-git), a
     changed copy of plan.py, git missing, a plan that does not load."""
@@ -180,6 +231,43 @@ class Doctor(PlanTestCase):
         res = call_plan(None, 'init', repo / 'plan', '--quiet', cwd=repo)
         self.assertEqual(res, (0, '', ''))
         return repo, repo / 'plan'
+
+    def test_the_git_version(self):
+        """The run 3 review's COV-3 and COV-4: a git older than 2.22 is a problem, one older than 2.32 (no git commit
+        --trailer, which agents are told to use) a warning, an unreadable version a warning; a fake git on PATH."""
+        fake = self.tempdir() / 'fakebin'
+        fake.mkdir()
+        got = {}
+        for version in ('git version 2.20.1', 'git version 2.25.1', 'git version 2.32.0', 'no version here'):
+            exe = fake / 'git'
+            exe.write_text(f'#!/bin/sh\necho "{version}"\n', encoding='utf-8')
+            exe.chmod(0o755)
+            with unittest.mock.patch.dict(os.environ, {'PATH': str(fake)}):
+                check, found = PLAN.doctor_git()
+            got[version] = (check.status, check.code, found)
+            if version == 'git version 2.25.1':
+                self.assertIn('git commit --trailer needs 2.32 or newer', check.msg)
+        self.assertEqual(got, {'git version 2.20.1': ('problem', 'E-DOCTOR-GIT', True),
+                               'git version 2.25.1': ('warning', 'W-DOCTOR-GIT', True),
+                               'git version 2.32.0': ('ok', '', True),
+                               'no version here': ('warning', 'W-DOCTOR-GIT', True)})
+
+    def test_a_nested_history_without_snapshot_and_a_plan_outside_the_project(self):
+        """COV-3: under nested-git, a plan repository without a snapshot is a warning, and a plan folder outside the
+        project repository needs no ignore entry."""
+        root = self.tempdir()
+        make_repo(root / 'project', {'src/app.txt': 'app\n'}, 'The first commit')
+        self.assertEqual(call_plan(None, 'init', root / 'p', '--quiet', cwd=root).code, 0)
+        toml = root / 'p' / 'plan.toml'
+        text = toml.read_text(encoding='utf-8').replace('vcs = "none"', 'vcs = "nested-git"')
+        toml.write_text(text + '\n[project]\nrepo = "../project"\n', encoding='utf-8')
+        git(root / 'p', 'init', '-q')
+        lines, _ = doctor_lines(self.plan(root / 'p', 'doctor').out)
+        self.assertEqual(lines['plan history'][0], 'warning')
+        self.assertIn('holds no snapshot yet: take one (snapshot <label>)', lines['plan history'][1])
+        self.assertEqual(lines['plan folder ignored'][0], 'ok')
+        self.assertIn('nothing to ignore: the plan folder lies outside the project repository', lines['plan folder '
+                                                                                                   'ignored'][1])
 
     def test_a_new_plan_in_a_project_is_clean(self):
         repo, plan = self.project()
@@ -332,7 +420,14 @@ class Doctor(PlanTestCase):
         self.assertEqual(res.code, 1, res.text)
         lines, summary = doctor_lines(res.out)
         self.assertEqual(lines['plan folder'], ('problem', 'no plan folder found: pass --plan DIR, set PLAN_DIR, or '
-                                                           'work inside a folder that holds a plan.toml'))
+                                                           'work inside a folder that holds a plan.toml, or make a '
+                                                           'plan folder with init (python3 -I plan.py init)'))
+        self.assertEqual(call_plan(None, 'init', cwd=root).code, 0)       # NEW-9: ./plan is right there
+        res = call_plan(None, 'check', cwd=root)
+        self.assertEqual(res.code, 2, res.text)
+        self.assertIn('no plan folder found: pass --plan DIR, set PLAN_DIR, or work inside a folder that holds a '
+                      'plan.toml (./plan holds a plan.toml: pass --plan plan)', res.err)
+        shutil.rmtree(root / 'plan')
         self.assertEqual(lines['plan files'], ('skipped', 'not checked: no plan folder'))
         self.assertEqual(summary, 'doctor: 2 ok, 0 warnings, 1 problem, 7 skipped')
         self.assertEqual(call_plan(root / 'nowhere', 'doctor').code, 1)
@@ -421,6 +516,7 @@ class AgentInstructions(PlanTestCase):
                                              f'`{tool} done <step> <sha>`', f'`{tool} check` must pass')]
         self.assertEqual(order, sorted(order))
         self.assertIn("a step's status only through the tool", text.out)
+        self.assertIn('If `done` prints warnings (exit 0), name them in your report.', text.out)    # NEW-10
         self.assertIn('`plan/rules.md`', text.out)
         for name in PLAN.AGENT_READS:
             self.assertIn(f'`{name}`', text.out)
@@ -495,6 +591,8 @@ class AgentInstructions(PlanTestCase):
         self.assertTrue(80 <= len(keys['description']) <= 512, len(keys['description']))
         self.assertIn('Use it when', keys['description'])
         self.assertEqual(keys['allowed-tools'], 'Bash(python3 -I tools/plan.py:*)')
+        self.assertIn('If it prints warnings (exit 0', text)                     # the run 3 review's NEW-10
+        self.assertIn('`[history] vcs = "nested-git"`), `diff --run <n>', text)
         readme = (ROOT / 'README.md').read_text(encoding='utf-8')
         links = re.findall(r'^ +ln -s \S+ (\.claude|\.agents)/skills/(\S+)$', readme, re.M)
         self.assertEqual(sorted(links), [('.agents', keys['name']), ('.claude', keys['name'])])

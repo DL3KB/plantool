@@ -8,4 +8,4 @@ next run 1 (S1): Three lantern models
 open decisions, oldest first:
   Q2  since 2026-02-03 (30 days)  blocks T-3
 last recorded verify: none
-remaining: 5 open steps, 5-10 h estimated; no reference: build (T-2, T-3, T-5, 3-6 h); review (REV-1, 1-2 h); package (PACK, 1-2 h)
+remaining (all runs): 5 open steps, 5-10 h estimated; no reference: build (T-2, T-3, T-5, 3-6 h); review (REV-1, 1-2 h); package (PACK, 1-2 h)

@@ -303,7 +303,7 @@ class Verify(History):
             f'{self.s["1"]}  2026-01-02 10:00  T-1  Lamp: the body and the fog',
             f'{self.s["2"]}  2026-01-02 11:00  T-2  Switch: into src',
             f'ERROR: commit {self.s["2"]}: V-SCOPE old/Switch.cs: outside the may_change of T-2',
-            'verify --run 1: 3 commits: 2 scope checked, 1 scope not recorded, 0 naming no step; 1 errors, 0 warnings'])
+            'verify --run 1: 3 commits: 2 scope checked, 1 scope not recorded, 0 naming no step; 1 error, 0 warnings'])
         bare = self.plan_copy([('plan.toml', 'companions = ["{path}.meta", "{dir}.meta"]', 'companions = []')])
         res = self.run_v(bare, 'verify', '--run', '1')
         self.assertEqual([line for line in res.out.splitlines() if line.startswith('ERROR: ')], [
@@ -352,8 +352,8 @@ class Verify(History):
         res = self.run_v(plan, 'verify', 'T-1')
         self.assertEqual(res.code, 0, res.text)
         self.assertEqual(res.out.splitlines()[1:], [
-            'warning: V-LEFTOVER M src/Lamp.cs: uncommitted, under the may_change of T-1',
-            'verify T-1: 1 commit: 1 scope checked, 0 scope not recorded, 0 naming no step; 0 errors, 1 warnings'])
+            'warning: V-LEFTOVER modified src/Lamp.cs: uncommitted, under the may_change of T-1',
+            'verify T-1: 1 commit: 1 scope checked, 0 scope not recorded, 0 naming no step; 0 errors, 1 warning'])
         self.assertNotIn('LEFTOVER', self.run_v(plan, 'verify', '--range', f'{self.s["0"]}..{self.s["2"]}').out,
                          'a range is history: no leftover check')
 
@@ -362,7 +362,8 @@ class Verify(History):
         data = envelope(self.run_v(plan, '--json', 'verify', '--range', f'{self.s["2"]}..main'), 'verify')['data']
         self.assertEqual([c['sha'] for c in data['commits']], [self.c[k] for k in '3456'])
         self.assertEqual([c['scope'] for c in data['commits']], ['no step', 'no step', 'checked', 'checked'])
-        self.assertEqual(data['counts'], {'commits': 4, 'scope_checked': 2, 'scope_not_recorded': 0, 'no_step': 2})
+        self.assertEqual(data['counts'], {'commits': 4, 'scope_checked': 2, 'scope_not_recorded': 0, 'no_step': 2,
+                                          'plan_only': 0})
         res = self.run_v(plan, 'verify', 'T-2', '--sha', self.s['5'])
         self.assertEqual(res.code, 1, res.text)
         self.assertIn('V-TRAILER is the commit of T-2 but carries no "Plan-Step: T-2" trailer', res.out)
@@ -379,7 +380,7 @@ class Verify(History):
         self.assertEqual(res.code, 1, res.text)
         self.assertEqual(self.events(plan), [{
             'ts': NOW, 'event': 'verify', 'step': '', 'sha': self.c['2'], 'by': 'orchestrator',
-            'note': '--run 1: 3 commits: 2 scope checked, 1 scope not recorded, 0 naming no step; 1 errors, 0 '
+            'note': '--run 1: 3 commits: 2 scope checked, 1 scope not recorded, 0 naming no step; 1 error, 0 '
                     'warnings'}])
         self.assertEqual(set(tree_bytes(plan)) - set(before), {'events.jsonl'})
 
@@ -649,7 +650,7 @@ class RunsAndMerges(PlanTestCase):
             (w['c'], 'V-TRAILER', 'names T-1 T-2, which is not in the plan')]),
             'the clean merge c4 has nothing of its own; cc gets one finding')
         self.assertEqual(three['data']['counts'], {'commits': 5, 'scope_checked': 1, 'scope_not_recorded': 0,
-                                                   'no_step': 3})
+                                                   'no_step': 3, 'plan_only': 0})
 
     def test_done_at_a_merge_checks_what_it_brings_in(self):
         plan = self.fixture_copy()
@@ -732,6 +733,99 @@ class OddRepositories(PlanTestCase):
         res = self.plan(plan, 'done', 'T-1', sha[:7])
         self.assertEqual((res.code, res.out), (0, f'T-1: done at {sha[:7]}\n'), res.text)
         self.assertIn('warning: V-LEFTOVER not checked: git status failed', res.err)
+
+
+
+@requires_git
+class PlanFolderInTheRepository(PlanTestCase):
+    """The run 3 review's decision: when the plan folder lies inside the project repository's work tree and the
+    repository tracks it, the paths inside the plan folder are the plan's own files. V-SCOPE (done and verify) and
+    V-LEFTOVER never flag them, and a commit that changes only them and names no step is no V-ORPHAN: verify and log
+    count it as "plan only". A product file outside may_change is still flagged. The plan (fixture d4: T-1, open,
+    may_change src/**, repo "..") is committed in <repo>/plan."""
+
+    def scenario(self):
+        repo = self.tempdir() / 'repo'
+        make_repo(repo, {'src/lamp.txt': 'lamp\n'}, 'Start')
+        plan = self.fixture('d4', parent=repo, dest_name='plan')
+        env = {'PLAN_TEST_NOW': NOW}
+
+        def git(*a, when=None):
+            dates = {'GIT_AUTHOR_DATE': when, 'GIT_COMMITTER_DATE': when} if when else None
+            return subprocess.run(['git', *a], cwd=repo, env=clean_env(dates), capture_output=True, text=True,
+                                  check=True).stdout.strip()
+        git('add', '--', 'plan')
+        git('commit', '-q', '-m', 'Add the plan', when='2026-01-01T12:10:00+00:00')
+        self.assertEqual(self.plan(plan, 'start', 'T-1', env=env).code, 0)
+        (repo / 'src' / 'lamp.txt').write_text('a round lamp\n', encoding='utf-8')
+        (repo / 'docs').mkdir()
+        (repo / 'docs' / 'notes.md').write_text('notes\n', encoding='utf-8')
+        git('add', '--', 'src/lamp.txt', 'docs/notes.md', 'plan')
+        git('commit', '-q', '-m', 'Lamp body\n\nPlan-Step: T-1', when='2026-01-01T12:40:00+00:00')
+        sha = git('rev-parse', 'HEAD')
+        done = self.plan(plan, 'done', 'T-1', sha[:7], env=env)
+        git('add', '--', 'plan')
+        git('commit', '-q', '-m', 'Record T-1 in the plan', when='2026-01-01T12:41:00+00:00')
+        return repo, plan, sha, done
+
+    def test_plan_files_are_the_plans_own(self):
+        repo, plan, sha, done = self.scenario()
+        self.assertEqual(done.code, 0, done.text)
+        self.assertIn('V-SCOPE docs/notes.md: outside the may_change of T-1', done.err)
+        self.assertNotIn('plan/', done.err, 'done: no V-SCOPE and no V-LEFTOVER for the plan\'s own files')
+        res = self.plan(plan, '--json', 'verify', '--run', '1')
+        data = envelope(res, 'verify')['data']
+        self.assertEqual(res.code, 1, res.text)
+        self.assertEqual([(f['code'], f['msg']) for f in json.loads(res.out)['errors']],
+                         [('V-SCOPE', 'docs/notes.md: outside the may_change of T-1')])
+        self.assertEqual(data['counts'], {'commits': 2, 'scope_checked': 1, 'scope_not_recorded': 0, 'no_step': 0,
+                                          'plan_only': 1})
+        self.assertEqual([c['scope'] for c in data['commits']], ['checked', 'plan only'])
+        text = self.plan(plan, 'verify', '--run', '1').out.splitlines()
+        self.assertTrue(text[-2].endswith('plan only  Record T-1 in the plan'), text)
+        self.assertEqual(text[-1], 'verify --run 1: 2 commits: 1 scope checked, 0 scope not recorded, 0 naming no '
+                                   'step, 1 plan only; 1 error, 0 warnings')
+        log = self.plan(plan, 'log', '--run', '1').out.splitlines()
+        self.assertEqual(log[-1], '2 commits: 1 with a trailer, 0 by a recorded commit, 0 naming no step, 1 plan only')
+        times = envelope(self.plan(plan, '--json', 'times', '--source', 'git'), 'times')['data']['steps']
+        self.assertEqual([(x['id'], x['start'], x['minutes']) for x in times], [
+            ('T-1', '2026-01-01T12:00:00+00:00', 40)], 'git times skip the plan-only commit before T-1\'s commit')
+        # V-LEFTOVER: an uncommitted file under may_change is flagged, a plan file never
+        step = plan / 'steps' / 'T-1.md'
+        step.write_text(step.read_text(encoding='utf-8').replace('may_change = ["src/**"]', 'may_change = ["**"]'),
+                        encoding='utf-8')
+        (repo / 'src' / 'new.txt').write_text('new\n', encoding='utf-8')
+        res = self.plan(plan, 'verify', 'T-1')
+        self.assertIn('warning: V-LEFTOVER untracked src/new.txt: uncommitted, under the may_change of T-1', res.out)
+        self.assertNotIn('V-LEFTOVER modified plan/', res.out)
+        self.assertNotIn('plan/steps', res.out)
+        (repo / 'src' / 'new.txt').unlink()
+        step.write_text(step.read_text(encoding='utf-8').replace('may_change = ["**"]', 'may_change = ["src/**"]'),
+                        encoding='utf-8')
+        # a commit that changes a product file and names no step is still an orphan
+        (repo / 'src' / 'lamp.txt').write_text('a brighter lamp\n', encoding='utf-8')
+        subprocess.run(['git', 'commit', '-q', '-am', 'Brighter'], cwd=repo, env=clean_env(), check=True)
+        res = self.plan(plan, 'verify', '--run', '1')
+        self.assertEqual(res.code, 1, res.text)
+        self.assertIn('V-ORPHAN names no step', res.out)
+        self.assertIn('1 naming no step, 1 plan only; 2 errors, 0 warnings', res.out)
+
+    def test_a_plan_folder_outside_the_work_tree_changes_nothing(self):
+        repo = self.tempdir() / 'repo'
+        make_repo(repo, {'src/lamp.txt': 'lamp\n'}, 'Start')
+        plan = self.fixture('d4', dest_name='plan')
+        V1_git = V1.Git(str(repo))
+        V1_git.plan_rel = None
+        self.assertFalse(V1_git.is_plan_path('plan/steps/T-1.md'))
+        self.assertFalse(V1_git.plan_only([V1.Change('M', 'plan/steps/T-1.md', '')]))
+        V1_git.plan_rel = 'plan'
+        self.assertTrue(V1_git.is_plan_path('plan'))
+        self.assertTrue(V1_git.is_plan_path('plan/steps/T-1.md'))
+        self.assertFalse(V1_git.is_plan_path('planet/x.md'))
+        self.assertTrue(V1_git.plan_only([V1.Change('R', 'plan/b.md', 'plan/a.md')]))
+        self.assertFalse(V1_git.plan_only([V1.Change('R', 'src/b.md', 'plan/a.md')]))
+        self.assertFalse(V1_git.plan_only([]))
+        self.assertTrue(plan.is_dir())
 
 
 if __name__ == '__main__':

@@ -19,11 +19,13 @@ A build agent's steps:
 3. Do the work, changing only the files `may_change` covers; `tests-for <changed paths>` lists the tests to run.
 4. `git commit -m "<subject>" --trailer "Plan-Step: <step>"` (the trailer key is `[git] trailer` in plan.toml).
 5. `done <step> <sha>`: checks the commit first, then records the step. If it refuses (exit 3), report the codes and
-   files it names; never rewrite the commit and never use `--force`.
+   files it names; never rewrite the commit and never use `--force`. If it prints warnings (exit 0, such as a file
+   outside `may_change` or a missing trailer), name them in your report: the orchestrator judges them.
 6. `check` must pass (exit 0) before you report the step as finished.
 
-A review agent reads only: `brief <review step>`, `verify --run <n> --json` (the run's commits against the plan) and
-`diff --run <n> --stat` (what the run changed in the plan).
+A review agent reads only: `brief <review step>`, `verify --run <n> --json` (the run's commits against the plan) and,
+when the plan keeps its history in a git repository of its own (`[history] vcs = "nested-git"`), `diff --run <n>
+--stat` (what the run changed in the plan).
 
 Change a step's status only through the tool, never by editing its file. Every read command (`ready`, `run`, `who`,
 `deps`, `verify`, `status`, ...) takes `--json`: one JSON document, schema `plan/1`. Exit codes: 0 ok, 1 findings,

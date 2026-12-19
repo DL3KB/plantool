@@ -14,4 +14,4 @@ open decisions, oldest first:
   Q1  since 2026-03-01 (4 days)  blocks T-7, T-9, T-11
   Q2  since 2026-03-04 (1 day)  blocks no step
 last recorded verify: 2026-03-03 11:45  --run 2: 2 commits: 2 scope checked, 0 scope not recorded, 0 naming no step; 0 errors, 0 warnings (by orchestrator)
-remaining: 9 open steps, 8-14 h estimated: 5.19 h (4.7-5.69 h); no reference: refresh (T-12, 0.5-1 h)
+remaining (all runs): 9 open steps, 8-14 h estimated: 5.19 h (4.7-5.69 h); no reference: refresh (T-12, 0.5-1 h)

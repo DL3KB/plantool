@@ -49,7 +49,8 @@ STEP = {'id': str, 'title': TEXT, 'stage': TEXT, 'run': Maybe(int), 'kind': TEXT
 BLOCKER = {'kind': OneOf(('dep', 'decision', 'external', 'waits', 'gate')), 'id': str, 'reason': str}
 READINESS = {'blockers': [BLOCKER], 'notes': [BLOCKER], 'gates': [BLOCKER]}
 QUEUE = {'id': str, 'since': TEXT, 'age': Maybe(int), 'steps': [str], 'topic': TEXT}
-REMAINING = {'id': Maybe(int), 'steps': [str], 'hours': [NUM], 'remaining': {'median': NUM, 'low': NUM, 'high': NUM},
+REMAINING = {'id': Maybe(int), 'steps': [str], 'hours': Maybe([NUM]),
+             'remaining': Maybe({'median': NUM, 'low': NUM, 'high': NUM}),
              'no_reference': [{'kind': TEXT, 'steps': [str], 'hours': [NUM]}], 'no_estimate': [str]}
 SNAPSHOT = {'sha': str, 'time': TEXT, 'label': str}
 SIZE = {'bytes': int, 'tokens': int}
@@ -92,8 +93,9 @@ DATA = {
     'verify': {'step': TEXT, 'sha': TEXT, 'run': Maybe(int), 'range': TEXT, 'commits': [
         {'sha': str, 'parents': [str], 'author_date': str, 'commit_date': str, 'subject': str,
          'steps': [{'id': str, 'via': OneOf(('trailer', 'recorded', 'given')), 'known': bool}],
-         'scope': OneOf(('checked', 'not recorded', 'no step', 'merge'))}],
-        'counts': {'commits': int, 'scope_checked': int, 'scope_not_recorded': int, 'no_step': int}},
+         'scope': OneOf(('checked', 'not recorded', 'no step', 'plan only', 'merge'))}],
+        'counts': {'commits': int, 'scope_checked': int, 'scope_not_recorded': int, 'no_step': int,
+                   'plan_only': int}},
     'times': {'source': Maybe(OneOf(('events', 'git'))), 'run': Maybe(int), 'steps': [
         {'id': str, 'run': Maybe(int), 'kind': TEXT, 'status': OneOf(('done',)), 'hours': Maybe([NUM]),
          'start': TEXT, 'end': TEXT, 'minutes': Maybe(int), 'source': Maybe(OneOf(('events', 'git'))),

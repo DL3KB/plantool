@@ -27,5 +27,8 @@ The first version as a tool of its own, built from a baseline that checked one p
 - Agent instructions: `agents-md` prints the block for a project's `AGENTS.md` or `CLAUDE.md` (at most 10 lines), and
   `skill/SKILL.md` is a portable skill with the agents' steps.
 - Safe writes: every write atomic, verified front-matter edits, an idempotent `done`; read commands write nothing.
+- A plan folder that the project repository tracks: its files are the plan's own, so `V-SCOPE` and `V-LEFTOVER`
+  never flag them, and a commit of plan files alone is no `V-ORPHAN` (`verify` and `log` count it as "plan only").
+- `done.toml` entries may carry `kind` and `hours`, which count for `times`; `check` validates them.
 
-plan.py sha256: 638144ec0518eca5b596b9443e2291346d3dbe01833ecb09fdb440714219aed1
+plan.py sha256: 3f555d6d7537ffe71d46a53116d9f8850dbab349eaea2bb3743e70b982159604
