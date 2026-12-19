@@ -1,0 +1,27 @@
+Waits on Q1 (decision, open): the hinge waits for the handle's metal
+
+# Brief for T-9: The hinge  (stage S1, run 3, build, status waits)
+
+Hours: [0.5, 0.5]
+Blocked by: decision Q1 is open (since 2026-03-01)
+
+## Depends on
+- T-5 The third frame: done at 6666666
+
+## Decisions this step relies on (binding values)
+- Q1 = not answered yet (open, 2026-03-01): Asked: brass handles (a) or tin handles (b)? The handle's metal decides the hinge.
+
+## May change
+- src/hinges/**
+
+## Tests
+- none listed
+
+## Stop rules
+- none
+
+## The step
+The hinge.
+
+## Later steps that depend on this one (edit their text directly if your work changes what they need)
+T-10, REV-3

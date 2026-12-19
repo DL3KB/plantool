@@ -15,6 +15,8 @@
       "hours": [2.0, 4.0],
       "commit": null
     },
+    "wait": null,
+    "resumed": null,
     "preamble": "Read rules.md first: the brief and rules.md beat every other note.",
     "fields": {
       "scenes": "Assets/Scenes/Harbor.unity: six gull spawn points on the pier",

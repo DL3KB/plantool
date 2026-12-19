@@ -15,7 +15,12 @@ Commands (python3 -I plan.py <command> -h for details):
   done <step> <sha|none> [--force REASON]   verify the commit, then mark the step done (front matter, change log,
                                         events.jsonl); refused on V-SHA, V-ANCESTOR, V-DEPS; the same sha again: no-op
   verify <step> [--sha S] | --run N | --range A..B [--record]   the git checks; read only unless --record
+  wait <step> --on ID [--note TEXT]     set an open step or one in progress to wait on a decision or external,
+                                        with a resume note that brief prints first (events.jsonl)
+  resume <step>                         set a waiting step back to the status it had (events.jsonl)
   who <path>                            steps whose may_change matches a repository path (git's glob rules)
+  tests-for <path> ... [--all]          the tests of the steps done, in progress or waiting (--all: every step)
+                                        whose may_change covers one of the paths
   affects <id>                          steps that use a decision, an external or a numbered section, or depend on
                                         a step
   deps <step>                           upstream and downstream steps
@@ -170,16 +175,20 @@ def jsonable(v):
     return v
 
 
+JSON_KEY = json.JSONEncoder(ensure_ascii=False).encode                      # json.dumps(k, ensure_ascii=False)
+JSON_VALUE = json.JSONEncoder(ensure_ascii=False, allow_nan=False).encode    # built once: json_dump calls it a lot
+
+
 def json_dump(v, depth=0):
     """v as JSON text, indented by two spaces per level, with a list that holds no table or list on one line
     ("hours": [1.0, 2.0]); keys in their order; UTF-8 text as it is."""
     pad, inner = '  ' * depth, '  ' * (depth + 1)
     if isinstance(v, dict) and v:
-        return '{\n' + ',\n'.join(f'{inner}{json.dumps(k, ensure_ascii=False)}: {json_dump(x, depth + 1)}'
+        return '{\n' + ',\n'.join(f'{inner}{JSON_KEY(k)}: {json_dump(x, depth + 1)}'
                                   for k, x in v.items()) + f'\n{pad}}}'
     if isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
         return '[\n' + ',\n'.join(inner + json_dump(x, depth + 1) for x in v) + f'\n{pad}]'
-    return json.dumps(v, ensure_ascii=False, allow_nan=False)
+    return JSON_VALUE(v)
 
 
 def json_text(command, findings, data, code):
@@ -370,6 +379,8 @@ SCALARS = {'str': (str,), 'bool': (bool,), 'int': (int,), 'float': (int, float),
 
 def is_type(kind, v):
     """True when the TOML value v has the schema type kind ('str', 'list[int]', 'table[str]', ...)."""
+    if kind == 'list[str]':            # the most frequent question: a fast path
+        return isinstance(v, list) and all(isinstance(x, str) for x in v)
     if kind.endswith(']'):
         outer, inner = kind[:-1].split('[', 1)
         if outer == 'list':
@@ -2355,7 +2366,7 @@ def run_commits(plan, git, n, walk=None):
 
 EVENTS_FILE = 'events.jsonl'
 EVENT_KEYS = ('ts', 'event', 'step', 'sha', 'by', 'note')
-EVENT_TYPES = ('start', 'done', 'wait', 'resume', 'force', 'verify')     # all but wait and resume so far
+EVENT_TYPES = ('start', 'done', 'wait', 'resume', 'force', 'verify')
 TEST_NOW = 'PLAN_TEST_NOW'
 WORK_STATUS = ('open', 'in_progress', 'waits')     # a step that is not closed
 
@@ -2726,10 +2737,50 @@ def cmd_ready(plan, args):
     return EXIT_OK
 
 
+def wait_json(plan, sid):
+    """A step's wait while it waits (status waits): {on, kind, status, note}, kind and status those of the decision or
+    external it waits on (null when on names none); else None."""
+    e = plan.steps[sid]
+    if e.get('status') != 'waits':
+        return None
+    on, note = wait_of(e)
+    target = wait_target(plan, on)
+    st = (plan.decisions if target[0] == 'decision' else plan.externals)[target[1]].get('status') if target else None
+    return {'on': on, 'kind': target[0] if target else None, 'status': st if isinstance(st, str) else None,
+            'note': note}
+
+
+def resumed_json(plan, sid):
+    """The resume event that ended a step's last wait, {ts, by, note} (its note keeps the wait's), while the step is
+    open or in progress and, since its last done event, its last wait or resume event is that resume; else None."""
+    if plan.steps[sid].get('status') not in WAIT_FROM:
+        return None
+    last = None
+    for x in plan.events():
+        if x.get('step') == sid and x.get('event') in ('done', 'wait', 'resume'):
+            last = x if x.get('event') != 'done' else None
+    if last is None or last.get('event') != 'resume':
+        return None
+    return {k: last.get(k) if isinstance(last.get(k), str) else None for k in ('ts', 'by', 'note')}
+
+
+def wait_lines(w, r):
+    """The lines brief prints first: a step's wait (wait_json), or the resume that ended its last wait
+    (resumed_json)."""
+    if w:
+        what = f' ({w["kind"]}, {w["status"] or "no status"})' if w['kind'] else \
+            ' (no decision or external of that name)' if w['on'] else ''
+        return ['Waits' + (f' on {w["on"]}' if w['on'] else '') + what + (f': {w["note"]}' if w['note'] else '')]
+    if r:
+        when = clock_text(r['ts']) if parse_time(r['ts']) else r['ts'] or 'at a time not recorded'
+        return [f'Resumed {when} after a wait' + (f' {r["note"]}' if r['note'] else '')]
+    return []
+
+
 def brief_json(plan, sid):
-    """The data of brief --json: the step, its project fields, needs, blockers, notes and gates, its dependencies, its
-    decisions with their binding values, its sections, may_change, tests, stop rules, brief sections, its text and
-    the later steps that depend on it (in plan order)."""
+    """The data of brief --json: the step, its wait or the resume that ended it, its project fields, needs, blockers,
+    notes and gates, its dependencies, its decisions with their binding values, its sections, may_change, tests,
+    stop rules, brief sections, its text and the later steps that depend on it (in plan order)."""
     cfg, e = plan.cfg, plan.steps[sid]
     decisions = []
     for d in as_list(e.get('decisions')):
@@ -2747,6 +2798,7 @@ def brief_json(plan, sid):
                          for n in as_list(e[f])]
     return dict(
         step=dict(step_json(plan, sid), commit=e.get('commit') or None),
+        wait=wait_json(plan, sid), resumed=resumed_json(plan, sid),
         preamble=cfg.brief['preamble'] or None,
         fields={f: e[f] for f in cfg.fields if f in e},
         needs=e.get('needs', []),
@@ -2774,6 +2826,9 @@ def cmd_brief(plan, args):
                       f'brief {args.step}: the step names {and_list(bad)}; fix decisions.toml first')
     if args.json:
         return json_out('brief', cfg.findings, brief_json(plan, args.step), EXIT_OK)
+    first = wait_lines(wait_json(plan, args.step), resumed_json(plan, args.step))     # the resume note comes first
+    if first:
+        print('\n'.join(first) + '\n')
     print(f'# Brief for {args.step}: {e.get("title")}  (stage {e.get("stage")}, run {e.get("run")}, {e.get("kind")}, '
           f'status {e.get("status")})')
     print()
@@ -2868,6 +2923,61 @@ def cmd_who(plan, args):
         print(f'{sid:12} {plan.status(sid):8} run {plan.steps[sid].get("run")}  via {g}')
     if not hits:
         print('no step lists it')
+    return EXIT_OK
+
+
+BUILT = ('done', 'in_progress', 'waits')    # steps whose work exists or is under way: tests-for takes their tests
+
+
+def cmd_tests_for(plan, args):
+    """The tests to run after changing paths: the union of the tests of every step whose may_change covers one of
+    the paths and whose work exists or is under way (done, in progress or waits; --all: any status), with those
+    steps. may_change is read as who reads it (scope_glob), and a companion (a .meta file of [git] companions)
+    counts for the file or folder it goes with, as in the scope check. The open and dropped steps that cover a path
+    are named as left out (their tests mostly do not exist yet); a path that no step covers adds nothing (listed)."""
+    root, paths, left = repo_root(plan), [], []
+    for p in args.paths:
+        p = p[len(root) + 1:] if root and p.startswith(root + '/') else p
+        if p not in paths:
+            paths.append(p)
+    hits = {}                          # step -> [(path, entry, companion template or '')], plan order
+    for sid in plan.ordered_step_ids():
+        e = plan.steps.get(sid)
+        if not e:
+            continue
+        globs = str_list(e, 'may_change')
+        found = [(p,) + m for p in paths for m in [scope_glob(globs, p, plan.cfg.companions)] if m]
+        if found and (args.all or plan.status(sid) in BUILT):
+            hits[sid] = found
+        elif found:
+            left.append((sid, found))
+    tests = {}                         # test -> the steps that list it, plan order
+    for sid in hits:
+        for t in str_list(plan.steps[sid], 'tests'):
+            if sid not in tests.setdefault(t, []):
+                tests[t].append(sid)
+    names = sorted(tests, key=natural_key)
+    covered = {p for found in list(hits.values()) + [f for _, f in left] for p, _, _ in found}
+    unmatched = [p for p in paths if p not in covered]
+    if args.json:
+        return json_out('tests-for', plan.cfg.findings, {
+            'all': args.all, 'paths': paths, 'tests': [{'name': t, 'steps': tests[t]} for t in names],
+            'steps': [dict(step_json(plan, sid), tests=str_list(plan.steps[sid], 'tests'),
+                           covers=[{'path': p, 'via': g, 'companion': c or None} for p, g, c in hits[sid]])
+                      for sid in hits],
+            'left_out': [sid for sid, _ in left], 'unmatched': unmatched}, EXIT_OK)
+    w = max((len(t) for t in names), default=0)
+    out = ['tests:' + ('' if names else ' none')] + [f'  {t:{w}}  {", ".join(tests[t])}' for t in names]
+    out.append('steps:' + ('' if hits else ' none'))
+    for sid, found in hits.items():
+        out.append(f'  {sid:12} {plan.status(sid):8} run {plan.steps[sid].get("run")}  ' + '; '.join(
+            f'{p} via {g}' + (f' (companion {c})' if c else '') for p, g, c in found) +
+            ('' if str_list(plan.steps[sid], 'tests') else '  (no tests)'))
+    if left:
+        out.append(f'left out (open or dropped; --all adds them): {", ".join(sid for sid, _ in left)}')
+    if unmatched:
+        out.append(f'no step lists: {", ".join(unmatched)}')
+    print('\n'.join(out))
     return EXIT_OK
 
 
@@ -4189,13 +4299,27 @@ def toml_top_level(s):
             pairs[key[0]] = (start, end)
 
 
-def edit_front_matter(text, changes, rel):
-    """text (a step file) with the top-level front-matter keys of changes ({key: value}) set to their values, every
-    other byte kept: a key's value is replaced where it stands, whatever its form (a string in any of TOML's four
-    forms, an array over several lines, ...), and a missing key gets a line of its own at the end of the top level
-    (before the first table). The new front matter is parsed again: unless exactly the keys of changes changed, to
-    exactly their values, Fatal (exit 3) and nothing is written. Returns the new text. An added line ends as the
-    file's lines end ('\\r\\n' when the file has one, else '\\n')."""
+def toml_line_span(s, start, end):
+    """The span of s to cut for the top-level key whose value is s[start:end] (toml_top_level): from the start of the
+    key's line (key, '=' and the value's start share a line in TOML) to the end of the value's last line, its comment
+    and its line end; for the last line of s, which has no line end, from the line end before it instead."""
+    head = s.rfind('\n', 0, start) + 1
+    nl = s.find('\n', end)
+    if nl >= 0:
+        return head, nl + 1
+    if head:
+        head -= 2 if s[head - 2:head] == '\r\n' else 1
+    return head, len(s)
+
+
+def edit_front_matter(text, changes, rel, remove=()):
+    """text (a step file) with the top-level front-matter keys of changes ({key: value}) set to their values and the
+    keys of remove taken out, every other byte kept: a key's value is replaced where it stands, whatever its form (a
+    string in any of TOML's four forms, an array over several lines, ...), a missing key gets a line of its own at the
+    end of the top level (before the first table), and a removed key loses its lines (toml_line_span). The new front
+    matter is parsed again: unless exactly the keys of changes changed, to exactly their values, and exactly the keys
+    of remove are gone, Fatal (exit 3) and nothing is written. Returns the new text. An added line ends as the file's
+    lines end ('\\r\\n' when the file has one, else '\\n')."""
     m = FM_RE.match(text)
     if not m:
         raise Fatal(EXIT_REFUSED, f'{rel}: no +++ front matter at the top; nothing was written')
@@ -4209,18 +4333,20 @@ def edit_front_matter(text, changes, rel):
             new = new[:end] + ''.join(a + nl for a in added) + new[end:]
         elif added:
             new += (nl if new and not new.endswith('\n') else '') + nl.join(added)
-        for k in sorted((k for k in changes if k in pairs), key=lambda k: -pairs[k][0]):
-            start, stop = pairs[k]
-            new = new[:start] + toml_value_as(new[start:stop], changes[k]) + new[stop:]
+        edits = [(pairs[k][0], pairs[k][1], toml_value_as(fm[slice(*pairs[k])], changes[k]))
+                 for k in changes if k in pairs]
+        edits += [toml_line_span(fm, *pairs[k]) + ('',) for k in remove if k in pairs]
+        for start, stop, value in sorted(edits, key=lambda x: -x[0]):
+            new = new[:start] + value + new[stop:]
         got = tomllib.loads(new)
     except ValueError as e:            # TOMLDecodeError is a ValueError
         raise Fatal(EXIT_REFUSED, f'{rel}: the front matter cannot be edited safely ({e}); nothing was written') \
             from None
-    want = dict(old, **changes)
+    want = {k: v for k, v in dict(old, **changes).items() if k not in remove}
     diff = sorted(k for k in set(got) | set(want) if got.get(k, MISSING) != want.get(k, MISSING))
     if diff:
         raise Fatal(EXIT_REFUSED, f'{rel}: the edit would change {", ".join(diff)} instead of exactly '
-                                  f'{", ".join(changes)}; nothing was written')
+                                  f'{", ".join(list(changes) + list(remove))}; nothing was written')
     return text[:m.start(1)] + new + text[m.end(1):]
 
 
@@ -4372,6 +4498,112 @@ def cmd_start(plan, args):
     append_events(plan, events + [event('start', sid, '', by, '', when)], logged)
     if not args.quiet:
         print(f'{sid}: in progress' + (f' (forced: {reason})' if refusals else ''))
+    return EXIT_OK
+
+
+# wait and resume. wait <step> --on <decision or external> [--note TEXT] sets status waits and the wait table
+# {on, note, was} (was: the status before, open or in progress) in one verified edit, then a wait event whose note is
+# 'on <id>: <note>'. resume takes the wait table out and sets the status it was (open when the table names none),
+# then a resume event with the same note. brief prints the wait first while the step waits, and the resume event
+# (which keeps the note) while the resumed step's round of work is open, so an agent restarted on it reads the note.
+
+WAIT_FROM = ('open', 'in_progress')    # the statuses a step may wait from, and that resume sets back
+
+
+def wait_target(plan, name):
+    """What a wait's on names: ('decision', its id) for a decision id or alias (a decision first, as status counts
+    it), ('external', the id) for an external, else None (also for an ambiguous alias)."""
+    if not isinstance(name, str) or not name or name in plan.bad_names:
+        return None
+    did = plan.aliases.get(name, name)
+    if did in plan.decisions:
+        return 'decision', did
+    return ('external', name) if name in plan.externals else None
+
+
+def wait_text(on, note):
+    """A wait as its events note it: 'on <id>: <note>' (each part only when given)."""
+    return ': '.join(x for x in (f'on {on}' if on else '', note or '') if x)
+
+
+def front_matter_now(plan, sid):
+    """(rel, path, text, front matter) of a step's file as it is now, every byte of it: what a state change edits."""
+    e = plan.steps[sid]
+    rel, path = f'steps/{e["_file"]}', plan.path('steps', e['_file'])
+    text = read_text(path, rel, raw=True)
+    m = FM_RE.match(text)
+    return rel, path, text, parse_toml(m.group(1), rel, 2) if m else {}
+
+
+def cmd_wait(plan, args):
+    """Set a step that is open or in progress to wait on a decision or an external, with a resume note: status
+    waits and wait = {on, note, was} (a verified edit, one write), then a wait event. The same wait again changes
+    nothing (exit 0). Refused (exit 3, E-WAIT-STATUS, nothing written): a step that waits on something else (resume
+    it first), is done, dropped or of another status. An unknown step, or an --on that names no decision (id or
+    alias) or external, exits 2."""
+    sid = args.step
+    if sid not in plan.steps:
+        raise Fatal(EXIT_USAGE, f'wait {sid}: no step file for {sid}')
+    target = wait_target(plan, args.on)
+    if target is None:
+        why = plan.bad_names[args.on] if args.on in plan.bad_names else \
+            f'no decision (id or alias) or external of that name in decisions.toml or {EXTERNALS_FILE}'
+        raise Fatal(EXIT_USAGE, f'wait {sid} --on {args.on}: {why}')
+    on, note, by = target[1], cli_text(args.note, '--note') or '', cli_text(args.by, '--by') or ''
+    rel, path, text, fm = front_matter_now(plan, sid)
+    status = fm.get('status')
+    if status == 'waits' and wait_of(fm) == (on, note or None):
+        if not args.quiet:
+            print(f'{sid}: waits on {on} already; nothing changed')
+        return EXIT_OK
+    if status not in WAIT_FROM:
+        was = wait_of(fm)[0] if status == 'waits' else None
+        what = f'waits already (on {was})' if was else 'waits already' if status == 'waits' else f'is {status}'
+        f = error('E-WAIT-STATUS', rel, f'{sid} {what}; only an open step or one in progress waits' +
+                  ('; resume it first' if status == 'waits' else ''), sid)
+        print(f.line(), file=sys.stderr)
+        raise Fatal(EXIT_REFUSED, f'wait {sid}: refused, nothing was written')
+    when, logged = now(), events_text(plan)        # both before any write: a bad clock or log stops wait here
+    write_text_atomic(path, edit_front_matter(text, {'status': 'waits',
+                                                     'wait': {'on': on, 'note': note, 'was': status}}, rel))
+    append_events(plan, [event('wait', sid, '', by, wait_text(on, note), when)], logged)
+    if not args.quiet:
+        print(f'{sid}: waits on {on} ({target[0]})')
+    return EXIT_OK
+
+
+def cmd_resume(plan, args):
+    """Resume a step that waits: its wait table out and the status it had before (its was: open or in progress;
+    open when it names none), in one verified edit, then a resume event whose note is the wait's. A step that is
+    open or in progress changes nothing (exit 0); one that is done, dropped or of another status is refused (exit
+    3, E-RESUME-STATUS, nothing written)."""
+    sid = args.step
+    if sid not in plan.steps:
+        raise Fatal(EXIT_USAGE, f'resume {sid}: no step file for {sid}')
+    by = cli_text(args.by, '--by') or ''
+    rel, path, text, fm = front_matter_now(plan, sid)
+    status = fm.get('status')
+    if status in WAIT_FROM:
+        if not args.quiet:
+            print(f'{sid}: does not wait ({status.replace("_", " ")}); nothing changed')
+        return EXIT_OK
+    if status != 'waits':
+        f = error('E-RESUME-STATUS', rel, f'{sid} is {status}; only a step that waits resumes', sid)
+        print(f.line(), file=sys.stderr)
+        raise Fatal(EXIT_REFUSED, f'resume {sid}: refused, nothing was written')
+    w = fm.get('wait')
+    back = w.get('was') if isinstance(w, dict) and w.get('was') in WAIT_FROM else 'open'
+    on, note = wait_of(fm)
+    when, logged = now(), events_text(plan)        # both before any write: a bad clock or log stops resume here
+    write_text_atomic(path, edit_front_matter(text, {'status': back}, rel, remove=('wait',)))
+    append_events(plan, [event('resume', sid, '', by, wait_text(on, note), when)], logged)
+    if not args.quiet:
+        target, still = wait_target(plan, on), ''
+        if target and target[0] == 'decision' and plan.cfg.meaning(plan.decisions[target[1]].get('status')) == 'open':
+            still = f'; decision {target[1]} is still open'
+        elif target and target[0] == 'external' and plan.externals[target[1]].get('status') == 'open':
+            still = f'; external {target[1]} is still open'
+        print(f'{sid}: resumed, {back.replace("_", " ")}{still}')
     return EXIT_OK
 
 
@@ -4721,10 +4953,11 @@ def cmd_diff(plan, args):
 # ---------------------------------------------------------------- command line
 
 COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'start': cmd_start, 'done': cmd_done,
-            'who': cmd_who, 'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph,
-            'log': cmd_log, 'verify': cmd_verify, 'times': cmd_times, 'status': cmd_status,
-            'decisions': cmd_decisions, 'snapshot': cmd_snapshot, 'diff': cmd_diff}
-READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'affects', 'deps', 'run', 'graph', 'log', 'verify',
+            'wait': cmd_wait, 'resume': cmd_resume, 'who': cmd_who, 'tests-for': cmd_tests_for,
+            'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph, 'log': cmd_log,
+            'verify': cmd_verify, 'times': cmd_times, 'status': cmd_status, 'decisions': cmd_decisions,
+            'snapshot': cmd_snapshot, 'diff': cmd_diff}
+READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'tests-for', 'affects', 'deps', 'run', 'graph', 'log', 'verify',
                  'times', 'status', 'decisions', 'diff')                                             # with --json
 JSON_HELP = 'print the result as one JSON document (schema plan/1; see README.md)'
 QUIET_HELP = 'leave out summary and confirmation lines (check\'s summary, done\'s and graph --out\'s confirmation)'
@@ -4769,8 +5002,23 @@ def parser():
                                                      'V-DEPS, done at another commit, dropped, none for its kind), '
                                                      'with this reason in the change-log line and a force event')
     p.add_argument('--by', metavar='WHO', default='', help='who closes the step, for the event (default: empty)')
+    p = sub.add_parser('wait', parents=[quiet])
+    p.add_argument('step')
+    p.add_argument('--on', required=True, metavar='ID', help='the decision (id or alias) or external the step waits '
+                                                             'on')
+    p.add_argument('--note', default='', help='the resume note: brief prints it first, while the step waits and '
+                                              'after it resumes')
+    p.add_argument('--by', metavar='WHO', default='', help='who sets the step to wait, for the event (default: empty)')
+    p = sub.add_parser('resume', parents=[quiet])
+    p.add_argument('step')
+    p.add_argument('--by', metavar='WHO', default='', help='who resumes the step, for the event (default: empty)')
     p = sub.add_parser('who', parents=read)
     p.add_argument('path')
+    p = sub.add_parser('tests-for', parents=read)
+    p.add_argument('paths', nargs='+', metavar='path', help='a changed path, relative to the repository (an absolute '
+                                                            'path under [project] repo works too)')
+    p.add_argument('--all', action='store_true', help='also the tests of the open and dropped steps, whose tests '
+                                                      'mostly do not exist yet')
     p = sub.add_parser('affects', parents=read)
     p.add_argument('id')
     p = sub.add_parser('deps', parents=read)
@@ -4826,6 +5074,18 @@ def parser():
     return ap
 
 
+_PARSER = None
+
+
+def cli_parser():
+    """parser(), built once per process and reused: parsing does not change it, and main() may run many times in one
+    process (the tests call it in process; building the parser costs about a millisecond)."""
+    global _PARSER
+    if _PARSER is None:
+        _PARSER = parser()
+    return _PARSER
+
+
 def internal_error(e):
     """The one line main() prints for an exception no command expects (a defect of plan.py): its type, its message
     and the line of plan.py where it happened."""
@@ -4843,7 +5103,7 @@ def main(argv=None):
         if hasattr(stream, 'reconfigure') and (stream.encoding or '').lower().replace('-', '') != 'utf8':
             stream.reconfigure(encoding='utf-8', errors=stream.errors)
     try:
-        args = parser().parse_args(argv)
+        args = cli_parser().parse_args(argv)
     except SystemExit as e:            # argparse: a usage error (2), or -h (0)
         return e.code if isinstance(e.code, int) else EXIT_OK
     try:

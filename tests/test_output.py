@@ -58,7 +58,10 @@ DATA = {
               'mentions': int, 'suppressions': int},
     'ready': {'steps': [dict(STEP, ready=bool, **READINESS)]},
     'brief': dict(
-        step=dict(STEP, commit=TEXT), preamble=TEXT, fields=Mapping(ANY), needs=[ANY], **READINESS,
+        step=dict(STEP, commit=TEXT),
+        wait=Maybe({'on': TEXT, 'kind': Maybe(OneOf(('decision', 'external'))), 'status': TEXT, 'note': TEXT}),
+        resumed=Maybe({'ts': TEXT, 'by': TEXT, 'note': TEXT}), preamble=TEXT, fields=Mapping(ANY), needs=[ANY],
+        **READINESS,
         depends_on=[{'id': str, 'title': TEXT, 'status': str, 'commit': TEXT}],
         decisions=[{'name': str, 'id': TEXT, 'value': ANY, 'status': TEXT, 'date': TEXT, 'decided_by': TEXT,
                     'meaning': TEXT}],
@@ -68,6 +71,9 @@ DATA = {
     'run': {'run': {'id': int, 'stage': TEXT, 'title': TEXT, 'review': [str], 'look': TEXT},
             'steps': [dict(STEP, commit=TEXT, fields=Mapping(ANY), ready=bool, **READINESS)], 'hours': [NUM]},
     'who': {'path': str, 'steps': [dict(STEP, via=str)]},
+    'tests-for': {'all': bool, 'paths': [str], 'tests': [{'name': str, 'steps': [str]}],
+                  'steps': [dict(STEP, tests=[str], covers=[{'path': str, 'via': str, 'companion': TEXT}])],
+                  'left_out': [str], 'unmatched': [str]},
     'deps': {'step': str, 'upstream': [STEP], 'downstream': [STEP]},
     'affects': {'id': str, 'type': OneOf(('decision', 'external', 'section', 'step')), 'target': ANY,
                 'steps': [STEP]},
@@ -255,10 +261,13 @@ GOLDENS = [     # (fixture, arguments, golden file in tests/golden/<fixture>/)
 READ_CALLS = {  # every read command, in text and as JSON, on the two richest fixtures
     'rich-sample': [('check',), ('ready', '--all'), ('ready', '--run', '2'), ('brief', 'T-3'), ('brief', 'T-4'),
                     ('run', '1'), ('run', '2'), ('who', 'Assets/Scenes/Harbor.unity'), ('who', 'Docs/x.md'),
+                    ('tests-for', 'Assets/Scenes/Harbor.unity.meta', 'Assets/Beacon/Fog/Mist.cs', 'Docs/x.md'),
+                    ('tests-for', 'Assets/Scenes/Harbor.unity', '--all'),
                     ('deps', 'T-3'), ('affects', 'D4'), ('affects', 'W1'), ('affects', 'OC-1'), ('affects', 'T-1'),
                     ('graph',), ('graph', '--mermaid')],
     'gates': [('check',), ('ready', '--all'), ('brief', 'T-2'), ('brief', 'PACK'), ('brief', 'REV-1'), ('run', '1'),
-              ('run', '2'), ('run', '3'), ('who', 'src/lanterns/red.cs'), ('deps', 'PACK'), ('affects', 'Q2'),
+              ('run', '2'), ('run', '3'), ('who', 'src/lanterns/red.cs'), ('tests-for', 'src/lanterns/red.cs'),
+              ('deps', 'PACK'), ('affects', 'Q2'),
               ('affects', 'model-blue'), ('affects', 'workshop-ready'), ('affects', 'T-3'), ('graph',)],
 }
 
@@ -499,7 +508,8 @@ class ExitCodes(PlanTestCase):
     def test_state_changes_have_no_json(self):
         plan = self.fixture('rich-sample')
         before = tree_bytes(plan)
-        for args in (('--json', 'done', 'T-3', 'abc1234'), ('--json', 'snapshot', 'x')):
+        for args in (('--json', 'done', 'T-3', 'abc1234'), ('--json', 'snapshot', 'x'),
+                     ('--json', 'wait', 'T-3', '--on', 'D4'), ('--json', 'resume', 'T-3')):
             with self.subTest(args=args):
                 res = self.plan(plan, *args)
                 self.assertEqual((res.code, res.out), (2, ''), res.text)

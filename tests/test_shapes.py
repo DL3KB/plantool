@@ -35,10 +35,13 @@ CALLS = [(('ready',), (0,)), (('ready', '--all'), (0,)), (('ready', '--all', '--
          (('graph', '--json'), (0,)), (('graph', '--mermaid'), (0,)), (('times', '--source', 'events'), (0,)),
          (('times', '--source', 'events', '--by-kind', '--remaining'), (0,)), (('status', '--source', 'events'), (0,)),
          (('status', '--source', 'events', '--json'), (0,)), (('decisions',), (0,)),
-         (('decisions', '--open', '--json'), (0,))]
+         (('decisions', '--open', '--json'), (0,)), (('tests-for', 'Assets/Beacon/Gulls/Gull.cs', 'T-3.meta'), (0,)),
+         (('tests-for', 'Docs/Harbor.md', '--json'), (0,))]
 CALLS += [(('brief', s), (0, 1, 2)) for s in ('T-1', 'T-2', 'REV-1', 'T-3', 'T-4')]
 CALLS += [(('brief', 'T-3', '--json'), (0, 1, 2)), (('brief', 'T-4', '--json'), (0, 1, 2))]
 CHECKS = [(('check',), (0, 1)), (('check', '--json'), (0, 1))]
+WAITING = [(('brief', 'T-3'), (0, 1, 2)), (('brief', 'T-3', '--json'), (0, 1, 2)),
+           (('status', '--source', 'events', '--json'), (0,)), (('resume', 'T-3'), (0,))]
 ENVELOPE = ['schema', 'command', 'ok', 'errors', 'warnings', 'data']
 
 
@@ -127,7 +130,7 @@ class WrongShapes(PlanTestCase):
         for rel, content in cls.files.items():
             (cls.plan_dir / rel).parent.mkdir(parents=True, exist_ok=True)
             (cls.plan_dir / rel).write_text(text_of(content), encoding='utf-8')
-        cls.args = {argv: plan_args(*argv) for argv, _ in CALLS + CHECKS}
+        cls.args = {argv: plan_args(*argv) for argv, _ in CALLS + CHECKS + WAITING}
 
     @classmethod
     def tearDownClass(cls):
@@ -179,6 +182,42 @@ class WrongShapes(PlanTestCase):
                             self.assertEnvelope(code, out, argv[0])
             finally:
                 path.write_text(text_of(self.files[rel]), encoding='utf-8')
+
+    def test_a_waiting_step_with_every_wait_shape(self):
+        """PT-14: T-3 waits, its wait table set to each value and each of its keys (on, note, was) to each value;
+        brief (text and JSON) and status read it; resume (a write, put back afterwards) exits 0 and leaves T-3
+        parseable, open or in progress, without its wait table; then brief reads a resume event of odd values."""
+        fm, text = self.files['steps/T-3.md']
+        good = {'on': 'D4', 'note': 'until the gulls are approved', 'was': 'in_progress'}
+        waits = [v for v in VALUES] + [dict(good, **{k: v}) for k in good for v in VALUES]
+        events = self.plan_dir / 'events.jsonl'
+        cfg = PLAN.load_config(str(self.plan_dir / 'plan.toml'), str(self.plan_dir))
+        path = self.plan_dir / 'steps/T-3.md'
+        try:
+            for wait in waits:
+                path.write_text(text_of((dict(fm, status='waits', wait=wait), text)), encoding='utf-8')
+                events.unlink(missing_ok=True)
+                plan = PLAN.Plan(str(self.plan_dir), cfg)
+                for argv, codes in WAITING:
+                    with self.subTest(wait=toml(wait), args=argv):
+                        if argv[0] == 'resume':
+                            plan = PLAN.Plan(str(self.plan_dir), cfg)
+                        code, out = self.run_on(plan, argv)
+                        self.assertIn(code, codes, out)
+                        if '--json' in argv:
+                            self.assertEnvelope(code, out, argv[0])
+                        if argv == ('brief', 'T-3'):
+                            self.assertTrue(out.startswith('Waits'), out)
+                with self.subTest(wait=toml(wait), after='resume'):
+                    after = tomllib.loads(path.read_text(encoding='utf-8').split('+++\n')[1])
+                    self.assertEqual((after['status'] in ('open', 'in_progress'), 'wait' in after), (True, False))
+                    events.write_text(json.dumps({'ts': 5, 'event': 'resume', 'step': 'T-3', 'by': [1], 'note': {}})
+                                      + '\n', encoding='utf-8')
+                    code, out = self.run_on(PLAN.Plan(str(self.plan_dir), cfg), ('brief', 'T-3'))
+                    self.assertTrue(out.startswith('Resumed at a time not recorded after a wait\n'), out)
+        finally:
+            path.write_text(text_of(self.files['steps/T-3.md']), encoding='utf-8')
+            events.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

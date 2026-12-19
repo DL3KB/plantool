@@ -1,0 +1,64 @@
+{
+  "schema": "plan/1",
+  "command": "brief",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "step": {
+      "id": "T-9",
+      "title": "The hinge",
+      "stage": "S1",
+      "run": 3,
+      "kind": "build",
+      "status": "waits",
+      "hours": [0.5, 0.5],
+      "commit": null
+    },
+    "wait": {
+      "on": "Q1",
+      "kind": "decision",
+      "status": "open",
+      "note": "the hinge waits for the handle's metal"
+    },
+    "resumed": null,
+    "preamble": null,
+    "fields": {},
+    "needs": [],
+    "blockers": [
+      {
+        "kind": "decision",
+        "id": "Q1",
+        "reason": "decision Q1 is open (since 2026-03-01)"
+      }
+    ],
+    "notes": [],
+    "gates": [],
+    "depends_on": [
+      {
+        "id": "T-5",
+        "title": "The third frame",
+        "status": "done",
+        "commit": "6666666"
+      }
+    ],
+    "decisions": [
+      {
+        "name": "Q1",
+        "id": "Q1",
+        "value": "not answered yet",
+        "status": "open",
+        "date": "2026-03-01",
+        "decided_by": "developer",
+        "meaning": "Asked: brass handles (a) or tin handles (b)? The handle's metal decides the hinge."
+      }
+    ],
+    "sections": [],
+    "may_change": ["src/hinges/**"],
+    "tests": [],
+    "stop_rules": [],
+    "brief_sections": [],
+    "text": "The hinge.",
+    "dependents": ["T-10", "REV-3"]
+  }
+}

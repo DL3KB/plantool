@@ -119,17 +119,25 @@ def call_plan(plan_dir, *args, tool=PLAN_PY, cwd=None, env=None):
     saved = dict(os.environ)
     out, err = io.StringIO(), io.StringIO()
     try:
-        os.environ.clear()
-        os.environ.update(clean_env(env))
+        set_environ(clean_env(env))
         with contextlib.chdir(cwd), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 code = module.main(argv)
             except SystemExit as e:
                 code = e.code if isinstance(e.code, int) else 2
     finally:
-        os.environ.clear()
-        os.environ.update(saved)
+        set_environ(saved)
     return Result(code, out.getvalue(), err.getvalue())
+
+
+def set_environ(target):
+    """Make os.environ equal target ({name: value}) with as few changes as it takes: each change of os.environ is a
+    putenv or unsetenv call, and call_plan runs thousands of times in the suite."""
+    for k in [k for k in os.environ if k not in target]:
+        del os.environ[k]
+    for k, v in target.items():
+        if os.environ.get(k) != v:
+            os.environ[k] = v
 
 
 MANY = """

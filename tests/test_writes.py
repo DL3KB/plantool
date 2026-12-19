@@ -407,6 +407,31 @@ class FrontMatterEdits(PlanTestCase):
             PLAN.edit_front_matter('no front matter\n', {'status': 'done'}, 'steps/T-1.md')
         self.assertEqual(cm.exception.code, PLAN.EXIT_REFUSED)
 
+    def test_a_removed_key_loses_its_lines(self):
+        """remove (PT-14's resume): the key's line, or lines (an array or a string over several lines), with its
+        comment and its line end go; the last line takes the line end before it; a key that is absent changes
+        nothing; a table or a dotted key is refused."""
+        cases = [('id = "T-1"\nwait = { on = "Q1", note = "a } # b" }\ncommit = ""', 'id = "T-1"\ncommit = ""'),
+                 ('id = "T-1"\ncommit = ""\nwait = { on = "Q1" }  # a comment', 'id = "T-1"\ncommit = ""'),
+                 ('id = "T-1"\nwait = [\n  "a",  # x\n  "b",\n]\ncommit = ""', 'id = "T-1"\ncommit = ""'),
+                 ("wait = '''\nmore\n'''\nid = \"T-1\"", 'id = "T-1"'),
+                 ('id = "T-1"\n  wait = 1\n[extra]\nwait = 2', 'id = "T-1"\n[extra]\nwait = 2'),
+                 ('id = "T-1"\n# the wait:\n"wait" = 1', 'id = "T-1"\n# the wait:'),
+                 ('id = "T-1"\ncommit = ""', 'id = "T-1"\ncommit = ""')]
+        for fm, want in cases:
+            with self.subTest(fm=fm):
+                self.assertEqual(PLAN.edit_front_matter(fm_file(fm), {}, 'steps/T-1.md', remove=('wait',)),
+                                 fm_file(want))
+        text = '+++\r\nid = "T-1"\r\nstatus = "waits"\r\nwait = { on = "Q1" }\r\n+++\r\nBody.\r\n'
+        self.assertEqual(PLAN.edit_front_matter(text, {'status': 'open'}, 'steps/T-1.md', remove=('wait',)),
+                         '+++\r\nid = "T-1"\r\nstatus = "open"\r\n+++\r\nBody.\r\n')
+        for fm in ('id = "T-1"\nwait.on = "Q1"', 'id = "T-1"\n[wait]\non = "Q1"'):
+            with self.subTest(fm=fm):
+                with self.assertRaises(PLAN.Fatal) as cm:
+                    PLAN.edit_front_matter(fm_file(fm), {'status': 'open'}, 'steps/T-1.md', remove=('wait',))
+                self.assertEqual(cm.exception.code, PLAN.EXIT_REFUSED)
+                self.assertIn('would change wait instead of exactly status, wait', cm.exception.msg)
+
 
 class TomlStrings(PlanTestCase):
     """toml_string and toml_value: what they write, tomllib reads back unchanged."""
@@ -503,7 +528,9 @@ class ReadCommandsNeverWrite(PlanTestCase):
                  ('deps', 'T-4'), ('graph', '--out', outside / 'graph'), ('times', '--source', 'events'),
                  ('times', '--source', 'events', '--by-kind', '--remaining', '--json'),
                  ('status', '--source', 'events'), ('status', '--source', 'events', '--run', '2', '--json'),
-                 ('decisions',), ('decisions', '--open', '--json')]
+                 ('decisions',), ('decisions', '--open', '--json'),
+                 ('tests-for', 'Assets/Scenes/Harbor.unity', 'Assets/Beacon/Fog.meta', 'Docs/x.md'),
+                 ('tests-for', 'Assets/Scenes/Harbor.unity', '--json')]
         calls += [('brief', p.stem) for p in sorted((plan / 'steps').iterdir())]
         for args in calls:
             with self.subTest(args=args):
@@ -739,6 +766,24 @@ class EveryWriteLeavesThePlanParseable(HistoryCase):
                 new = PLAN.edit_front_matter(fm_file(fm, body), changes, 'steps/T.md')
                 self.assertEqual(new, fm_file(expected_edit(chunks, tables, changes), body))
                 self.assertEqual(tomllib.loads(new[4:new.index('\n+++\n', 3)]), dict(old, **changes))
+
+    def test_removing_the_wait_table_on_random_front_matter(self):
+        """resume's edit (status set, the wait table taken out) on random front matter gives exactly the text
+        without the wait line, with the status replaced where it stands (or added at the end of the top level)."""
+        rng = random.Random(SEED + 2)
+        wait = next(x for x in OTHERS if x.startswith('wait = '))
+        for n in range(300):
+            chunks, tables = random_front_matter(rng, f'T-{n}')
+            if wait not in chunks:
+                chunks.insert(rng.randint(0, len(chunks)), wait)
+            changes = {'status': rng.choice(['open', 'in_progress'])}
+            with self.subTest(seed=SEED + 2, n=n):
+                fm = join(chunks, tables)
+                new = PLAN.edit_front_matter(fm_file(fm), changes, 'steps/T.md', remove=('wait',))
+                rest = [c for c in chunks if c != wait]
+                self.assertEqual(new, fm_file(expected_edit(rest, tables, changes)))
+                want = {k: v for k, v in dict(tomllib.loads(fm), **changes).items() if k != 'wait'}
+                self.assertEqual(tomllib.loads(new[4:new.index('\n+++\n', 3)]), want)
 
     @requires_git
     def test_random_done_and_snapshot_sequences(self):

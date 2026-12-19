@@ -1,0 +1,77 @@
+{
+  "schema": "plan/1",
+  "command": "tests-for",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "all": false,
+    "paths": ["Assets/Scenes/Harbor.unity", "Assets/Beacon/Fog/Mist.cs"],
+    "tests": [
+      {
+        "name": "FogTests",
+        "steps": ["T-2"]
+      },
+      {
+        "name": "HarborSceneTests",
+        "steps": ["T-2"]
+      },
+      {
+        "name": "all EditMode tests",
+        "steps": ["REV-1"]
+      },
+      {
+        "name": "all PlayMode tests",
+        "steps": ["REV-1"]
+      }
+    ],
+    "steps": [
+      {
+        "id": "T-2",
+        "title": "Fog volume over the harbor",
+        "stage": "A",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [1.5, 2.5],
+        "tests": ["FogTests", "HarborSceneTests"],
+        "covers": [
+          {
+            "path": "Assets/Scenes/Harbor.unity",
+            "via": "Assets/Scenes/Harbor.unity",
+            "companion": null
+          },
+          {
+            "path": "Assets/Beacon/Fog/Mist.cs",
+            "via": "Assets/Beacon/Fog/**",
+            "companion": null
+          }
+        ]
+      },
+      {
+        "id": "REV-1",
+        "title": "Run 1 review and fix",
+        "stage": "A",
+        "run": 1,
+        "kind": "review",
+        "status": "done",
+        "hours": [1.0, 1.5],
+        "tests": ["all EditMode tests", "all PlayMode tests"],
+        "covers": [
+          {
+            "path": "Assets/Scenes/Harbor.unity",
+            "via": "Assets/Scenes/Harbor.unity",
+            "companion": null
+          },
+          {
+            "path": "Assets/Beacon/Fog/Mist.cs",
+            "via": "Assets/Beacon/**",
+            "companion": null
+          }
+        ]
+      }
+    ],
+    "left_out": ["T-3"],
+    "unmatched": []
+  }
+}

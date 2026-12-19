@@ -1,0 +1,10 @@
+tests:
+  FogTests            T-2
+  GullTests           T-3
+  HarborSceneTests    T-2, T-3
+  all EditMode tests  REV-1
+  all PlayMode tests  REV-1
+steps:
+  T-2          done     run 1  Assets/Scenes/Harbor.unity via Assets/Scenes/Harbor.unity; Assets/Beacon/Fog/Mist.cs via Assets/Beacon/Fog/**
+  REV-1        done     run 1  Assets/Scenes/Harbor.unity via Assets/Scenes/Harbor.unity; Assets/Beacon/Fog/Mist.cs via Assets/Beacon/**
+  T-3          open     run 2  Assets/Scenes/Harbor.unity via Assets/Scenes/Harbor.unity
