@@ -10,6 +10,8 @@ Commands (python3 -I plan.py <command> -h for details):
                                         on errors (--strict: on any finding)
   ready [--all] [--run N]               open steps without a blocker, in run order; --all adds the blocked ones
   brief <step>                          what a build agent reads: the step, its decisions' binding values, its sections
+  start <step> [--force REASON]         set an open step without blockers in progress (events.jsonl); refused when
+                                        it is blocked, done, dropped or waits; in progress already: no-op
   done <step> <sha|none> [--force REASON]   verify the commit, then mark the step done (front matter, change log,
                                         events.jsonl); refused on V-SHA, V-ANCESTOR, V-DEPS; the same sha again: no-op
   verify <step> [--sha S] | --run N | --range A..B [--record]   the git checks; read only unless --record
@@ -21,6 +23,8 @@ Commands (python3 -I plan.py <command> -h for details):
   graph [--mermaid] [--out DIR]         the typed graph on stdout (--mermaid: one flowchart per stage); files only
                                         with --out (graph.json and graph.md)
   log [--run N | --range A..B]          commits with the steps they name (trailer) or that record them; read only
+  times [--run N] [--by-kind] [--remaining] [--source events|git]   actual minutes against the estimates, per step,
+                                        kind and run; the remaining time from the kinds' median ratios
   snapshot <label>                      copy the plan into .history/ before edits (a unique name)
 Output: results on stdout, diagnostics on stderr. --json (before or after the command) gives the read commands' result
 as one JSON document, {"schema": "plan/1", "command", "ok", "errors", "warnings", "data"}; --quiet leaves out
@@ -53,6 +57,7 @@ import os  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
 import stat  # noqa: E402
+import statistics  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import tomllib  # noqa: E402
@@ -2339,7 +2344,7 @@ def run_commits(plan, git, n, walk=None):
 
 EVENTS_FILE = 'events.jsonl'
 EVENT_KEYS = ('ts', 'event', 'step', 'sha', 'by', 'note')
-EVENT_TYPES = ('start', 'done', 'wait', 'resume', 'force', 'verify')     # done, force and verify so far
+EVENT_TYPES = ('start', 'done', 'wait', 'resume', 'force', 'verify')     # all but wait and resume so far
 TEST_NOW = 'PLAN_TEST_NOW'
 WORK_STATUS = ('open', 'in_progress', 'waits')     # a step that is not closed
 
@@ -3350,6 +3355,328 @@ def cmd_graph(plan, args):
     return EXIT_OK
 
 
+# ---------------------------------------------------------------- times: actual against estimate, the remaining time
+#
+# A done step's actual minutes come from events.jsonl, from the first start event of its last round of work (a round
+# ends with a done event) to its last done event; or from git, from the commit before its recorded commit (the
+# commit's first parent) to that commit, by author date: such a gap includes any waiting before the step began, and
+# the output says so. Minutes count as a clock shows them, each time cut to its minute (09:58:40 to 10:01:05 is 3
+# minutes), so the minutes of consecutive steps add up to their span. A step's ratio is its actual minutes against
+# its estimate, the midpoint of hours [low, high] in minutes. A kind's reference is the ratios of its done steps:
+# their median (statistics.median: the middle one, or the mean of the two middle ones) and their range (the lowest
+# and the highest). An open step's remaining time is its kind's median ratio times the midpoint of its hours, its
+# range the kind's lowest and highest ratio times that midpoint; a kind without a ratio has no reference. Text and
+# JSON carry the same numbers: ratios and hours rounded to 2 decimals, minutes whole.
+
+TIME_SOURCES = ('events', 'git')
+
+
+class Timing(NamedTuple):
+    """A done step's actual time: start and end (aware datetimes), minutes (clock_minutes) and source ('events' or
+    'git'); without a time, minutes is None and note says why."""
+    start: object
+    end: object
+    minutes: object
+    source: str
+    note: str
+
+
+def parse_time(v):
+    """An ISO 8601 time with an offset (an event's ts, git's %aI) as an aware datetime, else None."""
+    try:
+        t = datetime.datetime.fromisoformat(v) if isinstance(v, str) else None
+    except ValueError:
+        return None
+    return t if t is not None and t.tzinfo is not None else None
+
+
+def clock_minutes(a, b):
+    """The minutes from a to b as a clock shows them: each time cut to its minute (09:58:40 to 10:01:05 is 3)."""
+    return round((b.replace(second=0, microsecond=0) - a.replace(second=0, microsecond=0)).total_seconds() / 60)
+
+
+def rounded(x):
+    return None if x is None else round(x, 2)
+
+
+def num(x):
+    """A number as the text shows it: rounded to 2 decimals, without trailing zeros (0.5, 12, 0.33)."""
+    return f'{round(x, 2):.2f}'.rstrip('0').rstrip('.')
+
+
+def estimate_of(e):
+    """A step's hours as (low, high) when both are finite, 0 <= low <= high and high > 0; else None."""
+    h = hours_pair(e)
+    if h is None or not all(math.isfinite(x) for x in h) or not 0 <= h[0] <= h[1] or h[1] <= 0:
+        return None
+    return float(h[0]), float(h[1])
+
+
+def kind_of(e):
+    k = e.get('kind')
+    return k if isinstance(k, str) and k else None
+
+
+def event_rounds(plan):
+    """{step: (start or None, end)} from events.jsonl: each step's last done event and the first start event after
+    the done event before it (its last round of work); an event whose ts does not read is left out."""
+    out, started = {}, {}
+    for e in plan.events():
+        sid, t = e.get('step'), parse_time(e.get('ts'))
+        if not isinstance(sid, str) or not sid or t is None:
+            continue
+        if e.get('event') == 'start':
+            started.setdefault(sid, t)
+        elif e.get('event') == 'done':
+            out[sid] = (started.pop(sid, None), t)
+    return out
+
+
+def git_gaps(plan, sids):
+    """{step: Timing} from git for the steps sids: from the commit before its recorded commit (the first parent) to
+    that commit, by author date, in three git calls (one cat-file, two git log --no-walk). No time when the step
+    records no commit, the commit is not in the repository or is a root commit, another step records it too, or it is
+    older than the commit before it."""
+    rec = {s: recorded_commit(plan, s) for s in sids}
+    out = {s: Timing(None, None, None, 'git', 'it records no commit') for s, c in rec.items() if not c}
+    rec = {s: c for s, c in rec.items() if c}
+    if not rec:
+        return out
+    git = plan.repo()
+    full = git.resolve(list(dict.fromkeys(rec.values())))
+    shas = [x for x in dict.fromkeys(full.values()) if x]
+    commits = {c.sha: c for c in git.log(shas, walk=False)} if shas else {}
+    before = list(dict.fromkeys(c.parents[0] for c in commits.values() if c.parents and c.parents[0] not in commits))
+    commits.update((c.sha, c) for c in (git.log(before, walk=False) if before else []))
+    sharing = recorded_steps(plan, shas)
+    for s, c in rec.items():
+        sha = full.get(c)
+        commit = commits.get(sha)
+        if commit is None:
+            out[s] = Timing(None, None, None, 'git', f'its commit {c} is not in the repository')
+            continue
+        others = [x for x in sharing.get(sha, []) if x != s]
+        parent = commits.get(commit.parents[0]) if commit.parents else None
+        start, end = (parse_time(parent.author_date) if parent else None), parse_time(commit.author_date)
+        if others:
+            note = f'it shares its commit {sha[:7]} with {and_list(others)}'
+        elif parent is None:
+            note = f'its commit {sha[:7]} has no commit before it'
+        elif start is None or end is None or end < start:
+            note = f'its commit {sha[:7]} is older than the commit before it'
+        else:
+            out[s] = Timing(start, end, clock_minutes(start, end), 'git', '')
+            continue
+        out[s] = Timing(None, None, None, 'git', note)
+    return out
+
+
+def step_timings(plan, sids, source=None):
+    """{step: Timing} of the done steps sids: source 'events' or 'git' only, else (None) events when the step has a
+    round with a start, else git (which is read only when a step needs it)."""
+    rounds = event_rounds(plan) if source != 'git' else {}
+    out, need = {}, []
+    for s in sids:
+        start, end = rounds.get(s, (None, None))
+        if start is not None and end >= start:
+            out[s] = Timing(start, end, clock_minutes(start, end), 'events', '')
+        elif source == 'events':
+            out[s] = Timing(None, None, None, 'events', 'no done event' if end is None else 'no start event before '
+                                                                                            'its done event')
+        else:
+            need.append(s)
+    out.update(git_gaps(plan, need))
+    return out
+
+
+def kind_stats(rows):
+    """[(kind, [ratios])] -> {kind: (n, median, lowest, highest)}; a kind without a ratio: (0, None, None, None)."""
+    out = {}
+    for kind, ratios in rows:
+        out[kind] = (len(ratios), statistics.median(ratios), min(ratios), max(ratios)) if ratios else \
+            (0, None, None, None)
+    return out
+
+
+def kind_order(plan, kinds):
+    """Kinds in [steps] kinds order, then the others in natural order, a step without a kind (None) last."""
+    listed = list(plan.cfg.steps['kinds'])
+    return sorted(set(kinds), key=lambda k: (k is None, listed.index(k) if k in listed else len(listed),
+                                             natural_key(k or '')))
+
+
+def times_data(plan, source=None, run=None):
+    """The data of times (README: times): steps (the done steps, in plan order, with their Timing, estimate and
+    ratio), runs (each run's span), gaps (between runs that have a span), kinds (the ratios of the steps shown, by
+    kind; without run also the kinds of the open steps, which may have no reference) and remaining (the open steps by
+    run: the plan-wide kinds' median ratios times their estimates, with the range). run: only run N's steps, span,
+    kinds and open steps (no gaps)."""
+    order = plan.ordered_step_ids()
+    run_of = {}
+    for r in plan.runs_in_order():
+        for s in r.get('steps', []):
+            run_of.setdefault(s, r['id'])
+    known = plan.all_ids()
+    done = [s for s in order if s in known and plan.status(s) == 'done']
+    timing = step_timings(plan, done, source)
+    rows = {}
+    for s in done:
+        e, t = plan.entry(s), timing[s]
+        est = estimate_of(e)
+        ratio = t.minutes / ((est[0] + est[1]) * 30) if est and t.minutes is not None else None
+        rows[s] = {'id': s, 'run': run_of.get(s), 'kind': kind_of(e), 'status': 'done',
+                   'hours': list(est) if est else None,
+                   'start': t.start.isoformat() if t.start else None, 'end': t.end.isoformat() if t.end else None,
+                   'minutes': t.minutes, 'source': t.source if t.minutes is not None else None,
+                   'includes_waiting': t.minutes is not None and t.source == 'git', 'ratio': ratio, 'note': t.note}
+    ref_rows = {}
+    for s in done:
+        if rows[s]['ratio'] is not None:
+            ref_rows.setdefault(rows[s]['kind'], []).append(rows[s]['ratio'])
+    reference = kind_stats(ref_rows.items())
+    shown = [s for s in done if run is None or run_of.get(s) == run]
+    runs, gaps = [], []
+    for r in plan.runs_in_order():
+        timed = [s for s in shown if run_of.get(s) == r['id'] and rows[s]['minutes'] is not None]
+        if not timed:
+            continue
+        start = min(timing[s].start for s in timed)
+        end = max(timing[s].end for s in timed)
+        if runs:
+            gaps.append({'from': runs[-1]['id'], 'to': r['id'],
+                         'minutes': clock_minutes(runs[-1]['_end'], start)})
+        runs.append({'id': r['id'], 'start': start.isoformat(), 'end': end.isoformat(),
+                     'minutes': clock_minutes(start, end), 'includes_waiting': any(rows[s]['includes_waiting']
+                                                                                   for s in timed),
+                     'steps': len(timed), '_end': end})
+    open_ids = [s for s in order if s in known and plan.status(s) in WORK_STATUS and (run is None or
+                                                                                      run_of.get(s) == run)]
+    kinds_seen = [rows[s]['kind'] for s in shown] + ([kind_of(plan.entry(s)) for s in open_ids] if run is None else [])
+    shown_ratios = {k: [] for k in kinds_seen}
+    for s in shown:
+        if rows[s]['ratio'] is not None:
+            shown_ratios[rows[s]['kind']].append(rows[s]['ratio'])
+    stats = kind_stats(shown_ratios.items())
+    kinds = [{'kind': k, 'steps': stats[k][0], 'median': rounded(stats[k][1]), 'low': rounded(stats[k][2]),
+              'high': rounded(stats[k][3])} for k in kind_order(plan, kinds_seen)]
+    groups = [(r['id'], [s for s in open_ids if run_of.get(s) == r['id']]) for r in plan.runs_in_order()]
+    remaining = {'runs': [remaining_of(plan, n, ids, reference) for n, ids in groups if ids],
+                 'total': remaining_of(plan, None, open_ids, reference)}
+    for r in runs:
+        del r['_end']
+    steps = [dict(rows[s], ratio=rounded(rows[s]['ratio'])) for s in shown]
+    return {'source': source, 'run': run, 'steps': steps, 'runs': runs, 'gaps': gaps, 'kinds': kinds,
+            'remaining': remaining}
+
+
+def remaining_of(plan, n, ids, reference):
+    """The remaining time of the open steps ids (of run n, or None for a total): their hours, the sums of median,
+    lowest and highest ratio times each midpoint (in hours) over the steps whose kind has a reference, the steps
+    without one by kind, and the steps without an estimate."""
+    hours, med, low, high, unref, no_est = [0.0, 0.0], 0.0, 0.0, 0.0, {}, []
+    for s in ids:
+        e = plan.entry(s)
+        est, kind = estimate_of(e), kind_of(e)
+        if est is None:
+            no_est.append(s)
+            continue
+        hours = [hours[0] + est[0], hours[1] + est[1]]
+        k, m, lo, hi = reference.get(kind, (0, None, None, None))
+        mid = (est[0] + est[1]) / 2
+        if k:
+            med, low, high = med + m * mid, low + lo * mid, high + hi * mid
+        else:
+            unref.setdefault(kind, []).append(s)
+    return {'id': n, 'steps': list(ids), 'hours': [rounded(hours[0]), rounded(hours[1])],
+            'remaining': {'median': rounded(med), 'low': rounded(low), 'high': rounded(high)},
+            'no_reference': [{'kind': k, 'steps': unref[k], 'hours': [
+                rounded(sum(estimate_of(plan.entry(s))[0] for s in unref[k])),
+                rounded(sum(estimate_of(plan.entry(s))[1] for s in unref[k]))]} for k in kind_order(plan, unref)],
+            'no_estimate': no_est}
+
+
+def hours_text(h):
+    return f'{num(h[0])}-{num(h[1])} h' if h else 'no estimate'
+
+
+def clock_text(iso, day=''):
+    """'2026-03-02 09:30' of an ISO time; only '09:30' when its day is day."""
+    return iso[11:16] if iso[:10] == day else f'{iso[:10]} {iso[11:16]}'
+
+
+def remaining_line(label, r):
+    n = len(r['steps'])
+    if not n:
+        return f'  {label:8} no open step'
+    line = f'  {label:8} {n} open step{"" if n == 1 else "s"}, {hours_text(r["hours"])} estimated'
+    rem = r['remaining']
+    if n - len(r['no_estimate']) - sum(len(x['steps']) for x in r['no_reference']):
+        line += f': {num(rem["median"])} h ({num(rem["low"])}-{num(rem["high"])} h)'
+    if r['no_reference']:
+        line += '; no reference: ' + '; '.join(f'{x["kind"] or "no kind"} ({", ".join(x["steps"])}, '
+                                               f'{hours_text(x["hours"])})' for x in r['no_reference'])
+    if r['no_estimate']:
+        line += f'; no estimate: {", ".join(r["no_estimate"])}'
+    return line
+
+
+def cmd_times(plan, args):
+    """Actual times against estimates (the section above): per done step its minutes, estimate and ratio; per run its
+    span, and the gaps between runs; --by-kind the kinds' median ratios and ranges; --remaining the open steps' time
+    by run and in total. --run N: only run N. --source events or git: only that source (default: events, else git)."""
+    if args.run is not None:
+        run_or_fail(plan, args.run, f'times --run {args.run}')
+    data = times_data(plan, args.source, args.run)
+    if args.json:
+        return json_out('times', plan.cfg.findings, data, EXIT_OK)
+    out = []
+    if not (args.by_kind or args.remaining):
+        out.append(f'source: {args.source or "events, else git"}; minutes as the clock shows them; ratio: minutes '
+                   f'against the midpoint of hours')
+        groups = [(r, [x for x in data['steps'] if x['run'] == r['id']]) for r in plan.runs_in_order()]
+        groups.append(({}, [x for x in data['steps'] if x['run'] is None]))
+        spans = {r['id']: r for r in data['runs']}
+        for r, rows in groups:
+            if not rows:
+                continue
+            out.append(f'run {r["id"]}  {r.get("title") or ""}'.rstrip() if r else 'in no run')
+            for x in rows:
+                how = (('git (includes waiting)' if x['includes_waiting'] else x['source'])
+                       if x['minutes'] is not None else f'no time: {x["note"]}')
+                mins = f'{x["minutes"]:>5} min' if x['minutes'] is not None else '    - min'
+                ratio = num(x['ratio']) if x['ratio'] is not None else '-'
+                out.append(f'  {x["id"]:12} {x["kind"] or "-":10} {mins}  {hours_text(x["hours"]):>12}  '
+                           f'ratio {ratio:5} {how}')
+            span = spans.get(r.get('id')) if r else None
+            if span:
+                out.append(f'  span {span["minutes"]} min, {clock_text(span["start"])} → '
+                           f'{clock_text(span["end"], span["start"][:10])}' +
+                           (' (includes waiting)' if span['includes_waiting'] else ''))
+        for g in data['gaps']:
+            out.append(f'gap run {g["from"]} → run {g["to"]}: {g["minutes"]} min')
+        if not args.quiet:
+            timed = [x for x in data['steps'] if x['minutes'] is not None]
+            by = {s: sum(1 for x in timed if x['source'] == s) for s in TIME_SOURCES}
+            out.append(f'{len(data["steps"])} done steps: {len(timed)} with a time ({by["events"]} by events, '
+                       f'{by["git"]} by git), {len(data["steps"]) - len(timed)} without')
+    if args.by_kind:
+        out.append('by kind: the median ratio and its range')
+        for k in data['kinds']:
+            n = k['steps']
+            steps = f'{n} step' + ('' if n == 1 else 's')
+            out.append(f'  {k["kind"] or "no kind":12} ' + (
+                f'{steps:9} median {num(k["median"])}  range {num(k["low"])}-{num(k["high"])}' if n else
+                'no reference'))
+    if args.remaining:
+        out.append('remaining: each open step\'s kind\'s median ratio times the midpoint of its hours (range: the '
+                   'kind\'s lowest and highest ratio)')
+        for r in data['remaining']['runs']:
+            out.append(remaining_line(f'run {r["id"]}', r))
+        out.append(remaining_line('total', data['remaining']['total']))
+    print('\n'.join(out))
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------- state changes: front-matter edits, done, snapshot
 #
 # tomllib reads TOML but cannot write it, and a step file is text that people edit: a front-matter edit replaces only
@@ -3659,6 +3986,56 @@ def cmd_done(plan, args):
     return EXIT_OK
 
 
+def start_refusals(plan, sid, status, rel):
+    """Why start refuses step sid (status: its front matter's, as the file is now): a step that is not open
+    (E-START-STATUS: done, dropped, waits, in progress is handled before), else one E-START-BLOCKED per blocker of
+    its readiness (the blocker's kind in brackets: a 'waits' blocker means wait for that step, not a failure)."""
+    if status != 'open':
+        w = plan.entry(sid).get('wait')
+        on = f' (on {w["on"]})' if status == 'waits' and isinstance(w, dict) and w.get('on') else ''
+        what = 'waits' if status == 'waits' else f'is {status}'
+        return [error('E-START-STATUS', rel, f'{sid} {what}{on}; only an open step starts', sid)]
+    return [error('E-START-BLOCKED', rel, f'{sid} is blocked ({b.kind}): {b.reason}', sid) for b in plan.blockers(sid)]
+
+
+def cmd_start(plan, args):
+    """Start a step: status in_progress in its front matter (a verified edit, one write), then a start event in
+    events.jsonl. A step in progress already changes nothing (exit 0). Refused, with nothing written (exit 3, the
+    reasons on stderr), unless --force REASON: a step that is done, dropped or waits (E-START-STATUS) and an open step
+    with a blocker (E-START-BLOCKED, as ready and brief find them); forced, a force event with the reason and the
+    refusals comes before the start event."""
+    sid = args.step
+    e = plan.steps.get(sid)
+    if e is None:
+        raise Fatal(EXIT_USAGE, f'start {sid}: no step file for {sid}')
+    reason = cli_text(args.force, '--force')
+    if reason == '':
+        raise Fatal(EXIT_USAGE, f'start {sid}: --force needs a reason')
+    rel = f'steps/{e["_file"]}'
+    path = plan.path('steps', e['_file'])
+    text = read_text(path, rel, raw=True)          # the file as it is now, every byte of it
+    m = FM_RE.match(text)
+    status = parse_toml(m.group(1), rel, 2).get('status') if m else None
+    if status == 'in_progress':
+        if not args.quiet:
+            print(f'{sid}: in progress already; nothing changed')
+        return EXIT_OK
+    refusals = start_refusals(plan, sid, status, rel)
+    if refusals and reason is None:
+        for f in refusals:
+            print(f.line(), file=sys.stderr)
+        raise Fatal(EXIT_REFUSED, f'start {sid}: refused, nothing was written (--force REASON starts it anyway)')
+    by = cli_text(args.by, '--by') or ''
+    when, logged = now(), events_text(plan)        # both before any write: a bad clock or log stops start here
+    write_text_atomic(path, edit_front_matter(text, {'status': 'in_progress'}, rel))
+    events = [event('force', sid, '', by, '; '.join([reason] + [f'{f.code} {f.msg}' for f in refusals]), when)] \
+        if refusals else []
+    append_events(plan, events + [event('start', sid, '', by, '', when)], logged)
+    if not args.quiet:
+        print(f'{sid}: in progress' + (f' (forced: {reason})' if refusals else ''))
+    return EXIT_OK
+
+
 def cmd_snapshot(plan, args):
     """Copy the plan folder into .history/<stamp>-<label> (.history, graph and archive left out). The copy is made
     under a hidden temporary name in .history, then renamed to the first free name: <stamp>-<label>, else
@@ -3700,10 +4077,11 @@ def cmd_snapshot(plan, args):
 
 # ---------------------------------------------------------------- command line
 
-COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'done': cmd_done, 'who': cmd_who,
-            'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph, 'log': cmd_log,
-            'verify': cmd_verify, 'snapshot': cmd_snapshot}
-READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'affects', 'deps', 'run', 'graph', 'log', 'verify')   # with --json
+COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'start': cmd_start, 'done': cmd_done,
+            'who': cmd_who, 'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph,
+            'log': cmd_log, 'verify': cmd_verify, 'times': cmd_times, 'snapshot': cmd_snapshot}
+READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'affects', 'deps', 'run', 'graph', 'log', 'verify',
+                 'times')                                                                            # with --json
 JSON_HELP = 'print the result as one JSON document (schema plan/1; see README.md)'
 QUIET_HELP = 'leave out summary and confirmation lines (check\'s summary, done\'s and graph --out\'s confirmation)'
 
@@ -3734,6 +4112,11 @@ def parser():
     p.add_argument('--run', type=int, metavar='N', help='only the steps of run N')
     p = sub.add_parser('brief', parents=read)
     p.add_argument('step')
+    p = sub.add_parser('start', parents=[quiet])
+    p.add_argument('step')
+    p.add_argument('--force', metavar='REASON', help='start the step even when start refuses (a blocker; a step that '
+                                                     'is done, dropped or waits), with this reason in a force event')
+    p.add_argument('--by', metavar='WHO', default='', help='who starts the step, for the event (default: empty)')
     p = sub.add_parser('done', parents=[quiet])
     p.add_argument('step')
     p.add_argument('sha', help='the commit sha (7 to 64 hex digits), or none')
@@ -3768,6 +4151,15 @@ def parser():
     p.add_argument('--record', action='store_true', help='add a verify event with the summary to events.jsonl (the '
                                                          'only write verify makes)')
     p.add_argument('--by', metavar='WHO', default='', help='who verifies, for the event of --record')
+    p = sub.add_parser('times', parents=read)
+    p.add_argument('--run', type=int, metavar='N', help='only the steps of run N')
+    p.add_argument('--by-kind', action='store_true', help='per kind: the median ratio of actual to estimated time '
+                                                          'and its range')
+    p.add_argument('--remaining', action='store_true', help='the open steps\' remaining time, per open run and in '
+                                                            'total: the kinds\' median ratios times the estimates')
+    p.add_argument('--source', choices=TIME_SOURCES, help='take actual times only from events.jsonl (start to done) '
+                                                          'or only from git (the gap from the commit before); '
+                                                          'default: events, else git')
     p = sub.add_parser('snapshot', parents=[quiet])
     p.add_argument('label', help='a word for the copy\'s name: .history/<date>-<time>-<label>')
     return ap

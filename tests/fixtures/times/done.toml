@@ -1,0 +1,8 @@
+# Finished before the plan folder existed: T-0, the root of the invented log, without kind and hours (no estimate).
+[[step]]
+id = "T-0"
+title = "The workshop"
+stage = "S1"
+run = 1
+status = "done"
+commit = "0000000"

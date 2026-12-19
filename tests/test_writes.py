@@ -500,7 +500,8 @@ class ReadCommandsNeverWrite(PlanTestCase):
         before = tree_bytes(root)
         calls = [('check',), ('check', '--scan', script), ('ready',), ('ready', '--all'), ('run', '1'), ('run', '2'),
                  ('who', 'Assets/Beacon/Gulls/Gull.cs'), ('affects', 'D4'), ('affects', 'OC-1'), ('affects', 'T-3'),
-                 ('deps', 'T-4'), ('graph', '--out', outside / 'graph')]
+                 ('deps', 'T-4'), ('graph', '--out', outside / 'graph'), ('times', '--source', 'events'),
+                 ('times', '--source', 'events', '--by-kind', '--remaining', '--json')]
         calls += [('brief', p.stem) for p in sorted((plan / 'steps').iterdir())]
         for args in calls:
             with self.subTest(args=args):

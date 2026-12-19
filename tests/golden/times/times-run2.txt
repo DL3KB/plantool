@@ -1,0 +1,6 @@
+by kind: the median ratio and its range
+  build        2 steps   median 0.49  range 0.31-0.67
+  review       1 step    median 0.78  range 0.78-0.78
+  docs         1 step    median 0.67  range 0.67-0.67
+remaining: each open step's kind's median ratio times the midpoint of its hours (range: the kind's lowest and highest ratio)
+  total    no open step

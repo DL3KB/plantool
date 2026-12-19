@@ -11,7 +11,8 @@ the mention grammar (PT-4); readiness with typed blockers, the externals registr
 `done`, unique snapshot names and clean errors for malformed files (PT-7); the output contract (`--json` on every read
 command, the exit codes, `--strict`, `--quiet`) and the typed graph on demand (PT-8); the git layer, the project
 repository, the commits of a run and `log` (PT-9); `verify`, the gated `done`, `check --git` and `events.jsonl`
-(PT-10). Times, status and history come with the next steps; this file grows with every step.
+(PT-10); `start` and actual times against the estimates with `times` (PT-11). Status and history come with the next
+steps; this file grows with every step.
 
 ## Run it
 
@@ -19,8 +20,8 @@ repository, the commits of a run and `log` (PT-9); `verify`, the gated `done`, `
 
 Python 3.11 or newer (`tomllib`); nothing to install. Under an older Python, `plan.py` stops at once with exit 4 and
 `plan.py needs Python 3.11+, found 3.9.6` (the file compiles under 3.9 so that this message can appear). The commands
-that read git (`log`, `verify`, `check --git`, and `done` with a commit sha) need git 2.22 or newer on `PATH` (below:
-the git link); the others never start git.
+that read git (`log`, `verify`, `check --git`, `done` with a commit sha, and `times` when a done step has no events
+or with `--source git`) need git 2.22 or newer on `PATH` (below: the git link); the others never start git.
 
 - **The plan folder:** `--plan DIR`, else `$PLAN_DIR`, else the nearest folder upwards from the working directory that
   holds a `plan.toml`, else `../plan` next to the folder that holds `plan.py` when that holds a `plan.toml` (a
@@ -38,7 +39,7 @@ the git link); the others never start git.
 | `steps/<id>.md` | one step: TOML front matter between `+++` lines (core and project fields, below), then its text. Lines may end in `\n` or `\r\n` (a Windows checkout) and a file may start with a byte order mark; `done` keeps a file's line ends |
 | `stages/*.toml` | `[[stage]]` tables (`id`, `title`; optional `needs` and `gates`, external ids that count for every step of the stage) and `[[run]]` tables (`id`, an integer, `stage`, `title`; `steps`, the run's step ids in order; optional `review` lenses and a `look` note); `order = [...]` orders the stages. A table without an id of its type, or a field of another type, is an error (`E-STAGE-FIELD`) and is left out (of a list of step ids, the ids stay) |
 | `done.toml` | `[[step]]` entries for steps finished before the plan folder existed (the name is `[files] done`) |
-| `events.jsonl` | the tool's own log of state changes, written by `done` and `verify --record` only (below: events) |
+| `events.jsonl` | the tool's own log of state changes, written by `start`, `done` and `verify --record` only (below: events) |
 | the files of `[files] scan` and `[[sections]]` | text that `check` scans; numbered sections that steps name |
 
 **Step fields.** Core: `id`, `title`, `stage`, `run` (int), `kind`, `status` (`open`, `in_progress`, `waits`, `done`,
@@ -98,6 +99,7 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `check [--stage S] [--scan FILE ...] [--strict] [--git]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`). Exit 1 on an error; with `--strict` on any finding, warnings included (the launch gate). `--stage S` checks the steps of stage S; a stage the plan does not have is a usage error (exit 2), so a typo never passes the gate. `--git` also compares the steps' statuses with the integration branch (below: the git checks): a done step whose recorded commit names no commit (`V-SHA`, an error) or one the branch does not reach (`V-ANCESTOR`, an error); a step that is open, in progress or waits while commits on the branch carry its trailer (`V-ORPHAN`, a warning). Without `--git`, `check` never starts git |
 | `ready [--all] [--run N]` | the open steps without a blocker (`READY`), in plan order; `--all` adds the blocked ones; `--run N` keeps the steps run N lists. The step line keeps the baseline's layout (`waits for:` names the dependencies that block, `needs:` the raw needs); indented lines below it name the other blockers (`blocked by:`), the notes and the gates, each a list joined by `; `. Exit 0, also when nothing is ready (`nothing ready`) |
 | `brief <step>` | what a build agent reads: the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr); a step without a step file is a usage error (exit 2) |
+| `start <step> [--force REASON] [--by WHO]` | starts a step: `status = "in_progress"` in its front matter (a verified edit, below), then a `start` event in `events.jsonl`. A step in progress already changes nothing (exit 0). Refused, with nothing written (exit 3, the reasons on stderr): a step that is done, dropped or waits (`E-START-STATUS`), and an open step with a blocker, one `E-START-BLOCKED` per blocker as `ready` and `brief` find them, its kind in brackets (`T-9 is blocked (waits): dependency T-6 waits (on glass)`: a waiting dependency means wait, not fail). `--force REASON` starts it anyway: a `force` event (the reason and the refusals) comes before the `start` event. `--by WHO` fills the events' `by`. A step without a step file, an empty reason or a bad `PLAN_TEST_NOW` exits 2. No git |
 | `done <step> <sha> [--note TEXT] [--force REASON] [--by WHO]` | marks a step done at a commit (7 to 64 lower-case hex digits) or `none`. The same commit again (or a sha that abbreviates it) changes nothing (exit 0, no git call). Else it runs the checks first (below: the git checks; `none` needs no repository). Refused, with nothing written (exit 3, the findings on stderr, each git check with its code): a step done at another commit (`E-DONE-CONFLICT`), a dropped one (`E-DONE-DROPPED`), `none` for a kind that `[steps] close_without_commit` does not list (`E-DONE-NONE`), a commit that does not exist (`V-SHA`) or that the integration branch does not reach (`V-ANCESTOR`), a dependency that is not done or whose commit is no ancestor of this one (`V-DEPS`). Recorded, never refused (warnings, on stderr): files outside the step's `may_change` and protected paths (`V-SCOPE`), a commit without the step's trailer (`V-TRAILER`), a waiting dependency of a kind in `[steps] proceed_past_waits` (`V-DEPS`), and uncommitted changes under its `may_change` (`V-LEFTOVER`, on stderr only). Then, in one write each: `status` and `commit` in its front matter (a verified edit, below) and the line `- <date>: done at <sha> (<note>) [warnings: <code> <msg>; ...]` as the last line of its `## Change log` section (before the blank lines and the next heading of level 1 or 2; the section is added at the end of the file when there is none); then a `done` event in `events.jsonl` (its note: the note and the recorded warnings). `--force REASON` records a refused step anyway: the line gets `[forced: <reason>; <the refusals>]` and a `force` event (the reason and the refusals) comes before the `done` event. `--by WHO` fills the events' `by`. An unknown step or a bad sha exits 2; git missing or no repository (with a sha) exits 4 |
 | `verify <step> [--sha SHA] \| --run N \| --range A..B [--record] [--by WHO]` | the git checks (below) as the gate after a run: of a step's commit (its recorded commit, or `--sha`: the commit checked as that step's, as `done` would), of the commits of run N (below: the commits of a run; the run's steps checked too), or of the commits B reaches and A does not. Each commit as `log` lists it (a commit whose steps record no `may_change` adds `(scope not recorded)`), its findings below it, then the steps' findings, then a summary line: `verify <target>: N commits: N scope checked, N scope not recorded, N naming no step; N errors, N warnings`. Every finding is an error except `V-LEFTOVER` (not for `--range`: a range is history) and a waiting dependency of a kind that proceeds past waits. Exit 0, or 1 on an error. A pure read; `--record` adds one `verify` event (its note: the summary without `verify `; its sha: the step's or the last commit's) and nothing else. No step, `--run` and `--range` together, an unknown step or run, a range that is not `A..B` or names no commit: exit 2 |
 | `who <path>` | the steps whose `may_change` matches a path as git reads the entries (below), each with the first entry that matches; companions do not count here. The path is relative to the repository; an absolute path under `[project] repo` works too |
@@ -106,15 +108,17 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `run <n>` | the run's steps in its order with status, kind, hours, title and the `run = true` fields; below each step that is not done or dropped its blockers (all of them), notes and gates; the hours, review lenses and look note. An unknown run is a usage error (exit 2) |
 | `graph [--mermaid] [--out DIR]` | the typed graph, derived on every call and never stored (below): each node with the edges that start at it, then the counts; `--mermaid`: one Mermaid flowchart per stage; `--out DIR` writes `DIR/graph.json` (what `--json` prints) and `DIR/graph.md` (what `--mermaid` prints) instead and says so. Without `--out` it writes nothing |
 | `log [--run N \| --range A..B]` | commits of the project repository, parents before children, one line each: the short sha, the commit date, its steps and its subject, then a summary line (`N commits: N with a trailer, N by a recorded commit, N naming no step`). A commit's steps are its trailer's values (`[git] trailer`; a trailer may list several ids, separated by commas; an id the plan does not have says `(not in the plan)`), else the steps that record it as their commit (the step file's `commit`, else the done file's; an abbreviation names the commit it starts; marked `(recorded)`), else `no step`. `--run N`: the commits of run N (below); `--range A..B`: what B reaches and A does not, as `git log A..B` (two revisions, each a sha, a branch, `HEAD~2`, ...); neither: the plan's commits, from the earliest commit a step names to the integration branch's tip. A run the plan does not have, a range that is not `A..B` or names no commit, an unknown branch: exit 2; git or the repository missing, or a git call failing: exit 4. Reads only |
+| `times [--run N] [--by-kind] [--remaining] [--source events\|git]` | actual times against the estimates (below: actual times). Without `--by-kind` and `--remaining`: a line naming the source, then each run's done steps (plan order), one line each: id, kind, the actual minutes, the estimate (`hours`), the ratio and where the time comes from (`events`, `git (includes waiting)`, or `no time: <why>`); the run's span (`span N min, <start> → <end>`, `(includes waiting)` when a step's time comes from git); then the gaps between runs (`gap run 1 → run 2: N min`) and a summary line (`N done steps: N with a time (N by events, N by git), N without`). `--by-kind`: per kind (the `[steps] kinds` order, then the others; `no kind` last) the number of steps with a ratio, the median ratio and its range, or `no reference`. `--remaining`: per run with an open step (open, in progress or waits) and in total, the open steps, their estimated hours and the remaining hours with their range, the steps whose kind has no reference and the steps without an estimate. `--run N`: only run N's steps, span, open steps and the kinds of its done steps (no gaps; the remaining time still uses every done step's ratio; without `--run` the kinds of the open steps are listed too). `--source events` or `git`: only that source; default: events, else git. An unknown run or source exits 2; git missing when a step needs it exits 4. Reads only |
 | `snapshot <label>` | copies the plan folder (without `.history/`, `graph/`, `archive/`) to `.history/<date>-<time>-<label>`, or with `-2`, `-3` ... added when that name is taken; prints the copy's path. The copy is made under a hidden temporary name and then renamed, so no snapshot replaces another and a crash leaves no half copy under a snapshot's name |
 
 **Exit codes:** 0 ok (also `ready` with nothing ready); 1 findings (`check` found an error, or with `--strict` any
 finding; `brief` or `affects` met an ambiguous alias; `affects` or `deps` of an unknown id); 2 usage or configuration
-error (argparse's errors among them; `brief` of a step without a step file, `run` or `ready --run` of an unknown run;
+error (argparse's errors among them; `brief` or `start` of a step without a step file, `run`, `ready --run` or
+`times --run` of an unknown run;
 `--json` on a command that changes state; `check --stage` of a stage the plan does not have; a `--plan` or `PLAN_DIR`
 folder that does not exist; `log`'s usage errors and a plan folder with its own `.git` but no `[project] repo`), and a
-malformed file (below); 3 refused state change (`done` refused, or a front-matter edit that would change more than it
-should); 4 environment (Python below 3.11; a write that fails, such as a full disk or a folder without write
+malformed file (below); 3 refused state change (`start` or `done` refused, or a front-matter edit that would change
+more than it should); 4 environment (Python below 3.11; a write that fails, such as a full disk or a folder without write
 permission; git not on `PATH`, no repository where `[project] repo` points or around the plan folder, a git call that
 fails or runs longer than 30 s), and a defect of plan.py itself: an exception no command expects prints one line,
 `plan.py: internal error: <type>: <message> (plan.py line N, in <function>); please report it`, and never exits 1,
@@ -123,8 +127,8 @@ missing; `verify` exits 1 on an error finding. A plan file of the wrong shape (v
 other commands answer with what they can read and show such a value as it is.
 
 **Global options**, before the command or after it: `--json` (below) and `--quiet`, which leaves out the lines that
-only sum up or confirm (`check`'s summary line, `done`'s and `graph --out`'s confirmation); results and findings stay,
-and it changes nothing in JSON.
+only sum up or confirm (`check`'s and `times`' summary line, `start`'s, `done`'s and `graph --out`'s confirmation);
+results and findings stay, and it changes nothing in JSON.
 
 ## Output: text, JSON and the order rule
 
@@ -132,7 +136,7 @@ Results go to stdout, diagnostics to stderr: the configuration's warnings (excep
 its findings), a refused or failed command's messages. `brief`, `ready`, `run` and `who` keep the baseline's text
 layout and only add lines.
 
-**`--json`** on `check`, `ready`, `brief`, `run`, `who`, `deps`, `affects`, `graph`, `log` and `verify` prints one JSON
+**`--json`** on `check`, `ready`, `brief`, `run`, `who`, `deps`, `affects`, `graph`, `log`, `verify` and `times` prints one JSON
 document
 whenever the command exits 0 or 1:
 
@@ -142,7 +146,7 @@ The keys come in this order; `ok` is true exactly when the exit code is 0; `erro
 findings as `{"code", "where", "step", "msg"}` (for every command but `check` and `verify` that is the configuration's
 warnings, and the errors that made it exit 1, with `data` null then); a git check's `V-` code may stand in either
 list, since the command sets its severity. On exit 2, 3 or 4 stdout stays empty and stderr says why;
-`done` and `snapshot` have no JSON (exit 2). The text is UTF-8, whatever the locale says (text output too), indented by
+`start`, `done` and `snapshot` have no JSON (exit 2). The text is UTF-8, whatever the locale says (text output too), indented by
 two spaces, with a list of plain values on one line. Values the plan holds as TOML dates become ISO text; `nan` and
 `inf` become text.
 
@@ -168,6 +172,7 @@ no value; a blocker, note or gate is `{"kind", "id", "reason"}`):
 | `graph` | `{"nodes": [...], "edges": [{"from", "to", "type"}]}` |
 | `log` | `{"run", "range", "commits": [{"sha", "parents", "author_date", "commit_date", "subject", "steps": [{"id", "via": "trailer" or "recorded", "known"}]}]}`: `run` and `range` as given (else null), commits parents before children, dates in strict ISO 8601 with their offset, a commit's steps in its trailer's order (recorded ones in plan order), `known` false for an id the plan does not have |
 | `verify` | `{"step", "sha", "run", "range", "commits": [log's commit + "scope": "checked", "not recorded", "no step" or "merge"], "counts": {"commits", "scope_checked", "scope_not_recorded", "no_step"}}`: `step`, `run` and `range` as given, `sha` the full sha a step's check used (else null); a step's commit lists the step with `via` `"given"` when `--sha` named it and the commit does not carry its trailer |
+| `times` | `{"source", "run", "steps": [{"id", "run", "kind", "status", "hours", "start", "end", "minutes", "source", "includes_waiting", "ratio", "note"}], "runs": [{"id", "start", "end", "minutes", "includes_waiting", "steps"}], "gaps": [{"from", "to", "minutes"}], "kinds": [{"kind", "steps", "median", "low", "high"}], "remaining": {"runs": [R], "total": R}}` with R = `{"id", "steps", "hours", "remaining": {"median", "low", "high"}, "no_reference": [{"kind", "steps", "hours"}], "no_estimate"}`: every section whatever the flags (they choose the text's sections); `source` and `run` as given (else null); the done steps in plan order (`hours` null without an estimate; `minutes`, `start`, `end`, `source` and `ratio` null without a time, `note` saying why); a run's `steps` is how many of its steps have a time; times in ISO 8601 with their offset; minutes whole, ratios and hours rounded to 2 decimals, the same numbers the text shows |
 
 ## The graph
 
@@ -196,7 +201,7 @@ the steps they depend on (a class per status), an arrow from each dependency, an
   `os.replace`; the new file keeps the old one's permissions. A reader, or a crash, sees the old file or the new one,
   never a part (a crash may leave the hidden temporary file behind; nothing reads it). `convert/notes.py` writes the
   same way.
-- **Read commands write nothing:** `check`, `ready`, `brief`, `run`, `who`, `affects`, `deps`, `log`, `verify` (and
+- **Read commands write nothing:** `check`, `ready`, `brief`, `run`, `who`, `affects`, `deps`, `log`, `times`, `verify` (and
   git runs read only, without optional locks; `verify --record` adds one line to `events.jsonl`) and `graph`, which
   writes its two files only where `--out` says. There is no plan-wide lock: one writer at a time.
 - **Front-matter edits are verified.** A step file is text that people edit, and `tomllib` cannot write TOML, so an
@@ -284,9 +289,38 @@ time); `verify` makes about as many, whatever the number of commits.
 the offset, to the second), `event` (`start`, `done`, `wait`, `resume`, `force`, `verify`), `step`, `sha`, `by` and
 `note`, in that order. Only state changes and `verify --record` write it, and only at its end: the old bytes and the
 new lines go through the atomic write, so the file only grows and a crash leaves the old file or the new one. `done`
-writes a `done` event (after a `force` event when it was forced); `verify --record` a `verify` event. Its clock is
+writes a `done` event (after a `force` event when it was forced); `start` a `start` event (after a `force` event when
+it was forced); `verify --record` a `verify` event. Its clock is
 the local time with its offset; the change-log line's date comes from the same clock. A file that is not JSON Lines
 stops the commands that read it (`verify`, `check --git`, `done` with a sha) with one line and exit 2.
+
+### Actual times and the remaining time
+
+`times` measures each done step (status `done`) in one of two ways:
+
+- **events**: from the first `start` event of the step's last round of work (a round ends with a `done` event) to its
+  last `done` event; the time between includes any wait.
+- **git**: from the commit before the step's recorded commit (the commit's first parent) to that commit, by author
+  date (it survives a rebase or an amend). Such a gap includes whatever happened before the step began (the waiting
+  between runs, a pause), so it is labelled `includes waiting`. No time when the step records no commit (`none`, a
+  done entry without one), the commit is not in the repository or has no commit before it, another step records the
+  same commit (several steps in one commit cannot be told apart), or the commit is older than the one before it.
+
+By default a step with a round of events is timed by its events, any other by git (and git is read only when such a
+step records a commit); `--source` takes only one of them. Minutes count as a clock shows them: each time is cut to
+its minute, so 09:58:40 to 10:01:05 is 3 minutes, and the minutes of consecutive steps add up to their span. A run's
+span runs from its earliest step start to its latest step end; by git a run starts where the one before ended, so the
+gaps between runs show only with events.
+
+**The ratio** of a step is its actual minutes against its estimate: the midpoint of `hours` [low, high], in minutes
+(`ratio = minutes / ((low + high) / 2 × 60)`; `hours` must be two finite numbers with 0 ≤ low ≤ high and high > 0,
+else the step has no estimate). A kind's **reference** is the ratios of its done steps: the median (the middle one, or
+the mean of the two middle ones; Python's `statistics.median`) and the range (the lowest and the highest). An open
+step's **remaining time** is its kind's median ratio times the midpoint of its hours, its range the kind's lowest and
+highest ratio times that midpoint; the sums per run and in total are those of the steps whose kind has a reference. A
+kind none of whose done steps has a ratio has **no reference**: its open steps are listed apart with their hours, and
+so are open steps without an estimate. The reference always comes from every done step of the plan, also with
+`--run N`.
 
 ## Readiness: blockers, notes and gates
 
@@ -402,6 +436,7 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-MENTION-IGNORE` (an ignore directive names an unknown id), `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
 | queries (exit 1, on stderr or in the JSON) | `E-ID-UNKNOWN` (`affects` or `deps` of an id the plan does not have, or `affects` of a section number its file does not have) |
 | file scope (`may_change`) | `E-GLOB-SYNTAX`, `E-GLOB-SEGMENT`, `E-GLOB-BAREDIR` |
+| `start` refuses (exit 3, on stderr) | `E-START-STATUS` (a step that is done, dropped or waits), `E-START-BLOCKED` (one per blocker, its kind in brackets) |
 | `done` refuses (exit 3, on stderr) | `E-DONE-CONFLICT` (done at another commit), `E-DONE-DROPPED`, `E-DONE-NONE` (`none` for a kind that must close with a commit); and the git checks `V-SHA`, `V-ANCESTOR`, `V-DEPS` |
 | the git checks (`done`, `verify`, `check --git`; the command sets the severity) | `V-SHA`, `V-ANCESTOR`, `V-TRAILER`, `V-DEPS`, `V-SCOPE`, `V-ORPHAN`, `V-LEFTOVER` |
 
@@ -454,7 +489,11 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   `V-TRAILER` and a waiting dependency in the change-log line and the event, `none` by kind or forced, git missing,
   the events file and the fixed-time hook; `verify` per step, run and range in text and JSON with goldens, a rename
   into scope, companions, a step without `may_change`, leftovers, `--record`, three concurrent calls that leave the
-  plan as it was; `check --git`), on one replayed invented history per class.
+  plan as it was; `check --git`), on one replayed invented history per class, and `test_times.py` (`start`: in
+  progress and its event, a no-op the second time, refused for a blocker, a waiting dependency, a done or dropped
+  step, forced with its event, usage errors; `times`: events, else git, the gap that includes waiting, a shared commit,
+  spans, gaps, kinds, the remaining time with a kind without reference, `--run`, `--source` without git, goldens in
+  text and JSON; `start` then `done` timed by the events), on one replayed invented history per class.
 - `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_mentions.py` (the decision
   register, the mention grammar, ignore directives, text fields), `test_blockers.py` (readiness, externals, gates,
   notes, the schedule checks, cycles, and `ready` against a brute-force definition on 200 seeded random plans),
@@ -502,6 +541,7 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `globs` | `may_change` entries in every form check reports, six it accepts, and `[git] companions` | (v1) 12 errors: `E-GLOB-SEGMENT` 4, `E-GLOB-BAREDIR` 1, `E-GLOB-SYNTAX` 7 |
 | `rich-sample` | five steps, eight decisions, one stage, project fields, a numbered-sections file, scanned files, a brief preamble; invented content | a valid plan (0 errors, 0 warnings) for goldens |
 | `git-link` | two runs of five steps and a done entry, commits recorded as invented shas, `repo = "../repo"`; the tests replay an invented log next to it | (v1) `log`: trailers, recorded commits, a merge, a fix commit for two steps, the commits of each run |
+| `times` | three runs: a done entry without kind and hours on the log's root commit, done steps of four kinds with different estimates, a docs step done without a commit, an `events.jsonl` with synthetic start and done events (and a start of the step in progress), an open run with a kind no done step has; the tests replay an invented log over three days | (v1) `start`, and `times` by events, by git and both |
 | `verify` | two runs: a done entry without `may_change`, a step whose commit adds a file and a folder with their sidecars, one whose commit renames a file into its scope, one whose commit has no trailer, touches a protected path and adds a file outside its scope, an open step behind it, a waiting step, a review that proceeds past it, a docs step that may close without a commit; `[git] companions` and `protected`; the tests replay an invented log (with a commit that names no step and a side line the branch does not reach) | (v1) the git checks of `done`, `verify` and `check --git` |
 
 ## Local data: tests/local/

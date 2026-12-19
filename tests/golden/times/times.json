@@ -1,0 +1,227 @@
+{
+  "schema": "plan/1",
+  "command": "times",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "source": null,
+    "run": null,
+    "steps": [
+      {
+        "id": "T-0",
+        "run": 1,
+        "kind": null,
+        "status": "done",
+        "hours": null,
+        "start": null,
+        "end": null,
+        "minutes": null,
+        "source": null,
+        "includes_waiting": false,
+        "ratio": null,
+        "note": "its commit <c0> has no commit before it"
+      },
+      {
+        "id": "T-1",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [1.0, 2.0],
+        "start": "2026-03-02T09:00:00+01:00",
+        "end": "2026-03-02T09:30:00+01:00",
+        "minutes": 30,
+        "source": "git",
+        "includes_waiting": true,
+        "ratio": 0.33,
+        "note": ""
+      },
+      {
+        "id": "T-2",
+        "run": 1,
+        "kind": "build",
+        "status": "done",
+        "hours": [0.5, 1.5],
+        "start": "2026-03-02T09:30:00+01:00",
+        "end": "2026-03-02T10:10:40+01:00",
+        "minutes": 40,
+        "source": "git",
+        "includes_waiting": true,
+        "ratio": 0.67,
+        "note": ""
+      },
+      {
+        "id": "REV-1",
+        "run": 1,
+        "kind": "review",
+        "status": "done",
+        "hours": [1.0, 1.0],
+        "start": "2026-03-02T10:10:40+01:00",
+        "end": "2026-03-02T11:00:00+01:00",
+        "minutes": 50,
+        "source": "git",
+        "includes_waiting": true,
+        "ratio": 0.83,
+        "note": ""
+      },
+      {
+        "id": "T-3",
+        "run": 2,
+        "kind": "build",
+        "status": "done",
+        "hours": [2.0, 3.0],
+        "start": "2026-03-03T08:15:30+01:00",
+        "end": "2026-03-03T09:01:10+01:00",
+        "minutes": 46,
+        "source": "events",
+        "includes_waiting": false,
+        "ratio": 0.31,
+        "note": ""
+      },
+      {
+        "id": "T-4",
+        "run": 2,
+        "kind": "build",
+        "status": "done",
+        "hours": [0.25, 0.75],
+        "start": "2026-03-03T09:00:00+01:00",
+        "end": "2026-03-03T09:20:00+01:00",
+        "minutes": 20,
+        "source": "git",
+        "includes_waiting": true,
+        "ratio": 0.67,
+        "note": ""
+      },
+      {
+        "id": "T-5",
+        "run": 2,
+        "kind": "docs",
+        "status": "done",
+        "hours": [0.5, 1.0],
+        "start": "2026-03-03T09:25:00+01:00",
+        "end": "2026-03-03T09:55:59+01:00",
+        "minutes": 30,
+        "source": "events",
+        "includes_waiting": false,
+        "ratio": 0.67,
+        "note": ""
+      },
+      {
+        "id": "REV-2",
+        "run": 2,
+        "kind": "review",
+        "status": "done",
+        "hours": [1.0, 2.0],
+        "start": "2026-03-03T09:20:00+01:00",
+        "end": "2026-03-03T10:30:00+01:00",
+        "minutes": 70,
+        "source": "git",
+        "includes_waiting": true,
+        "ratio": 0.78,
+        "note": ""
+      }
+    ],
+    "runs": [
+      {
+        "id": 1,
+        "start": "2026-03-02T09:00:00+01:00",
+        "end": "2026-03-02T11:00:00+01:00",
+        "minutes": 120,
+        "includes_waiting": true,
+        "steps": 3
+      },
+      {
+        "id": 2,
+        "start": "2026-03-03T08:15:30+01:00",
+        "end": "2026-03-03T10:30:00+01:00",
+        "minutes": 135,
+        "includes_waiting": true,
+        "steps": 4
+      }
+    ],
+    "gaps": [
+      {
+        "from": 1,
+        "to": 2,
+        "minutes": 1275
+      }
+    ],
+    "kinds": [
+      {
+        "kind": "build",
+        "steps": 4,
+        "median": 0.5,
+        "low": 0.31,
+        "high": 0.67
+      },
+      {
+        "kind": "review",
+        "steps": 2,
+        "median": 0.81,
+        "low": 0.78,
+        "high": 0.83
+      },
+      {
+        "kind": "docs",
+        "steps": 1,
+        "median": 0.67,
+        "low": 0.67,
+        "high": 0.67
+      },
+      {
+        "kind": "refresh",
+        "steps": 0,
+        "median": null,
+        "low": null,
+        "high": null
+      },
+      {
+        "kind": null,
+        "steps": 0,
+        "median": null,
+        "low": null,
+        "high": null
+      }
+    ],
+    "remaining": {
+      "runs": [
+        {
+          "id": 3,
+          "steps": ["T-6", "T-7", "T-8", "T-9", "REV-3"],
+          "hours": [4.5, 8.0],
+          "remaining": {
+            "median": 3.13,
+            "low": 2.28,
+            "high": 3.88
+          },
+          "no_reference": [
+            {
+              "kind": "refresh",
+              "steps": ["T-7"],
+              "hours": [0.5, 1.0]
+            }
+          ],
+          "no_estimate": []
+        }
+      ],
+      "total": {
+        "id": null,
+        "steps": ["T-6", "T-7", "T-8", "T-9", "REV-3"],
+        "hours": [4.5, 8.0],
+        "remaining": {
+          "median": 3.13,
+          "low": 2.28,
+          "high": 3.88
+        },
+        "no_reference": [
+          {
+            "kind": "refresh",
+            "steps": ["T-7"],
+            "hours": [0.5, 1.0]
+          }
+        ],
+        "no_estimate": []
+      }
+    }
+  }
+}

@@ -48,6 +48,8 @@ STEP = {'id': str, 'title': TEXT, 'stage': TEXT, 'run': Maybe(int), 'kind': TEXT
         'hours': Maybe([NUM])}
 BLOCKER = {'kind': OneOf(('dep', 'decision', 'external', 'waits', 'gate')), 'id': str, 'reason': str}
 READINESS = {'blockers': [BLOCKER], 'notes': [BLOCKER], 'gates': [BLOCKER]}
+REMAINING = {'id': Maybe(int), 'steps': [str], 'hours': [NUM], 'remaining': {'median': NUM, 'low': NUM, 'high': NUM},
+             'no_reference': [{'kind': TEXT, 'steps': [str], 'hours': [NUM]}], 'no_estimate': [str]}
 DATA = {
     'check': {'counts': {'step_files': int, 'done_entries': int, 'decisions': int, 'externals': int, 'runs': int,
                          'sections': Mapping(int)},
@@ -76,6 +78,14 @@ DATA = {
          'steps': [{'id': str, 'via': OneOf(('trailer', 'recorded', 'given')), 'known': bool}],
          'scope': OneOf(('checked', 'not recorded', 'no step', 'merge'))}],
         'counts': {'commits': int, 'scope_checked': int, 'scope_not_recorded': int, 'no_step': int}},
+    'times': {'source': Maybe(OneOf(('events', 'git'))), 'run': Maybe(int), 'steps': [
+        {'id': str, 'run': Maybe(int), 'kind': TEXT, 'status': OneOf(('done',)), 'hours': Maybe([NUM]),
+         'start': TEXT, 'end': TEXT, 'minutes': Maybe(int), 'source': Maybe(OneOf(('events', 'git'))),
+         'includes_waiting': bool, 'ratio': Maybe(NUM), 'note': str}],
+        'runs': [{'id': int, 'start': str, 'end': str, 'minutes': int, 'includes_waiting': bool, 'steps': int}],
+        'gaps': [{'from': int, 'to': int, 'minutes': int}],
+        'kinds': [{'kind': TEXT, 'steps': int, 'median': Maybe(NUM), 'low': Maybe(NUM), 'high': Maybe(NUM)}],
+        'remaining': {'runs': [REMAINING], 'total': REMAINING}},
 }
 TARGETS = {     # affects: the target's shape by data.type
     'decision': {'id': str, 'value': ANY, 'status': TEXT, 'meaning': TEXT},

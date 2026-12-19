@@ -1,0 +1,9 @@
+by kind: the median ratio and its range
+  build        4 steps   median 0.5  range 0.31-0.67
+  review       2 steps   median 0.81  range 0.78-0.83
+  docs         1 step    median 0.67  range 0.67-0.67
+  refresh      no reference
+  no kind      no reference
+remaining: each open step's kind's median ratio times the midpoint of its hours (range: the kind's lowest and highest ratio)
+  run 3    5 open steps, 4.5-8 h estimated: 3.13 h (2.28-3.88 h); no reference: refresh (T-7, 0.5-1 h)
+  total    5 open steps, 4.5-8 h estimated: 3.13 h (2.28-3.88 h); no reference: refresh (T-7, 0.5-1 h)

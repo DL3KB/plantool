@@ -1,0 +1,15 @@
+source: events, else git; minutes as the clock shows them; ratio: minutes against the midpoint of hours
+run 1  The first lantern
+  T-0          -              - min   no estimate  ratio -     no time: its commit <c0> has no commit before it
+  T-1          build         30 min         1-2 h  ratio 0.33  git (includes waiting)
+  T-2          build         40 min     0.5-1.5 h  ratio 0.67  git (includes waiting)
+  REV-1        review        50 min         1-1 h  ratio 0.83  git (includes waiting)
+  span 120 min, 2026-03-02 09:00 → 11:00 (includes waiting)
+run 2  The second lantern
+  T-3          build         46 min         2-3 h  ratio 0.31  events
+  T-4          build         20 min   0.25-0.75 h  ratio 0.67  git (includes waiting)
+  T-5          docs          30 min       0.5-1 h  ratio 0.67  events
+  REV-2        review        70 min         1-2 h  ratio 0.78  git (includes waiting)
+  span 135 min, 2026-03-03 08:15 → 10:30 (includes waiting)
+gap run 1 → run 2: 1275 min
+8 done steps: 7 with a time (2 by events, 5 by git), 1 without

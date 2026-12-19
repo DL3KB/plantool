@@ -1,0 +1,5 @@
+{"ts": "2026-03-03T08:15:30+01:00", "event": "start", "step": "T-3", "sha": "", "by": "agent", "note": ""}
+{"ts": "2026-03-03T09:01:10+01:00", "event": "done", "step": "T-3", "sha": "4444444", "by": "agent", "note": ""}
+{"ts": "2026-03-03T09:25:00+01:00", "event": "start", "step": "T-5", "sha": "", "by": "agent", "note": ""}
+{"ts": "2026-03-03T09:55:59+01:00", "event": "done", "step": "T-5", "sha": "none", "by": "agent", "note": ""}
+{"ts": "2026-03-03T10:40:00+01:00", "event": "start", "step": "T-8", "sha": "", "by": "agent", "note": ""}
