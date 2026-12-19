@@ -958,6 +958,9 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   that step removes the marker (an unexpected success fails the suite).
 - `tests/local/` (git-ignored) holds a real project's data and the tests that assert its facts (below). Without it
   those tests do not exist and `tests/test_local.py` reports one skip. Nothing from a real project is committed.
+- `python3 -I tools/compare.py --old TOOL --new TOOL --plan DIR [--config FILE] [--paths FILE] [--out DIR]` runs two
+  tool files side by side on one plan folder (`check`, `ready --all`, every `brief`, `run` and `who`, `graph`) and
+  calls each output equal, a superset (every old line, in order) or different; its docstring has the details.
 
 `tests/fixtures/` holds synthetic plan folders in the baseline layout, each with the `plan.toml` v1 will read:
 
