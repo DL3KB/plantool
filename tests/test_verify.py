@@ -17,7 +17,7 @@ from pathlib import Path
 
 import replay
 from plantest import (PLAN_PY, PlanTestCase, clean_env, link_plan, load_module, make_repo, read_front_matter,
-                      requires_git, tree_bytes)
+                      requires_git, shared, tree_bytes)
 from test_output import envelope
 
 V1 = load_module(PLAN_PY)
@@ -106,21 +106,21 @@ M\tsrc/Bell.cs
 
 @requires_git
 class History(PlanTestCase):
-    """The scratch history, built once for the class; self.plan_copy() gives a plan of one's own pointed at it."""
+    """The scratch history, built once for the module's classes (plantest.shared); self.plan_copy() gives a plan of
+    one's own pointed at it."""
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp(prefix='plantest-verify-'))
-        cls.records = replay.parse_log(LOG)
-        cls.shas = replay.replay(cls.records, cls.tmp / 'repo', checkout=True)
+        def build():
+            tmp = Path(tempfile.mkdtemp(prefix='plantest-verify-'))
+            records = replay.parse_log(LOG)
+            return tmp, (tmp, records, replay.replay(records, tmp / 'repo', checkout=True))
+
+        cls.tmp, cls.records, cls.shas = shared('test_verify.History', build)
         cls.repo = cls.tmp / 'repo'
         cls.c = {r.sha[0]: cls.shas[r.sha] for r in cls.records}         # '1' -> the replayed c1, ...
         cls.c['0'] = cls.shas['0' * 40]
         cls.s = {k: v[:7] for k, v in cls.c.items()}
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def plan_copy(self, edits=()):
         """A copy of the fixture verify pointed at the class's repository; edits: (file, old, new) text changes."""
@@ -330,10 +330,15 @@ class Verify(History):
                 self.assertGolden(f'verify/{name}', res.out, replace=self.labels())
 
     def test_run_2_orphans_both_ways(self):
+        """Run 2 starts after run 1's last step commit: c3 and c4 name no step yet (T-3 records no commit) and belong
+        to it (orphans; c3's protected path is reported too); its open steps T-4 and REV-1 have trailer commits."""
         plan = self.plan_copy()
         data = envelope(self.run_v(plan, '--json', 'verify', '--run', '2'), 'verify')
-        self.assertEqual([c['sha'] for c in data['data']['commits']], [self.c['5'], self.c['6']])
-        self.assertEqual([(e['code'], e['step']) for e in data['errors']], [('V-ORPHAN', 'REV-1'), ('V-ORPHAN', 'T-4')])
+        self.assertEqual([c['sha'] for c in data['data']['commits']], [self.c[k] for k in '3456'])
+        self.assertEqual(sorted((e['code'], e['step'], e['where']) for e in data['errors']), sorted([
+            ('V-ORPHAN', '', f'commit {self.s["3"]}'), ('V-SCOPE', '', f'commit {self.s["3"]}'),
+            ('V-ORPHAN', '', f'commit {self.s["4"]}'), ('V-ORPHAN', 'REV-1', 'steps/REV-1.md'),
+            ('V-ORPHAN', 'T-4', 'steps/T-4.md')]))
         self.assertFalse(data['ok'])
 
     def test_leftovers_are_a_warning(self):
@@ -423,6 +428,310 @@ class CheckGit(History):
         self.assertRegex(errors[1], r'^ERROR: steps/T-2\.md: V-SHA T-2 is done at deadbee, which names no commit in '
                                     r'\S+repo$')
         self.assertEqual(len(errors), 2)
+
+
+
+# The run 2 review's history (GIT-2, GIT-3, GIT-5, GIT-11): run 1 is c1 (T-1); c2 names no step and changes a protected
+# path between the runs; c3 is run 2's T-3 on a line forked from the base before run 1, which c4 (no step) merges; c5
+# is T-2; c6 is a side line (no step) with a protected path, a path outside T-2's scope and one inside, which c7 merges
+# with T-2's trailer; c8 is a side line that c9 merges, an "evil" merge (no step) that adds a protected path and a
+# path of its own (tests/replay.py gives a merge its first parent's tree and its own listed changes, each with new
+# content: a merge that lists a side line's path changes it against both parents, so c4 and c9 list none of those);
+# ca is run 3's T-4 and a fix of run 1's T-1 (two trailers); cb names no step after run 3's last step; cc's trailer
+# names only an id the plan does not have.
+RUNS_LOG = """# An invented log in the format of tests/local/real-commits.txt.
+@@commit 0000000000000000000000000000000000000000
+@@parents
+@@author-date 2026-04-01T09:00:00+02:00
+@@commit-date 2026-04-01T09:00:00+02:00
+@@subject The base
+@@body
+@@end-body
+
+A\tsrc/base.txt
+@@commit 1111111111111111111111111111111111111111
+@@parents 0000000000000000000000000000000000000000
+@@author-date 2026-04-01T10:00:00+02:00
+@@commit-date 2026-04-01T10:00:00+02:00
+@@subject Run 1: the frame
+@@body
+Plan-Step: T-1
+@@end-body
+
+A\tsrc/a1.txt
+@@commit 2222222222222222222222222222222222222222
+@@parents 1111111111111111111111111111111111111111
+@@author-date 2026-04-01T11:00:00+02:00
+@@commit-date 2026-04-01T11:00:00+02:00
+@@subject Between the runs: a hand edit
+@@body
+@@end-body
+
+A\tSettings/hand.asset
+@@commit 3333333333333333333333333333333333333333
+@@parents 0000000000000000000000000000000000000000
+@@author-date 2026-04-01T11:30:00+02:00
+@@commit-date 2026-04-01T11:30:00+02:00
+@@subject Run 2: the side part, on an old line
+@@body
+Plan-Step: T-3
+@@end-body
+
+A\tside/s1.txt
+@@commit 4444444444444444444444444444444444444444
+@@parents 2222222222222222222222222222222222222222 3333333333333333333333333333333333333333
+@@author-date 2026-04-02T09:00:00+02:00
+@@commit-date 2026-04-02T09:00:00+02:00
+@@subject Merge the side part
+@@body
+@@end-body
+@@commit 5555555555555555555555555555555555555555
+@@parents 4444444444444444444444444444444444444444
+@@author-date 2026-04-02T10:00:00+02:00
+@@commit-date 2026-04-02T10:00:00+02:00
+@@subject Run 2: the glass
+@@body
+Plan-Step: T-2
+@@end-body
+
+A\tsrc/a2.txt
+@@commit 6666666666666666666666666666666666666666
+@@parents 5555555555555555555555555555555555555555
+@@author-date 2026-04-02T10:30:00+02:00
+@@commit-date 2026-04-02T10:30:00+02:00
+@@subject A feature line
+@@body
+@@end-body
+
+A\tSettings/x.asset
+A\tother/out.txt
+A\tsrc/feat.txt
+@@commit 7777777777777777777777777777777777777777
+@@parents 5555555555555555555555555555555555555555 6666666666666666666666666666666666666666
+@@author-date 2026-04-02T11:00:00+02:00
+@@commit-date 2026-04-02T11:00:00+02:00
+@@subject Merge the feature line
+@@body
+Plan-Step: T-2
+@@end-body
+
+A\tSettings/x.asset
+A\tother/out.txt
+A\tsrc/feat.txt
+@@commit 8888888888888888888888888888888888888888
+@@parents 7777777777777777777777777777777777777777
+@@author-date 2026-04-03T09:00:00+02:00
+@@commit-date 2026-04-03T09:00:00+02:00
+@@subject Another line
+@@body
+@@end-body
+
+A\tside/e.txt
+@@commit 9999999999999999999999999999999999999999
+@@parents 7777777777777777777777777777777777777777 8888888888888888888888888888888888888888
+@@author-date 2026-04-03T10:00:00+02:00
+@@commit-date 2026-04-03T10:00:00+02:00
+@@subject Merge another line, with changes of its own
+@@body
+@@end-body
+
+A\tzz/evil.txt
+A\tSettings/evil.asset
+@@commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+@@parents 9999999999999999999999999999999999999999
+@@author-date 2026-04-03T11:00:00+02:00
+@@commit-date 2026-04-03T11:00:00+02:00
+@@subject Run 3: the handle, and run 1's frame fixed
+@@body
+Plan-Step: T-4
+Plan-Step: T-1
+@@end-body
+
+M\tsrc/a1.txt
+@@commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+@@parents aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+@@author-date 2026-04-03T12:00:00+02:00
+@@commit-date 2026-04-03T12:00:00+02:00
+@@subject After run 3's last step
+@@body
+@@end-body
+
+A\tother/late.txt
+@@commit cccccccccccccccccccccccccccccccccccccccc
+@@parents bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+@@author-date 2026-04-03T12:30:00+02:00
+@@commit-date 2026-04-03T12:30:00+02:00
+@@subject A trailer that names no step of the plan
+@@body
+Plan-Step: T-1 T-2
+@@end-body
+
+M\tother/late.txt
+"""
+RUNS_STEPS = {    # id: (run, kind, status, commit, may_change)
+    'T-1': (1, 'build', 'done', '1111111', ['src/**']), 'T-2': (2, 'build', 'done', '5555555', ['src/**']),
+    'T-3': (2, 'build', 'done', '3333333', ['side/**']), 'T-5': (2, 'build', 'done', '', ['src/**']),
+    'T-6': (2, 'docs', 'done', 'none', []), 'T-7': (2, 'build', 'done', 'none', ['src/**']),
+    'T-4': (3, 'build', 'done', 'aaaaaaa', ['src/**']), 'T-8': (3, 'build', 'open', '', ['src/**'])}
+
+
+@requires_git
+class RunsAndMerges(PlanTestCase):
+    """The commits of a run as an exact partition of the branch, merges in the scope check, and done steps that no
+    commit names (the run 2 review's GIT-2, GIT-3, GIT-5 and GIT-11)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix='plantest-runs-'))
+        records = replay.parse_log(RUNS_LOG)
+        shas = replay.replay(records, cls.tmp / 'repo', checkout=True)
+        cls.c = {r.sha[0]: shas[r.sha] for r in records}
+        cls.s = {k: v[:7] for k, v in cls.c.items()}
+        cls.plan_dir = cls.tmp / 'plan'
+        files = {'plan.toml': '[ids]\nstep = [\'T-\\d+\']\n\n[steps]\nkinds = ["build", "docs"]\n'
+                              'close_without_commit = ["docs"]\n\n[project]\nrepo = "../repo"\nbranch = "main"\n\n'
+                              '[git]\nprotected = ["Settings/**"]\n',
+                 'decisions.toml': '', 'stages/order.toml': 'order = ["S1"]\n',
+                 'stages/S1.toml': '[[stage]]\nid = "S1"\ntitle = "Lamps"\n' + ''.join(
+                     f'\n[[run]]\nid = {n}\nstage = "S1"\ntitle = "Run {n}"\nsteps = {json.dumps(ids)}\n'
+                     for n, ids in ((1, ['T-1']), (2, ['T-2', 'T-3', 'T-5', 'T-6', 'T-7']), (3, ['T-4', 'T-8']))),
+                 'events.jsonl': json.dumps({'ts': '2026-04-02T12:00:00+02:00', 'event': 'force', 'step': 'T-7',
+                                             'sha': 'none', 'by': '', 'note': 'built by hand'}) + '\n'}
+        for sid, (run, kind, status, commit, scope) in RUNS_STEPS.items():
+            files[f'steps/{sid}.md'] = (
+                f'+++\nid = "{sid}"\ntitle = "{sid}"\nstage = "S1"\nrun = {run}\nkind = "{kind}"\nstatus = "{status}"\n'
+                f'commit = "{commit}"\nhours = [0.5, 1.0]\ndepends_on = []\nneeds = []\ndecisions = []\n'
+                f'may_change = {json.dumps(scope)}\ntests = []\nstop_rules = []\n+++\n{sid}.\n')
+        for rel, text in files.items():
+            (cls.plan_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+            (cls.plan_dir / rel).write_text(text, encoding='utf-8')
+        replay.remap_recorded(cls.plan_dir, shas)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_json(self, *args):
+        res = self.plan(self.plan_dir, '--json', *args, env={'PLAN_TEST_NOW': NOW})
+        return envelope(res, args[0])
+
+    def test_every_commit_after_the_first_belongs_to_exactly_one_run(self):
+        runs = {n: [c['sha'] for c in self.run_json('log', '--run', str(n))['data']['commits']] for n in (1, 2, 3)}
+        self.assertEqual(runs[1], [self.c['1']], 'run 3\'s fix commit of T-1 is run 3\'s, not run 1\'s')
+        self.assertEqual(sorted(runs[2]), sorted(self.c[k] for k in '234567'),
+                         'the commit between the runs, the old line of T-3 without run 1, the merges')
+        self.assertEqual(sorted(runs[3]), sorted(self.c[k] for k in '89abc'), 'up to the tip')
+        self.assertEqual(sorted(sum(runs.values(), [])), sorted(v for k, v in self.c.items() if k != '0'))
+
+    def test_merges_no_step_commits_and_done_steps_no_commit_names(self):
+        two = self.run_json('verify', '--run', '2')
+        got = sorted((f['where'], f['code'], f['msg']) for f in two['errors'])
+        w = {k: f'commit {v}' for k, v in self.s.items()}
+        self.assertEqual(got, sorted([
+            (w['2'], 'V-ORPHAN', 'names no step: no trailer, and no step records it'),
+            (w['2'], 'V-SCOPE', 'Settings/hand.asset: a protected path ([git] protected)'),
+            (w['6'], 'V-ORPHAN', 'names no step: no trailer, and no step records it'),
+            (w['6'], 'V-SCOPE', 'Settings/x.asset: a protected path ([git] protected)'),
+            (w['7'], 'V-SCOPE', 'Settings/x.asset: a protected path ([git] protected); outside the may_change of T-2'),
+            (w['7'], 'V-SCOPE', 'other/out.txt: outside the may_change of T-2'),
+            ('steps/T-5.md', 'V-ORPHAN', 'T-5 is done in the plan, but no commit names it: it records no commit, no '
+                                         'commit of the run carries its trailer, and its kind does not close without '
+                                         'a commit')]), 'T-6 (docs) and T-7 (forced) are no orphans')
+        three = self.run_json('verify', '--run', '3')
+        got = sorted((f['where'], f['code'], f['msg']) for f in three['errors'])
+        self.assertEqual(got, sorted([
+            (w['8'], 'V-ORPHAN', 'names no step: no trailer, and no step records it'),
+            (w['9'], 'V-SCOPE', 'Settings/evil.asset: a protected path ([git] protected), changed by a merge that '
+                                'names no step'),
+            (w['9'], 'V-SCOPE', 'zz/evil.txt: changed by a merge that names no step (a change of its own, against '
+                                'every parent)'),
+            (w['b'], 'V-ORPHAN', 'names no step: no trailer, and no step records it'),
+            (w['c'], 'V-TRAILER', 'names T-1 T-2, which is not in the plan')]),
+            'the clean merge c4 has nothing of its own; cc gets one finding')
+        self.assertEqual(three['data']['counts'], {'commits': 5, 'scope_checked': 1, 'scope_not_recorded': 0,
+                                                   'no_step': 3})
+
+    def test_done_at_a_merge_checks_what_it_brings_in(self):
+        plan = self.fixture_copy()
+        res = self.plan(plan, 'done', 'T-8', self.s['7'], env={'PLAN_TEST_NOW': NOW})
+        self.assertEqual((res.code, res.out), (0, f'T-8: done at {self.s["7"]}\n'), res.text)
+        warns = ['V-TRAILER carries no "Plan-Step: T-8" trailer',
+                 'V-SCOPE Settings/x.asset: a protected path ([git] protected); outside the may_change of T-8',
+                 'V-SCOPE other/out.txt: outside the may_change of T-8']
+        self.assertEqual(res.err, ''.join(f'warning: commit {self.s["7"]}: {x}\n' for x in warns))
+        self.assertTrue((plan / 'steps' / 'T-8.md').read_text(encoding='utf-8').endswith(
+            f'- 2026-02-03: done at {self.s["7"]} [warnings: {"; ".join(warns)}]\n'))
+
+    def fixture_copy(self):
+        dst = self.tempdir()
+        shutil.copytree(self.plan_dir, dst / 'plan')
+        text = (dst / 'plan' / 'plan.toml').read_text(encoding='utf-8')
+        repo = json.dumps(str(self.tmp / 'repo'))
+        (dst / 'plan' / 'plan.toml').write_text(text.replace('repo = "../repo"', f'repo = {repo}'), encoding='utf-8')
+        return dst / 'plan'
+
+
+
+@requires_git
+class OddRepositories(PlanTestCase):
+    """Paths with line breaks or bytes that are not UTF-8 (the run 2 review's GIT-8 and SAF-7), and a filter program
+    that git status cannot run (SAF-10). The plan (fixture d4: T-1, open, may_change src/**) sits inside a scratch
+    repository whose last commit carries T-1's trailer."""
+
+    def repo_with(self, paths, files=None):
+        repo = self.tempdir() / 'repo'
+        make_repo(repo, dict({'src/lamp.txt': 'lamp\n'}, **(files or {})), 'Start\n')
+        if paths:
+            blob = subprocess.run(['git', 'hash-object', '-w', '--stdin'], input=b'odd\n', cwd=repo, env=clean_env(),
+                                  capture_output=True, check=True).stdout.decode().strip()
+            subprocess.run(['git', 'update-index', '-z', '--add', '--index-info'], cwd=repo, env=clean_env(),
+                           input=b''.join(b'100644 %s\t%s\0' % (blob.encode(), p) for p in paths), check=True)
+            subprocess.run(['git', 'commit', '-q', '-m', 'Odd paths\n\nPlan-Step: T-1'], cwd=repo, env=clean_env(),
+                           capture_output=True, check=True)
+        sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=repo, env=clean_env(), capture_output=True,
+                             text=True, check=True).stdout.strip()
+        return repo, sha, self.fixture('d4', parent=repo, dest_name='plan')
+
+    def test_paths_are_quoted_and_every_line_stays_one_line(self):
+        repo, sha, plan = self.repo_with([b'docs/x\n## Forged heading\n- 2026-01-01: done at deadbee.md',
+                                          b'docs/bad\xff\xfe.md', b'out/tab\there.txt'])
+        res = self.plan(plan, '--json', 'verify', 'T-1', '--sha', sha[:7])
+        self.assertEqual(res.code, 1, res.text)
+        res.out.encode('utf-8')                                  # no lone surrogate: the output is UTF-8
+        msgs = sorted(f['msg'] for f in json.loads(res.out)['errors'])
+        self.assertEqual(msgs, ['"docs/bad\\377\\376.md": outside the may_change of T-1',
+                                '"docs/x\\n## Forged heading\\n- 2026-01-01: done at deadbee.md": outside the '
+                                'may_change of T-1', '"out/tab\\there.txt": outside the may_change of T-1'])
+        text = self.plan(plan, 'verify', 'T-1', '--sha', sha[:7]).out.splitlines()
+        self.assertEqual(len(text), 1 + 3 + 1, text)
+        step = plan / 'steps' / 'T-1.md'
+        old = step.read_text(encoding='utf-8')
+        res = self.plan(plan, 'done', 'T-1', sha[:7])
+        self.assertEqual(res.code, 0, res.text)
+        new = step.read_text(encoding='utf-8')
+        self.assertEqual(new.splitlines()[:-3], old.replace('status = "open"\ncommit = ""',
+                                                          f'status = "done"\ncommit = "{sha[:7]}"').splitlines())
+        self.assertEqual(new.splitlines()[-3:-1], ['', '## Change log'])
+        self.assertTrue(new.splitlines()[-1].startswith(f'- '), new)
+        self.assertEqual([x for x in new.splitlines() if x.startswith('#')], ['## Change log'])
+        self.assertEqual(read_front_matter(step)['status'], 'done')
+
+    def test_a_filter_git_status_cannot_run_leaves_a_warning(self):
+        repo, sha, plan = self.repo_with([], {'src/Lamp.cs': 'lamp\n', '.gitattributes': '*.cs filter=gone\n'})
+        subprocess.run(['git', 'commit', '-q', '--allow-empty', '-m', 'Wire\n\nPlan-Step: T-1'], cwd=repo,
+                       env=clean_env(), check=True)
+        sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=repo, env=clean_env(), capture_output=True, text=True,
+                             check=True).stdout.strip()
+        for key, value in (('filter.gone.process', str(repo / 'no-such-program')), ('filter.gone.required', 'true')):
+            subprocess.run(['git', 'config', key, value], cwd=repo, env=clean_env(), check=True)
+        later = os.stat(repo / 'src' / 'Lamp.cs').st_mtime + 120
+        os.utime(repo / 'src' / 'Lamp.cs', (later, later))     # stale stat data: status runs the filter
+        res = self.plan(plan, 'verify', 'T-1', '--sha', sha[:7])
+        self.assertEqual(res.code, 0, res.text)
+        self.assertRegex(res.out, r'(?m)^warning: V-LEFTOVER not checked: git status failed in \S+: .+$')
+        res = self.plan(plan, 'done', 'T-1', sha[:7])
+        self.assertEqual((res.code, res.out), (0, f'T-1: done at {sha[:7]}\n'), res.text)
+        self.assertIn('warning: V-LEFTOVER not checked: git status failed', res.err)
 
 
 if __name__ == '__main__':

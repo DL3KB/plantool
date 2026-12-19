@@ -12,4 +12,4 @@ run 2  The second lantern
   REV-2        review        70 min         1-2 h  ratio 0.78  git (includes waiting)
   span 135 min, 2026-03-03 08:15 → 10:30 (includes waiting)
 gap run 1 → run 2: 1275 min
-8 done steps: 7 with a time (2 by events, 5 by git), 1 without
+8 done steps: 7 with a time (2 by events, 5 by git), 1 without; 7 with a ratio, 1 without an estimate

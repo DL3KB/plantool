@@ -60,6 +60,14 @@ class TestsFor(PlanTestCase):
                 data = envelope(self.plan(plan, 'tests-for', HARBOR, '--json'), 'tests-for')['data']
                 self.assertEqual(([s['id'] for s in data['steps']], data['left_out']), (['T-2', 'REV-1', 'T-3'], []))
 
+    def test_a_path_as_find_prints_it(self):
+        """The run 2 review's NUM-14: './' before a path changes nothing, in tests-for and who."""
+        plan = self.fixture('rich-sample')
+        plain = self.plan(plan, 'tests-for', HARBOR, MIST, '--json')
+        dotted = self.plan(plan, 'tests-for', f'./{HARBOR}', f'././{MIST}', '--json')
+        self.assertEqual(dotted.out, plain.out)
+        self.assertEqual(self.plan(plan, 'who', f'./{HARBOR}').out, self.plan(plan, 'who', HARBOR).out)
+
     def test_the_steps_are_whos(self):
         """With --all and no companion in play, tests-for names exactly the steps who names, path by path."""
         plan = self.fixture('rich-sample')

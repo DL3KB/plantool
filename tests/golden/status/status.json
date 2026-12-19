@@ -137,6 +137,7 @@
         }
       ]
     },
+    "then": null,
     "decisions": [
       {
         "id": "Q1",

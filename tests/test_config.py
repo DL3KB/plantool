@@ -310,6 +310,15 @@ class Schema(ConfigCase):
         bad_hours = self.codes(self.plan_with(hours=['one', 'two']))
         self.assertEqual(bad_hours, ['E-FIELD-TYPE'])
 
+    def test_hours_that_times_reads_as_no_estimate_are_e_hours(self):
+        """The run 2 review's NUM-6: every pair that times and status take as no estimate is check's error."""
+        for hours in ([0.0, 0.0], [-1.0, 1.0], [1.0, float('nan')], [1.0, float('inf')], [float('-inf'), 1.0]):
+            with self.subTest(hours=hours):
+                self.assertEqual(self.codes(self.plan_with(hours=hours)), ['E-HOURS'])
+        for hours in ([0.0, 0.5], [2.0, 2.0]):
+            with self.subTest(hours=hours):
+                self.assertEqual(self.codes(self.plan_with(hours=hours)), [])
+
     def test_every_fixed_step_status_and_the_optional_core_fields_are_known(self):
         """(PT-5 on: a gate names an external, so the plan gets an externals.toml entry for g4.)"""
         for status in ('open', 'in_progress', 'waits', 'dropped'):

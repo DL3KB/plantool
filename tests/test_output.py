@@ -52,6 +52,12 @@ QUEUE = {'id': str, 'since': TEXT, 'age': Maybe(int), 'steps': [str], 'topic': T
 REMAINING = {'id': Maybe(int), 'steps': [str], 'hours': [NUM], 'remaining': {'median': NUM, 'low': NUM, 'high': NUM},
              'no_reference': [{'kind': TEXT, 'steps': [str], 'hours': [NUM]}], 'no_estimate': [str]}
 SNAPSHOT = {'sha': str, 'time': TEXT, 'label': str}
+NEXT_RUN = {'id': int, 'stage': TEXT, 'title': TEXT, 'ready': [str], 'in_progress': [{'id': str, 'since': TEXT}],
+            'decisions': [{'id': str, 'since': TEXT, 'age': Maybe(int), 'steps': [str]}],
+            'externals': [{'id': str, 'title': TEXT, 'status': TEXT, 'steps': [str]}],
+            'waiting': [{'id': str, 'on': TEXT, 'note': TEXT, 'steps': [str]}],
+            'dependencies': [{'id': str, 'status': str, 'run': Maybe(int), 'steps': [str]}],
+            'gates': [{'id': str, 'title': TEXT, 'status': TEXT, 'steps': [str]}]}
 DATA = {
     'check': {'counts': {'step_files': int, 'done_entries': int, 'decisions': int, 'externals': int, 'runs': int,
                          'sections': Mapping(int)},
@@ -69,7 +75,7 @@ DATA = {
         may_change=[str], tests=[str], stop_rules=[str],
         brief_sections=[{'field': str, 'heading': str, 'value': ANY}], text=str, dependents=[str]),
     'run': {'run': {'id': int, 'stage': TEXT, 'title': TEXT, 'review': [str], 'look': TEXT},
-            'steps': [dict(STEP, commit=TEXT, fields=Mapping(ANY), ready=bool, **READINESS)], 'hours': [NUM]},
+            'steps': [dict(STEP, commit=TEXT, fields=Mapping(ANY), ready=bool, **READINESS)], 'hours': Maybe([NUM])},
     'who': {'path': str, 'steps': [dict(STEP, via=str)]},
     'tests-for': {'all': bool, 'paths': [str], 'tests': [{'name': str, 'steps': [str]}],
                   'steps': [dict(STEP, tests=[str], covers=[{'path': str, 'via': str, 'companion': TEXT}])],
@@ -89,9 +95,9 @@ DATA = {
     'times': {'source': Maybe(OneOf(('events', 'git'))), 'run': Maybe(int), 'steps': [
         {'id': str, 'run': Maybe(int), 'kind': TEXT, 'status': OneOf(('done',)), 'hours': Maybe([NUM]),
          'start': TEXT, 'end': TEXT, 'minutes': Maybe(int), 'source': Maybe(OneOf(('events', 'git'))),
-         'includes_waiting': bool, 'ratio': Maybe(NUM), 'note': str}],
+         'includes_waiting': bool, 'between_runs': bool, 'ratio': Maybe(NUM), 'note': str}],
         'runs': [{'id': int, 'start': str, 'end': str, 'minutes': int, 'includes_waiting': bool, 'steps': int}],
-        'gaps': [{'from': int, 'to': int, 'minutes': int}],
+        'gaps': [{'from': int, 'to': int, 'minutes': Maybe(int)}],
         'kinds': [{'kind': TEXT, 'steps': int, 'median': Maybe(NUM), 'low': Maybe(NUM), 'high': Maybe(NUM)}],
         'remaining': {'runs': [REMAINING], 'total': REMAINING}},
     'status': {'today': str, 'source': Maybe(OneOf(('events', 'git'))), 'run': Maybe(int), 'runs': [
@@ -99,13 +105,7 @@ DATA = {
          'counts': {'open': int, 'in_progress': int, 'waits': int, 'done': int, 'dropped': int, 'other': int},
          'hours': Maybe([NUM]),
          'actual': Maybe({'steps': int, 'minutes': int, 'estimate': NUM, 'ratio': NUM, 'includes_waiting': bool})}],
-        'next': Maybe({'id': int, 'stage': TEXT, 'title': TEXT, 'ready': [str], 'in_progress': [{'id': str,
-                                                                                                   'since': TEXT}],
-                       'decisions': [{'id': str, 'since': TEXT, 'age': Maybe(int), 'steps': [str]}],
-                       'externals': [{'id': str, 'title': TEXT, 'status': TEXT, 'steps': [str]}],
-                       'waiting': [{'id': str, 'on': TEXT, 'note': TEXT, 'steps': [str]}],
-                       'dependencies': [{'id': str, 'status': str, 'run': Maybe(int), 'steps': [str]}],
-                       'gates': [{'id': str, 'title': TEXT, 'status': TEXT, 'steps': [str]}]}),
+        'next': Maybe(NEXT_RUN), 'then': Maybe(NEXT_RUN),
         'decisions': [QUEUE],
         'last_verify': Maybe({'ts': ANY, 'event': ANY, 'step': ANY, 'sha': ANY, 'by': ANY, 'note': ANY}),
         'remaining': {'runs': [REMAINING], 'total': REMAINING}},

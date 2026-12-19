@@ -15,12 +15,11 @@ run 1: T-0 (a done entry, the log's root commit: no time, no estimate), T-1 30 m
 the evening before), T-4 20 (0.25-0.75 h: 0.67), T-5 30 by events (docs, done without a commit), REV-2 70 (1-2 h:
 0.78); run 3 is open: T-6, T-9 (build), T-8 (build, in progress), T-7 (refresh: no reference), REV-3 (review)."""
 import json
-import shutil
 import tempfile
 from pathlib import Path
 
 import replay
-from plantest import PlanTestCase, link_plan, read_front_matter, requires_git, tree_bytes
+from plantest import PlanTestCase, link_plan, read_front_matter, requires_git, shared, tree_bytes
 from test_output import envelope
 
 NOW = '2026-03-04T09:05:00+01:00'
@@ -109,20 +108,20 @@ A\tsrc/frame3.cs
 
 @requires_git
 class History(PlanTestCase):
-    """The scratch history, built once for the class; self.plan_copy() gives a plan of one's own pointed at it."""
+    """The scratch history, built once for the module's classes (plantest.shared); self.plan_copy() gives a plan of
+    one's own pointed at it."""
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp(prefix='plantest-times-'))
-        cls.records = replay.parse_log(LOG)
-        cls.shas = replay.replay(cls.records, cls.tmp / 'repo', checkout=True)
+        def build():
+            tmp = Path(tempfile.mkdtemp(prefix='plantest-times-'))
+            records = replay.parse_log(LOG)
+            return tmp, (tmp, records, replay.replay(records, tmp / 'repo', checkout=True))
+
+        cls.tmp, cls.records, cls.shas = shared('test_times.History', build)
         cls.repo = cls.tmp / 'repo'
         cls.c = {r.sha[0]: cls.shas[r.sha] for r in cls.records}         # '1' -> the replayed c1, ...
         cls.s = {k: v[:7] for k, v in cls.c.items()}
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def plan_copy(self, edits=()):
         """A copy of the fixture times pointed at the class's repository; edits: (file, old, new) text changes."""
@@ -210,12 +209,52 @@ class Times(History):
                       f'{round(high, 2)} h); no reference: refresh (T-7, 0.5-1 h)\n', text)
 
     def test_the_git_source_includes_waiting(self):
+        """By git a step's time runs from the commit before. T-3's commit before is REV-1's, the last of run 1, so its
+        1320 minutes include the night between the runs: kept, but marked and left out of build's reference, run 2's
+        span and status's actual time; the gap between the runs is unknown by git, never 0 (the run 2 review's
+        NUM-1). T-1's commit before is T-0's, a step of run 1."""
         data = self.data(self.plan_copy(), '--source', 'git')
-        got = {x['id']: (x['minutes'], x['note']) for x in data['steps']}
-        self.assertEqual(got['T-3'], (1320, ''), 'from the evening before: the gap includes the night')
-        self.assertEqual(got['T-5'], (None, 'it records no commit'))
-        self.assertEqual(data['gaps'], [{'from': 1, 'to': 2, 'minutes': 0}], 'git: a run starts where one ends')
+        rows = {x['id']: x for x in data['steps']}
+        self.assertEqual((rows['T-3']['minutes'], rows['T-3']['between_runs']), (1320, True), 'from the evening before')
+        self.assertTrue(rows['T-3']['note'].startswith(f'the commit before it, {self.s["3"]}, names no step of run 2: '
+                                                       f'the time includes the wait before the run'), rows['T-3'])
+        self.assertEqual([x['id'] for x in data['steps'] if x['between_runs']], ['T-3'])
+        self.assertEqual((rows['T-5']['minutes'], rows['T-5']['note']), (None, 'it records no commit'))
+        self.assertEqual(data['gaps'], [{'from': 1, 'to': 2, 'minutes': None}], 'git: a run starts at a commit')
+        self.assertEqual([(r['id'], r['start'], r['minutes'], r['steps']) for r in data['runs']],
+                         [(1, '2026-03-02T09:00:00+01:00', 120, 3), (2, '2026-03-03T09:00:00+01:00', 90, 2)])
+        self.assertEqual(data['kinds'][0], {'kind': 'build', 'steps': 3, 'median': 0.67, 'low': 0.33, 'high': 0.67})
         self.assertTrue(all(x['includes_waiting'] for x in data['steps'] if x['minutes'] is not None))
+
+    def test_waits_rounds_and_odd_events(self):
+        """The run 2 review's NUM-2, NUM-4, NUM-5, NUM-9 and NUM-10, on events of their own: T-3 waits 20 minutes
+        inside its round (left out: 50 - 20 = 30) and starts before run 1 ends (the gap: an overlap); T-4 starts and
+        ends in one minute (0 minutes: left out of the reference); T-5 has two rounds (the last one timed, the note
+        says so); REV-2's start event is stamped after its done event."""
+        events = [('2026-03-02T10:55:00+01:00', 'start', 'T-3'), ('2026-03-02T11:00:00+01:00', 'wait', 'T-3'),
+                  ('2026-03-02T11:20:00+01:00', 'resume', 'T-3'), ('2026-03-02T11:45:00+01:00', 'done', 'T-3'),
+                  ('2026-03-03T09:20:10+01:00', 'start', 'T-4'), ('2026-03-03T09:20:40+01:00', 'done', 'T-4'),
+                  ('2026-03-03T09:00:00+01:00', 'start', 'T-5'), ('2026-03-03T09:10:00+01:00', 'done', 'T-5'),
+                  ('2026-03-03T09:25:00+01:00', 'start', 'T-5'), ('2026-03-03T09:55:59+01:00', 'done', 'T-5'),
+                  ('2026-03-03T10:41:00+01:00', 'start', 'REV-2'), ('2026-03-03T10:40:00+01:00', 'done', 'REV-2')]
+        plan = self.plan_copy()
+        (plan / 'events.jsonl').write_text(''.join(json.dumps({'ts': ts, 'event': e, 'step': sid, 'sha': '', 'by': '',
+                                                               'note': ''}) + '\n' for ts, e, sid in events),
+                                           encoding='utf-8')
+        data = self.data(plan)
+        rows = {x['id']: x for x in data['steps']}
+        self.assertEqual({s: (rows[s]['minutes'], rows[s]['source'], rows[s]['includes_waiting'], rows[s]['note'])
+                          for s in ('T-3', 'T-4', 'T-5')}, {
+            'T-3': (30, 'events', False, '20 min of waiting left out (wait to resume)'),
+            'T-4': (0, 'events', False, ''), 'T-5': (30, 'events', False, 'the last of 2 rounds of work')})
+        self.assertEqual(data['kinds'][0], {'kind': 'build', 'steps': 3, 'median': 0.33, 'low': 0.2, 'high': 0.67},
+                         'T-1 0.33 and T-2 0.67 by git, T-3 0.2; T-4\'s 0 minutes are no measure')
+        self.assertEqual(data['gaps'], [{'from': 1, 'to': 2, 'minutes': -5}])
+        text = self.run_t(plan, 'times').out
+        self.assertIn('gap run 1 → run 2: overlaps by 5 min\n', text)
+        self.assertIn('events (20 min of waiting left out (wait to resume))', text)
+        notes = {x['id']: x['note'] for x in self.data(plan, '--source', 'events')['steps']}
+        self.assertEqual(notes['REV-2'], 'its start event is later than its done event')
 
     def test_the_events_source_needs_no_git_the_default_does(self):
         plan = self.plan_copy()

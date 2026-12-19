@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -154,10 +155,28 @@ def fill(*args):
 class FillLocal(PlanTestCase):
     """tools/fill_local.py on a synthetic source folder; the stand-in tool plays the baseline."""
 
+    @classmethod
+    def setUpClass(cls):
+        """One fill of the source, shared by the tests that only read what it wrote (shared_filled)."""
+        super().setUpClass()
+        cls.shared_root = Path(tempfile.mkdtemp(prefix='plantest-fill-'))
+        res = fill(make_source(cls.shared_root), '--dest', cls.shared_root / 'local')
+        if res.code or 'Traceback (most recent call last)' in res.text:
+            raise AssertionError(res.text)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.shared_root, ignore_errors=True)
+        super().tearDownClass()
+
     def setUp(self):
         self.root = self.tempdir()
         self.src = make_source(self.root)
         self.plan_dir = self.src / 'lantern' / 'plan'
+
+    def shared_filled(self):
+        """What filled() gives, from the class's one fill (for the tests that only read it)."""
+        return self.shared_root / 'local'
 
     def filled(self, dest=None, *args):
         dest = dest or self.root / 'local'
@@ -167,12 +186,12 @@ class FillLocal(PlanTestCase):
         return dest
 
     def test_copies_the_plan_without_history_archive_graph_and_ds_store(self):
-        dest = self.filled()
+        dest = self.shared_filled()
         expected = {rel: text.encode('utf-8') for rel, text in PLAN_FILES.items()}
         self.assertEqual(tree_bytes(dest / 'real-plan'), expected)
 
     def test_copies_the_log_the_picked_run_scripts_and_the_tool_verbatim(self):
-        dest = self.filled()
+        dest = self.shared_filled()
         self.assertEqual((dest / 'real-commits.txt').read_text(encoding='utf-8'), LOG)
         self.assertEqual(tree_bytes(dest / 'run-scripts'),
                          {f'lamp-run{n}.js': f'// run {n}\n'.encode() for n in (3, 5, 6, 7)})
@@ -181,7 +200,7 @@ class FillLocal(PlanTestCase):
         self.assertEqual(os.listdir(dest / 'v0'), ['plan.py'])          # no __pycache__ next to the tool
 
     def test_goldens_keep_every_call_with_its_exit_code_and_stderr(self):
-        dest = self.filled()
+        dest = self.shared_filled()
         index = json.loads((dest / 'v0-golden' / 'index.json').read_text(encoding='utf-8'))
         self.assertEqual((index['tool'], index['plan']), ('v0/plan.py', 'real-plan'))
         self.assertEqual([c['args'] for c in index['calls']], CALLS)
@@ -202,7 +221,7 @@ class FillLocal(PlanTestCase):
         self.assertEqual(calls[('who', 'src/wick.txt')]['stderr'], 'who src/wick.txt\n')
 
     def test_goldens_equal_the_command_line(self):
-        dest = self.filled()
+        dest = self.shared_filled()
         index = json.loads((dest / 'v0-golden' / 'index.json').read_text(encoding='utf-8'))
         for c in index['calls']:
             with self.subTest(args=c['args']):

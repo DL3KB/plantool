@@ -5,15 +5,20 @@ One scratch history per class (setUpClass): tests/replay.py replays LOG, an inve
 into <temporary folder>/repo with git fast-import, and the fixture git-link (plan.toml: repo = "../repo") goes to
 <temporary folder>/plan, its recorded commits turned into the replayed shas. Git runs only inside temporary folders,
 in plantest's clean environment (no global or system config)."""
+import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
+import unittest
 from pathlib import Path
 
 import replay
-from plantest import PLAN_PY, PlanTestCase, clean_env, git, load_module, make_repo, requires_git, tree_bytes
+from plantest import (PLAN_PY, PlanTestCase, clean_env, git, load_module, make_repo, requires_git, shared,
+                      tree_bytes)
 from test_output import envelope
 
 V1 = load_module(PLAN_PY)
@@ -99,25 +104,61 @@ M\tsrc/switch name.txt
 """
 
 
+EDGES_LOG = """# An invented log: a file added, then deleted while another is added (git -M compares their contents),
+# and a third one added.
+@@commit 1111111111111111111111111111111111111111
+@@parents
+@@author-date 2026-01-02T10:00:00+01:00
+@@commit-date 2026-01-02T10:00:00+01:00
+@@subject The lamp
+@@body
+Plan-Step: T-1
+@@end-body
+
+A\tsrc/a.txt
+@@commit 2222222222222222222222222222222222222222
+@@parents 1111111111111111111111111111111111111111
+@@author-date 2026-01-02T11:00:00+01:00
+@@commit-date 2026-01-02T11:00:00+01:00
+@@subject The lamp, renamed and edited
+@@body
+Plan-Step: T-2
+@@end-body
+
+D\tsrc/a.txt
+A\tsrc/b.txt
+@@commit 3333333333333333333333333333333333333333
+@@parents 2222222222222222222222222222222222222222
+@@author-date 2026-01-02T12:00:00+01:00
+@@commit-date 2026-01-02T12:00:00+01:00
+@@subject The cord
+@@body
+Plan-Step: T-3
+@@end-body
+
+A\tsrc/c.txt
+"""
+
+
 @requires_git
 class Replayed(PlanTestCase):
-    """The scratch history and the plan next to it, built once for the class."""
+    """The scratch history and the plan next to it, built once for the module's classes (plantest.shared; the
+    tests only read them)."""
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp(prefix='plantest-git-'))
-        cls.records = replay.parse_log(LOG)
-        cls.shas = replay.replay(cls.records, cls.tmp / 'repo')
-        shutil.copytree(Path(__file__).parent / 'fixtures' / 'git-link', cls.tmp / 'plan')
-        cls.remapped = replay.remap_recorded(cls.tmp / 'plan', cls.shas)
+        def build():
+            tmp = Path(tempfile.mkdtemp(prefix='plantest-git-'))
+            records = replay.parse_log(LOG)
+            shas = replay.replay(records, tmp / 'repo')
+            shutil.copytree(Path(__file__).parent / 'fixtures' / 'git-link', tmp / 'plan')
+            remapped = replay.remap_recorded(tmp / 'plan', shas)
+            return tmp, (tmp, records, shas, remapped, tree_bytes(tmp))
+
+        cls.tmp, cls.records, cls.shas, cls.remapped, cls.before = shared('test_git.Replayed', build)
         cls.plan_dir = cls.tmp / 'plan'
         cls.c = {r.sha[0]: cls.shas[r.sha] for r in cls.records}       # '1' -> the replayed c1, ...
         cls.c['0'] = cls.shas['0' * 40]
-        cls.before = tree_bytes(cls.tmp)
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def git_layer(self, top=None):
         return V1.Git(str(top or self.tmp / 'repo'), environ=clean_env())
@@ -234,17 +275,23 @@ class Log(Replayed):
                     envelope(res, 'log')
                 self.assertGolden(f'git-link/{name}', res.out, replace=self.labels())
 
-    def test_the_commits_of_a_run_go_from_its_earliest_step_commit_to_its_latest(self):
+    def test_every_commit_belongs_to_exactly_one_run(self):
+        """Run 1 goes from the plan's first commit to its last step commit; run 2, the newest run with step commits,
+        from there to the branch's tip: the merge between the runs (c4) and the commit after run 2's last step (c7),
+        which name no step, belong to run 2, so its gate sees them (the run 2 review's GIT-2)."""
         one = self.log_json('--run', '1')
         self.assertEqual(one['run'], 1)
         self.assertEqual({c['sha'] for c in one['commits']}, {self.c[k] for k in '0123'},
                          'the merge after the run is not its commit')
         self.assertEqual(one['commits'][0]['sha'], self.c['0'])
         two = self.log_json('--run', '2')
-        self.assertEqual([c['sha'] for c in two['commits']], [self.c['5'], self.c['6']])
-        self.assertEqual(two['commits'][1]['steps'], [
+        self.assertEqual([c['sha'] for c in two['commits']], [self.c[k] for k in '4567'])
+        self.assertEqual(two['commits'][2]['steps'], [
             {'id': 'REV-1', 'via': 'trailer', 'known': True}, {'id': 'T-4', 'via': 'trailer', 'known': True},
             {'id': 'T-99', 'via': 'trailer', 'known': False}])
+        plain = self.log_json()
+        self.assertEqual(sorted(c['sha'] for c in plain['commits']),
+                         sorted(c['sha'] for c in one['commits'] + two['commits']))
 
     def test_a_range_lists_what_b_reaches_and_a_does_not(self):
         data = self.log_json('--range', f'{self.c["1"][:9]}..{self.c["4"]}')
@@ -353,7 +400,7 @@ class Repository(PlanTestCase):
         (fake / 'git').write_text('#!/bin/sh\nexec /bin/sleep 30\n', encoding='utf-8')
         (fake / 'git').chmod(0o755)
         saved = V1.GIT_TIMEOUT
-        V1.GIT_TIMEOUT = 0.3
+        V1.GIT_TIMEOUT = 0.1
         try:
             start = time.monotonic()
             res = self.plan(plan, 'log', env={'PATH': str(fake)})
@@ -362,7 +409,7 @@ class Repository(PlanTestCase):
         self.assertLess(time.monotonic() - start, 5)
         self.assertEqual(res.code, 4, res.text)
         self.assertEqual(len(res.err.splitlines()), 1, res.err)
-        self.assertIn('took longer than 0.3 s', res.err)
+        self.assertIn('took longer than 0.1 s', res.err)
 
     def test_a_bad_trailer_key_or_branch_is_a_config_error(self):
         for old, new in (('branch = "main"', 'branch = "-x"'), ('branch = "main"', 'branch = "a b"'),
@@ -370,6 +417,140 @@ class Repository(PlanTestCase):
             with self.subTest(new=new):
                 res = self.plan(self.plan_at(self.tempdir(), None, (old, new)), 'check')
                 self.assertEqual(res.code, 2, res.text)
+
+
+
+def small_plan(dst, repo, branch='main', steps=(('T-1', 'done', ''),), extra=''):
+    """A plan of a few build steps in one run at dst, pointed at repo ([project] repo, absolute) and branch; steps:
+    (id, status, commit)."""
+    dst = Path(dst)
+    (dst / 'steps').mkdir(parents=True)
+    (dst / 'stages').mkdir()
+    (dst / 'plan.toml').write_text(f'[ids]\nstep = [\'T-\\d+\']\n\n[project]\nrepo = {json.dumps(str(repo))}\n'
+                                   f'branch = {json.dumps(branch)}\n' + extra, encoding='utf-8')
+    (dst / 'stages' / 'S1.toml').write_text('[[stage]]\nid = "S1"\ntitle = "One"\n\n[[run]]\nid = 1\nstage = "S1"\n'
+                                            f'title = "All"\nsteps = {json.dumps([s[0] for s in steps])}\n',
+                                            encoding='utf-8')
+    for sid, status, commit in steps:
+        (dst / 'steps' / f'{sid}.md').write_text(
+            f'+++\nid = "{sid}"\ntitle = "{sid}"\nstage = "S1"\nrun = 1\nkind = "build"\nstatus = "{status}"\n'
+            f'commit = "{commit}"\nhours = [1.0, 2.0]\ndepends_on = []\nneeds = []\ndecisions = []\n'
+            f'may_change = ["src/**"]\ntests = []\nstop_rules = []\n+++\n{sid}.\n', encoding='utf-8')
+    return dst
+
+
+def git_version():
+    out = subprocess.run(['git', '--version'], capture_output=True, text=True, env=clean_env()).stdout
+    m = re.search(r'(\d+)\.(\d+)', out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+@requires_git
+class RepositoryEdges(PlanTestCase):
+    """The repositories the run 2 review found wrong verdicts in: a shallow clone (GIT-4), a detached HEAD without
+    [project] branch (GIT-6), an abbreviation two commits start (GIT-7), [project] repo in another letter case
+    (GIT-9), a repository without a commit (GIT-12), the repository's fsmonitor (SAF-4) and a partial clone that
+    would fetch what it lacks (SAF-8). One source repository for the class: c1 adds src/a.txt (T-1), c2 deletes it
+    and adds src/b.txt (T-2: diff-tree -M reads both to look for a rename), c3 adds src/c.txt (T-3)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix='plantest-edges-'))
+        cls.src = cls.tmp / 'repo'
+        records = replay.parse_log(EDGES_LOG)
+        shas = replay.replay(records, cls.src, checkout=True)
+        cls.c = [shas[r.sha] for r in records]
+        git(cls.src, 'config', 'uploadpack.allowFilter', 'true')
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_a_shallow_clone_stops_the_commands_that_read_its_history(self):
+        shallow = self.tempdir() / 'shallow'
+        git(self.tmp, 'clone', '-q', '--depth', '1', f'file://{self.src}', shallow)
+        plan = small_plan(self.tempdir() / 'plan', shallow, steps=(('T-1', 'done', self.c[0][:7]),))
+        for args in (('log',), ('verify', '--run', '1'), ('check', '--git'), ('times', '--source', 'git')):
+            with self.subTest(args=args):
+                res = self.plan(plan, *args)
+                self.assertEqual((res.code, res.out), (4, ''), res.text)
+                self.assertIn('is a shallow clone', res.err)
+                self.assertNotIn('V-SHA', res.err)
+
+    def test_a_detached_head_without_a_branch_says_so(self):
+        work = self.tempdir() / 'work'
+        git(self.tmp, 'clone', '-q', str(self.src), work)
+        git(work, 'checkout', '-q', '--detach', 'HEAD~1')
+        plan = small_plan(self.tempdir() / 'plan', work, branch='')
+        res = self.plan(plan, 'log')
+        self.assertEqual(res.code, 0, res.text)
+        self.assertEqual(res.err, f'plan.py: HEAD is detached at {self.c[1][:7]} in {work.resolve()}: the integration '
+                                  f'branch is that commit; set [project] branch to check against a branch\n')
+        self.assertEqual(self.plan(small_plan(self.tempdir() / 'plan', work, branch='main'), 'log').err, '')
+
+    def test_an_abbreviation_two_commits_start_is_ambiguous(self):
+        tree = git(self.src, 'rev-parse', 'HEAD^{tree}').strip()
+        seen = {}
+        for i in range(1_000_000):     # two commit objects whose shas share 7 hex digits (about 20,000 tries)
+            body = (f'tree {tree}\nparent {self.c[2]}\nauthor A <a@example.invalid> 1767261600 +0100\ncommitter A '
+                    f'<a@example.invalid> 1767261600 +0100\n\nTry {i}\n').encode()
+            sha = hashlib.sha1(b'commit %d\0' % len(body) + body).hexdigest()
+            if sha[:7] in seen:
+                break
+            seen[sha[:7]] = body
+        for b in (seen[sha[:7]], body):
+            subprocess.run(['git', 'hash-object', '-t', 'commit', '-w', '--stdin'], input=b, cwd=self.src,
+                           env=clean_env(), check=True, capture_output=True)
+        plan = small_plan(self.tempdir() / 'plan', self.src, steps=(('T-1', 'done', sha[:7]), ('T-2', 'open', '')))
+        res = self.plan(plan, 'verify', 'T-1')
+        self.assertEqual(res.code, 1, res.text)
+        self.assertIn(f'V-SHA T-1 records {sha[:7]}, which is ambiguous in ', res.out)
+        before = tree_bytes(plan)
+        res = self.plan(plan, 'done', 'T-2', sha[:7])
+        self.assertEqual((res.code, tree_bytes(plan) == before), (3, True), res.text)
+        self.assertIn(f'V-SHA {sha[:7]} is ambiguous in ', res.err)
+
+    @unittest.skipUnless(os.path.isdir(str(Path(tempfile.gettempdir()).resolve()).swapcase()),
+                         'a file system that tells letter cases apart')
+    def test_repo_in_another_letter_case_names_the_same_top_folder(self):
+        plan = small_plan(self.tempdir() / 'plan', self.src.parent / self.src.name.upper())
+        res = self.plan(plan, 'log')
+        self.assertEqual((res.code, res.err), (0, ''), res.text)
+
+    def test_a_repository_without_a_commit_exits_4_either_way(self):
+        unborn = self.tempdir() / 'unborn'
+        git(self.tmp, 'init', '-q', '-b', 'main', unborn)
+        for branch in ('main', ''):
+            with self.subTest(branch=branch):
+                res = self.plan(small_plan(self.tempdir() / 'plan', unborn, branch=branch), 'log')
+                self.assertEqual((res.code, res.out), (4, ''), res.text)
+                self.assertIn('no commit yet on main in ', res.err)
+
+    def test_the_repositorys_fsmonitor_never_runs(self):
+        work = self.tempdir() / 'work'
+        git(self.tmp, 'clone', '-q', str(self.src), work)
+        mark = self.tempdir() / 'ran'
+        (work / '.git' / 'fsm.sh').write_text(f'#!/bin/sh\necho ran >> "{mark}"\nexit 1\n', encoding='utf-8')
+        (work / '.git' / 'fsm.sh').chmod(0o755)
+        git(work, 'config', 'core.fsmonitor', str(work / '.git' / 'fsm.sh'))
+        plan = small_plan(self.tempdir() / 'plan', work, steps=(('T-1', 'done', self.c[0][:7]), ('T-2', 'open', '')))
+        for args in (('verify', 'T-1'), ('verify', '--run', '1'), ('verify', '--range', f'{self.c[0]}..main'),
+                     ('done', 'T-2', self.c[1][:7])):
+            with self.subTest(args=args):
+                self.assertIn(self.plan(plan, *args).code, (0, 1))
+        self.assertFalse(mark.exists(), 'the fsmonitor ran')
+        self.assertEqual([p.name for p in (work / '.git').iterdir() if p.name.startswith('fsmonitor')], [])
+
+    @unittest.skipIf(git_version() < (2, 44), 'GIT_NO_LAZY_FETCH needs git 2.44')
+    def test_a_partial_clone_never_fetches(self):
+        clone = self.tempdir() / 'partial'
+        git(self.tmp, 'clone', '-q', '--filter=blob:none', '--no-local', '--no-checkout', f'file://{self.src}', clone)
+        packs = sorted(p.name for p in (clone / '.git' / 'objects' / 'pack').iterdir())
+        plan = small_plan(self.tempdir() / 'plan', clone)
+        res = self.plan(plan, 'verify', '--range', f'{self.c[0]}..{self.c[1]}')
+        self.assertEqual((res.code, res.out), (4, ''), res.text)
+        self.assertIn('promisor', res.err)
+        self.assertEqual(sorted(p.name for p in (clone / '.git' / 'objects' / 'pack').iterdir()), packs)
 
 
 @requires_git

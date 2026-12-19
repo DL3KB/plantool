@@ -194,6 +194,85 @@ class NestedGit(PlanTestCase):
                 res = self.plan(plan, *args)
                 self.assertEqual((res.code, res.out), (2, ''), res.text)
 
+    def test_a_project_repository_whose_top_is_the_plan_folder_is_no_plan_history(self):
+        """The run 2 review's GIT-1: plan.toml at a project repository's top, which also tracks src/app.txt, and the
+        user has a change staged there. snapshot exits 4 (without [project] repo) or 2 (repo = ".") and writes
+        nothing: the index (bytes and time stamp), HEAD, the refs and the staged change stay; so does diff."""
+        proj = nested(self.fixture('times', dest_name='proj'))
+        toml = proj / 'plan.toml'
+        toml.write_text(toml.read_text(encoding='utf-8').replace('repo = "../repo"\n', ''), encoding='utf-8')
+        make_repo(proj, {'src/app.txt': 'app\n'}, 'Project start\n')
+        git(proj, 'add', '--', '.')
+        git(proj, 'commit', '-q', '-m', 'The plan at the top')
+        (proj / 'src' / 'app.txt').write_text('app, work in progress\n', encoding='utf-8')
+        git(proj, 'add', '--', 'src/app.txt')
+        with open(proj / 'steps' / 'T-3.md', 'a', encoding='utf-8') as f:
+            f.write('An edit.\n')
+
+        def state():
+            refs = {p.relative_to(proj).as_posix(): p.read_bytes() for p in (proj / '.git').rglob('*')
+                    if p.is_file() and p.parts[-2] != 'objects' and 'objects' not in p.parts}
+            return index_state(proj), refs, git(proj, 'diff', '--cached', '--name-status')
+
+        before = state()
+        for repo_line, code, words in ((None, 4, 'tracks files that are not the plan\'s (src/app.txt)'),
+                                       ('repo = "."', 2, 'names the plan folder itself')):
+            if repo_line:
+                toml.write_text(toml.read_text(encoding='utf-8').replace('[project]\n', f'[project]\n{repo_line}\n'),
+                                encoding='utf-8')
+            for args in (('snapshot', 'before-run-1'), ('diff',), ('snapshot', '--init-repo', 'x')):
+                with self.subTest(repo=repo_line, args=args):
+                    res = self.plan(proj, *args, env=AT['08:00'])
+                    want = 3 if '--init-repo' in args and not repo_line else code
+                    self.assertEqual((res.code, res.out), (want, ''), res.text)
+                    self.assertEqual(len(res.err.splitlines()), 1, res.err)
+                    if want == code:
+                        self.assertIn(words, res.err)
+            self.assertEqual(state(), before)
+        self.assertEqual(self.plan(proj, 'log').code, 2, 'the project\'s git link cannot read the plan\'s history')
+
+    def test_diff_against_the_files_leaves_the_plan_repository_as_it_was(self):
+        """The run 2 review's SAF-5: in a copy every stat entry of the plan repository's index is stale, and a plain
+        git diff against the work tree would refresh and write the index; plan.py's diff writes nothing."""
+        plan = self.snapshots()
+        with open(plan / 'steps' / 'T-1.md', 'a', encoding='utf-8') as f:
+            f.write('Now.\n')
+        before = tree_bytes(plan)
+        for args in (('diff',), ('diff', 'HEAD~1'), ('--json', 'diff'), ('diff', '--full')):
+            with self.subTest(args=args):
+                self.assertEqual(self.plan(plan, *args).code, 0)
+                self.assertEqual(tree_bytes(plan), before)
+
+    def test_variables_that_redirect_git_reach_no_plan_repository_call(self):
+        """The run 2 review's GIT-10: with GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and GIT_OBJECT_DIRECTORY set to an
+        outer repository, and core.worktree and core.hooksPath (a hook that leaves a mark) in the environment's
+        configuration, snapshot --init-repo, snapshot, diff and diff --run neither touch the outer repository nor
+        run its hook."""
+        root, plan = self.outer()
+        hooks = self.tempdir()
+        mark = hooks / 'ran'
+        (hooks / 'post-commit').write_text(f'#!/bin/sh\necho ran >> "{mark}"\n', encoding='utf-8')
+        (hooks / 'post-commit').chmod(0o755)
+        outer_git = root / '.git'
+        env = {'GIT_DIR': str(outer_git), 'GIT_WORK_TREE': str(root), 'GIT_INDEX_FILE': str(outer_git / 'index'),
+               'GIT_OBJECT_DIRECTORY': str(outer_git / 'objects'),
+               'GIT_CONFIG_PARAMETERS': f"'core.worktree'='{root}'", 'GIT_CONFIG_COUNT': '1',
+               'GIT_CONFIG_KEY_0': 'core.hooksPath', 'GIT_CONFIG_VALUE_0': str(hooks)}
+        before = {p.relative_to(root).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns)
+                  for p in outer_git.rglob('*') if p.is_file()}
+        for args, now in ((('snapshot', '--init-repo', 'start'), '08:00'), (('snapshot', 'two'), '08:30'),
+                          (('diff',), '10:00'), (('diff', '--run', '2', '--full'), '10:00')):
+            with open(plan / 'steps' / 'T-3.md', 'a', encoding='utf-8') as f:
+                f.write(f'At {now}.\n')
+            with self.subTest(args=args):
+                res = self.plan(plan, *args, env=dict(AT[now], **env))
+                self.assertEqual((res.code, res.err), (0, ''), res.text)
+        after = {p.relative_to(root).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns)
+                 for p in outer_git.rglob('*') if p.is_file()}
+        self.assertEqual(after, before)
+        self.assertFalse(mark.exists(), 'a hook ran')
+        self.assertEqual(len(git(plan, '--git-dir', plan / '.git', 'log', '--format=%H').split()), 2)
+
     def test_a_missing_identity_exits_4_in_one_line(self):
         plan = nested(self.fixture('times'))
         nobody = {'GIT_AUTHOR_NAME': '', 'GIT_AUTHOR_EMAIL': '', 'GIT_COMMITTER_NAME': '', 'GIT_COMMITTER_EMAIL': '',

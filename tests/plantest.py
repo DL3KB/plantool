@@ -75,9 +75,29 @@ class Result(NamedTuple):
         return self.out + ('\n' + self.err if self.err else '')
 
 
+def git_programs():
+    """The folder of git's own programs (`git --exec-path`) when it holds git itself, else ''. clean_env puts it first
+    on PATH: the tests then start the same git directly, not through a launcher (macOS's /usr/bin/git starts it
+    through xcrun, about 6 ms more per call, and the suite makes over a thousand calls)."""
+    exe = shutil.which('git')
+    if not exe:
+        return ''
+    try:
+        out = subprocess.run([exe, '--exec-path'], capture_output=True, text=True, timeout=TIMEOUT).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    return out if out and os.access(os.path.join(out, 'git'), os.X_OK) else ''
+
+
+GIT_PROGRAMS = git_programs()
+
+
 def clean_env(extra=None):
-    """The environment for plan.py and git: no GIT_* or PLAN_* leaking in, no global or system git config."""
+    """The environment for plan.py and git: no GIT_* or PLAN_* leaking in, no global or system git config; git's own
+    programs first on PATH (git_programs)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'PLAN_'))}
+    if GIT_PROGRAMS:
+        env['PATH'] = os.pathsep.join([GIT_PROGRAMS, env.get('PATH', '')])
     env.update({
         'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_TERMINAL_PROMPT': '0',
         'GIT_AUTHOR_NAME': 'Plan Test', 'GIT_AUTHOR_EMAIL': 'plan-test@example.invalid',
@@ -102,8 +122,11 @@ def run_plan(plan_dir, *args, tool=PLAN_PY, cwd=None, env=None, timeout=TIMEOUT)
 
 def plan_args(*argv, tool=PLAN_PY):
     """The argparse Namespace that plan.py makes of a command line (every option with its default), for calling a
-    cmd_* function of a loaded plan.py directly: PLAN.cmd_check(plan, plan_args('check'))."""
-    return load_module(tool).parser().parse_args([str(a) for a in argv])
+    cmd_* function of a loaded plan.py directly: PLAN.cmd_check(plan, plan_args('check')). The parser is the one
+    main() uses (cli_parser: built once per process; parsing leaves it as it was), so a call costs no parser build."""
+    module = load_module(tool)
+    return (module.cli_parser() if hasattr(module, 'cli_parser') else module.parser()).parse_args(
+        [str(a) for a in argv])
 
 
 def call_plan(plan_dir, *args, tool=PLAN_PY, cwd=None, env=None):
@@ -447,6 +470,25 @@ class PlanTestCase(unittest.TestCase):
             diff = ''.join(difflib.unified_diff(expected.splitlines(True), actual.splitlines(True),
                                                 f'golden/{rel}', 'actual'))
             self.fail(f'output differs from golden/{rel} (PLAN_UPDATE_GOLDEN=1 rewrites it):\n{diff}')
+
+
+_SHARED = {}
+
+
+def shared(key, build):
+    """What build() returns, built once and shared by the test classes that ask for key until their module's tests
+    end: build returns (a temporary folder, the value); unittest's module cleanup removes the folder then, and a
+    class of a later module that asks for the same key gets a fresh build."""
+    if key not in _SHARED:
+        folder, value = build()
+        _SHARED[key] = value
+        unittest.addModuleCleanup(_unshare, key, folder)
+    return _SHARED[key]
+
+
+def _unshare(key, folder):
+    _SHARED.pop(key, None)
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 class HistoryCase(PlanTestCase):

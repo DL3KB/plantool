@@ -1,3 +1,5 @@
+<c4>  2026-01-02 13:00  no step  Merge the side part
 <c5>  2026-01-03 09:00  T-4  Wire the switch
 <c6>  2026-01-03 10:30  REV-1, T-4, T-99 (not in the plan)  Run 2: review fixes
-2 commits: 2 with a trailer, 0 by a recorded commit, 0 naming no step
+<c7>  2026-01-03 11:00  no step  Tidy up
+4 commits: 2 with a trailer, 0 by a recorded commit, 2 naming no step

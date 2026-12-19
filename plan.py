@@ -44,9 +44,9 @@ summary and confirmation lines. The plan folder: --plan DIR, else $PLAN_DIR, els
 working directory that holds a plan.toml, else ../plan next to this file. The configuration: --config FILE, else
 $PLAN_CONFIG, else <plan folder>/plan.toml.
 Exit codes: 0 ok; 1 findings; 2 usage or configuration error, or a malformed file ('<file>:<line>:<col>: <message>'
-on stderr); 3 refused state change; 4 environment (git or the repository missing, a git call failing), or a defect
-of plan.py ('plan.py: internal error: ...'). Every write is atomic; read commands write nothing; git runs read only
-on a project repository. Output is UTF-8.
+on stderr); 3 refused state change; 4 environment (git or the repository missing, a shallow clone, a git call
+failing), or a defect of plan.py ('plan.py: internal error: ...'). Every write is atomic; read commands write
+nothing; git runs read only on a project repository. Output is UTF-8.
 """
 import sys
 
@@ -59,6 +59,7 @@ if sys.version_info < (3, 11):
 
 import argparse  # noqa: E402  (after the version gate on purpose)
 import bisect  # noqa: E402
+import contextlib  # noqa: E402
 import copy  # noqa: E402
 import datetime  # noqa: E402
 import errno  # noqa: E402
@@ -162,12 +163,9 @@ def finding_key(f):
     return natural_key(f.where), f.code, natural_key(f.step), f.msg
 
 
-def jsonable(v):
-    """A TOML or plan value as JSON can hold it: dates and times in ISO form, nan and inf as text, tuples as lists."""
-    if isinstance(v, dict):
-        return {str(k): jsonable(x) for k, x in v.items()}
-    if isinstance(v, (list, tuple)):
-        return [jsonable(x) for x in v]
+def json_plain(v):
+    """A value that is no table or list as JSON can hold it: dates and times in ISO form, nan and inf as text (json_dump
+    takes tuples as lists and table keys as text)."""
     if isinstance(v, float) and not math.isfinite(v):
         return str(v)
     if isinstance(v, (datetime.date, datetime.time)):
@@ -175,20 +173,44 @@ def jsonable(v):
     return v
 
 
-JSON_KEY = json.JSONEncoder(ensure_ascii=False).encode                      # json.dumps(k, ensure_ascii=False)
 JSON_VALUE = json.JSONEncoder(ensure_ascii=False, allow_nan=False).encode    # built once: json_dump calls it a lot
+JSON_STR = json.encoder.encode_basestring          # what JSON_VALUE gives for a str (UTF-8 kept), without the call
+NESTED = (dict, list, tuple)
+
+
+def json_scalar(v):
+    """A value that is no table or list as JSON text: exactly what JSON_VALUE(json_plain(v)) gives, the common types
+    without its overhead."""
+    t = type(v)
+    if t is str:
+        return JSON_STR(v)
+    if v is None:
+        return 'null'
+    if t is bool:
+        return 'true' if v else 'false'
+    if t is int:
+        return int.__repr__(v)
+    if t is float and math.isfinite(v):
+        return float.__repr__(v)
+    return JSON_VALUE(json_plain(v))
 
 
 def json_dump(v, depth=0):
-    """v as JSON text, indented by two spaces per level, with a list that holds no table or list on one line
-    ("hours": [1.0, 2.0]); keys in their order; UTF-8 text as it is."""
-    pad, inner = '  ' * depth, '  ' * (depth + 1)
-    if isinstance(v, dict) and v:
-        return '{\n' + ',\n'.join(f'{inner}{JSON_KEY(k)}: {json_dump(x, depth + 1)}'
-                                  for k, x in v.items()) + f'\n{pad}}}'
-    if isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
-        return '[\n' + ',\n'.join(inner + json_dump(x, depth + 1) for x in v) + f'\n{pad}]'
-    return JSON_VALUE(v)
+    """v as JSON text (its values made jsonable on the way), indented by two spaces per level, with a list that holds
+    no table or list on one line ("hours": [1.0, 2.0]); keys in their order; UTF-8 text as it is."""
+    if isinstance(v, dict):
+        if not v:
+            return '{}'
+        inner = '  ' * (depth + 1)
+        return '{\n' + ',\n'.join(f'{inner}{JSON_STR(k if type(k) is str else str(k))}: ' +
+                                  (json_dump(x, depth + 1) if isinstance(x, NESTED) else json_scalar(x))
+                                  for k, x in v.items()) + '\n' + '  ' * depth + '}'
+    if isinstance(v, (list, tuple)):
+        if any(isinstance(x, NESTED) for x in v):
+            inner = '  ' * (depth + 1)
+            return '[\n' + ',\n'.join(inner + json_dump(x, depth + 1) for x in v) + '\n' + '  ' * depth + ']'
+        return '[' + ', '.join(json_scalar(x) for x in v) + ']'
+    return json_scalar(v)
 
 
 def json_text(command, findings, data, code):
@@ -198,7 +220,7 @@ def json_text(command, findings, data, code):
            'errors': [f.as_dict() for f in sorted((f for f in findings if f.severity == 'error'), key=finding_key)],
            'warnings': [f.as_dict() for f in sorted((f for f in findings if f.severity != 'error'),
                                                     key=finding_key)],
-           'data': jsonable(data)}
+           'data': data}
     return json_dump(doc) + '\n'
 
 
@@ -875,6 +897,9 @@ def check_step_fields(plan, sid, e, where):
     h = e.get('hours')
     if is_type('list[float]', h) and (len(h) != 2 or h[0] > h[1]):
         plan.err('E-HOURS', where, 'hours must be [low, high]', sid)
+    elif is_type('list[float]', h) and not (all(math.isfinite(x) for x in h) and h[0] >= 0 and h[1] > 0):
+        plan.err('E-HOURS', where, 'hours must be two finite numbers with 0 <= low <= high and high > 0 (times and '
+                                   'status take these as no estimate)', sid)
     if kind in cfg.steps['need_may_change'] and status == 'open' and not e.get('may_change'):
         plan.warn('W-SCOPE-MISSING', where, f'an open {kind} step without may_change', sid)
 
@@ -2071,18 +2096,44 @@ def cmd_check(plan, args):
 # Git.run is the only place that runs git. It calls the git that PATH finds (none: exit 4) with an argument list,
 # never a shell, in an environment without the variables that would send git to another repository (GIT_REDIRECTS)
 # and with GIT_OPTIONAL_LOCKS=0 (plus --no-optional-locks), so that no call rewrites the project's index (a plain
-# `git status` refreshes it), and GIT_TERMINAL_PROMPT=0; paths come raw (-c core.quotepath=false, and -z where git
-# prints paths), dates as strict ISO 8601 (%aI, %cI). A call that runs longer than GIT_TIMEOUT seconds, or that fails,
-# stops the command with one line and exit 4. Calls are batched: one `log` for all commits of a range with their
-# trailers, one `diff-tree --stdin` for the changes of many commits, one `cat-file --batch-check` for many revisions.
-# The tool never writes into a project repository; only the plan's own history repository (PT-13) gets commits.
+# `git status` refreshes it), GIT_TERMINAL_PROMPT=0 and GIT_NO_LAZY_FETCH=1 (a partial clone never fetches a missing
+# object: no network); no call runs the repository's fsmonitor (-c core.fsmonitor=false); paths come raw (-c
+# core.quotepath=false, and -z where git prints paths), dates as strict ISO 8601 (%aI, %cI). A call that runs longer
+# than GIT_TIMEOUT seconds, or that fails, stops the command with one line and exit 4. Calls are batched: one `log`
+# for all commits of a range with their trailers, one `diff-tree --stdin` for the changes of many commits, one
+# `cat-file --batch-check` for many revisions. The tool never writes into a project repository; only the plan's own
+# history repository (PT-13) gets commits. A path from git goes into a message as path_text shows it (C-quoted when
+# it holds a control character or bytes that are not UTF-8), so every message stays on one line.
 
 GIT_TIMEOUT = 30.0                 # seconds for one git call
 GIT_REDIRECTS = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
                  'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE')
 SHA_FULL = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
 DIFF_STATUS = re.compile(r'[A-Z][0-9]*')
+COMBINED_STATUS = re.compile(r'[A-Z]{2,}')        # diff-tree --cc: one letter per parent of a merge
 REVISION = re.compile(r'[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]*')       # a revision as a command line may name it
+PATH_QUOTE = re.compile('[\x00-\x1f\x7f-\x9f"\\\\\u2028\u2029\ud800-\udfff]')
+PATH_ESCAPES = {'\a': '\\a', '\b': '\\b', '\t': '\\t', '\n': '\\n', '\v': '\\v', '\f': '\\f', '\r': '\\r',
+                '"': '\\"', '\\': '\\\\'}
+
+
+def path_text(p):
+    """A path from git as a message shows it: as it is, or, when it holds a control character, a quote, a backslash,
+    a line separator or bytes that are not UTF-8 (surrogateescape), in double quotes with C escapes as git quotes it
+    ("docs/a\\nb.md", "x\\377.md"), so a path is one token on one line in text, the change log and JSON."""
+    if not PATH_QUOTE.search(p):
+        return p
+    out = []
+    for ch in p:
+        if ch in PATH_ESCAPES:
+            out.append(PATH_ESCAPES[ch])
+        elif '\udc80' <= ch <= '\udcff':                   # a byte that is not UTF-8
+            out.append(f'\\{ord(ch) - 0xdc00:03o}')
+        elif '\ud800' <= ch <= '\udfff' or PATH_QUOTE.fullmatch(ch):
+            out.append(''.join(f'\\{b:03o}' for b in ch.encode('utf-8', 'surrogatepass')))
+        else:
+            out.append(ch)
+    return '"' + ''.join(out) + '"'
 
 
 class Commit(NamedTuple):
@@ -2112,15 +2163,20 @@ def git_text(b):
 class Git:
     """One project repository (top: its work tree's top folder), and the git that runs on it. environ: the
     environment to start from (default os.environ); GIT_REDIRECTS are left out of it, GIT_OPTIONAL_LOCKS=0,
-    GIT_TERMINAL_PROMPT=0 and GIT_NO_REPLACE_OBJECTS=1 (the history as committed, without `git replace`) added."""
+    GIT_TERMINAL_PROMPT=0, GIT_NO_REPLACE_OBJECTS=1 (the history as committed, without `git replace`) and
+    GIT_NO_LAZY_FETCH=1 (a partial clone does not fetch what it lacks: the call fails instead) added. git_dir: the
+    repository's git folder when open_repo found it (for HEAD's file), else None."""
 
     def __init__(self, top, trailer='Plan-Step', environ=None):
         self.exe = shutil.which('git', path=(os.environ if environ is None else environ).get('PATH'))
         if not self.exe:
             raise Fatal(EXIT_ENV, 'git not found on PATH (the git link needs git 2.22 or newer)')
-        self.top, self.trailer = top, trailer
+        self.top, self.trailer, self.git_dir = top, trailer, None
         self.env = {k: v for k, v in (os.environ if environ is None else environ).items() if k not in GIT_REDIRECTS}
-        self.env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1')
+        self.env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1',
+                        GIT_NO_LAZY_FETCH='1')
+        self.ambiguous = set()         # abbreviations resolve() found to start more than one commit
+        self.leftover_problem = ''     # why the last leftovers() could not tell (git status failed)
 
     def run(self, args, stdin=None, cwd=None, ok=(0,), env=None):
         """git <args> in cwd (default: top) as a CompletedProcess with bytes (env: more variables for this call).
@@ -2128,7 +2184,8 @@ class Git:
         not in ok."""
         where, name = cwd or self.top, next((a for a in args if not a.startswith('-') and '=' not in a), '')
         try:
-            p = subprocess.run([self.exe, '--no-optional-locks', '-c', 'core.quotepath=false', *args],
+            p = subprocess.run([self.exe, '--no-optional-locks', '-c', 'core.quotepath=false', '-c',
+                                'core.fsmonitor=false', *args],
                                input=b'' if stdin is None else stdin, cwd=where,
                                env=dict(self.env, **env) if env else self.env, capture_output=True,
                                timeout=GIT_TIMEOUT)
@@ -2143,7 +2200,9 @@ class Git:
 
     def resolve(self, revs):
         """{rev: the full sha of the commit it names, or None} for each revision (a sha, an abbreviation, a branch,
-        HEAD~2, ...), in one `git cat-file --batch-check` (the revisions go in on stdin, never as arguments)."""
+        HEAD~2, ...), in one `git cat-file --batch-check` (the revisions go in on stdin, never as arguments). An
+        abbreviation that names none is asked once more, plainly: one that starts more than one commit goes into
+        ambiguous (a call only when one fails)."""
         out = dict.fromkeys(revs)
         asked = [r for r in out if isinstance(r, str) and REVISION.fullmatch(r)]
         if asked:
@@ -2153,13 +2212,36 @@ class Git:
                 parts = line.split()
                 if len(parts) == 3 and parts[1] == 'commit' and SHA_FULL.fullmatch(parts[0]):
                     out[r] = parts[0]
+        short = [r for r in asked if out[r] is None and SHA_ARG.fullmatch(r) and not SHA_FULL.fullmatch(r)]
+        if short:
+            text = git_text(self.run(['cat-file', '--batch-check'], ''.join(f'{r}\n' for r in short).encode()).stdout)
+            self.ambiguous.update(r for r, line in zip(short, text.split('\n')) if line == f'{r} ambiguous')
         return out
+
+    def no_commit(self, rev):
+        """Why a revision names no commit, for a message: it is an ambiguous abbreviation, or it names none."""
+        if rev in self.ambiguous:
+            return f'is ambiguous in {self.top}: it starts more than one commit (give more of its digits)'
+        return f'names no commit in {self.top}'
+
+    def head_ref(self):
+        """What HEAD's file in the git folder holds: ('ref', 'refs/heads/main') for a branch (also one without a
+        commit yet), ('sha', <sha>) for a detached HEAD, or None when it cannot be read (no git_dir; a ref format
+        that keeps HEAD elsewhere reads as a branch)."""
+        try:
+            with open(os.path.join(self.git_dir or '', 'HEAD'), encoding='utf-8', errors='replace') as f:
+                head = f.read().strip()
+        except OSError:
+            return None
+        if head.startswith('ref:'):
+            return 'ref', head[4:].strip()
+        return ('sha', head) if SHA_FULL.fullmatch(head) else None
 
     def tip(self, branch, also=None):
         """The full sha of the integration branch's tip: [project] branch (a branch name, refs/heads/<branch> first,
         or any revision), or HEAD when it is empty. Fatal: exit 2 for a branch the repository does not have, exit 4
-        when HEAD has no commit. also: a dict whose keys, more revisions, get their shas (or None) from the same
-        call."""
+        when HEAD, or the branch HEAD is on, has no commit yet. also: a dict whose keys, more revisions, get their
+        shas (or None) from the same call."""
         revs = ([branch] if branch.startswith('refs/') else [f'refs/heads/{branch}', branch]) if branch else ['HEAD']
         got = self.resolve(revs + [r for r in (also or {}) if r not in revs])
         if also is not None:
@@ -2167,6 +2249,9 @@ class Git:
         sha = next((got[r] for r in revs if got[r]), None)
         if sha:
             return sha
+        head = self.head_ref()
+        if head and head[0] == 'ref' and (not branch or head[1] == revs[0]):      # unborn: no commit yet
+            raise Fatal(EXIT_ENV, f'no commit yet on {head[1].removeprefix("refs/heads/")} in {self.top}')
         if branch:
             raise Fatal(EXIT_USAGE, f'[project] branch = {branch!r}: no such branch or commit in {self.top}')
         raise Fatal(EXIT_ENV, f'HEAD has no commit in {self.top}')
@@ -2198,14 +2283,17 @@ class Git:
         fields = git_text(self.run(args).stdout).split('\0')
         return [fields[i:i + n] for i in range(0, len(fields) - n + 1, n)]
 
-    def changes(self, shas):
+    def changes(self, shas, firsts=None):
         """{sha: [Change, ...]} of each commit against its parent (a root commit: every path added), in one `git
-        diff-tree --stdin -r -M --name-status -z`. A merge commit has no changes of its own here, as in git log."""
+        diff-tree --stdin -r -M --name-status -z`. A merge commit has no changes here, as in git log, unless firsts
+        ({merge sha: its first parent}) names it: then it is compared with its first parent, which gives what the
+        merge brings to the branch (the side line and any change of its own)."""
         out = {s: [] for s in shas}
         if not out:
             return out
+        firsts = firsts or {}
         raw = self.run(['diff-tree', '--stdin', '--root', '-r', '-M', '--name-status', '-z'],
-                       ''.join(f'{s}\n' for s in out).encode('ascii')).stdout
+                       ''.join(f'{s} {firsts[s]}\n' if s in firsts else f'{s}\n' for s in out).encode('ascii')).stdout
         toks, cur, i = raw.split(b'\0'), None, 0
         while i < len(toks):
             t = toks[i].decode('ascii', 'replace')
@@ -2221,6 +2309,27 @@ class Git:
                 raise Fatal(EXIT_ENV, f'git diff-tree printed {t[:40]!r}, which plan.py does not read')
         return out
 
+    def own_changes(self, merges):
+        """{merge sha: [paths]}: the paths each merge changes against every one of its parents, the change of its
+        own that no parent brings (an "evil" merge, a conflict resolved with new text), in one `git diff-tree --cc
+        --name-status -z`; a clean merge has none."""
+        out = {s: [] for s in merges}
+        if not out:
+            return out
+        toks, cur, i = self.run(['diff-tree', '--stdin', '-r', '--cc', '--name-status', '-z'],
+                                ''.join(f'{s}\n' for s in out).encode('ascii')).stdout.split(b'\0'), None, 0
+        while i < len(toks):
+            t = toks[i].decode('ascii', 'replace')
+            if SHA_FULL.fullmatch(t):
+                cur = t
+            elif (COMBINED_STATUS.fullmatch(t) or DIFF_STATUS.fullmatch(t)) and cur is not None and i + 1 < len(toks):
+                out.setdefault(cur, []).append(toks[i + 1].decode('utf-8', 'surrogateescape'))
+                i += 1
+            elif t:
+                raise Fatal(EXIT_ENV, f'git diff-tree --cc printed {t[:40]!r}, which plan.py does not read')
+            i += 1
+        return out
+
     def is_ancestor(self, a, b):
         """True when commit a is b or an ancestor of b (git merge-base --is-ancestor)."""
         if not (SHA_ARG.fullmatch(a) and SHA_ARG.fullmatch(b)):
@@ -2230,9 +2339,21 @@ class Git:
     def leftovers(self):
         """The work tree's uncommitted changes, untracked files included, as (XY, path, old) from `git status
         --porcelain -z --untracked-files=all` (old: a rename's source, else ''). With GIT_OPTIONAL_LOCKS=0 and
-        --no-optional-locks: the index stays untouched, even when its stat data is stale."""
-        toks = self.run(['-c', 'core.fsmonitor=false', 'status', '--porcelain', '-z', '--untracked-files=all']
-                        ).stdout.split(b'\0')
+        --no-optional-locks: the index stays untouched, even when its stat data is stale. git status runs the
+        repository's clean and process filters as any git status does; when it fails or runs too long (a filter
+        program that is missing), the answer is None and leftover_problem says why: the leftover check is a warning,
+        so it never stops a command."""
+        self.leftover_problem = ''
+        try:
+            p = self.run(['status', '--porcelain', '-z', '--untracked-files=all'], ok=tuple(range(256)))
+        except Fatal as e:
+            self.leftover_problem = e.msg
+            return None
+        if p.returncode:
+            msg = ' '.join(git_text(p.stderr).split()) or f'exit code {p.returncode}'
+            self.leftover_problem = f'git status failed in {self.top}: {msg}'
+            return None
+        toks = p.stdout.split(b'\0')
         out, i = [], 0
         while i < len(toks):
             t = toks[i].decode('utf-8', 'surrogateescape')
@@ -2252,35 +2373,73 @@ def trailer_values(text):
     return tuple(dict.fromkeys(v.strip() for v in text.split(',') if v.strip()))
 
 
+def same_folder(a, b):
+    """True when two existing paths name the same folder (same device and inode: a name in another letter case on a
+    file system that ignores case, a link); False when either cannot be read."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def repo_is_plan_folder(plan):
+    """Fatal (exit 2) when [project] repo names the plan folder itself under [history] vcs = "nested-git": the plan
+    history is a repository of the plan's own there, so it cannot also be the project's repository."""
+    repo = plan.cfg.project['repo']
+    if repo and plan.cfg.history['vcs'] == 'nested-git' and \
+            same_folder(os.path.join(os.path.abspath(plan.root), repo), plan.root):
+        raise Fatal(EXIT_USAGE, f'{plan.cfg.name}: [project] repo = {repo!r} names the plan folder itself, but '
+                                f'[history] vcs = "nested-git" keeps the plan history in a git repository of the '
+                                f'plan\'s own there; the project repository must be another one (its top folder, '
+                                f'relative to the plan folder), or set vcs = "none"')
+
+
 def open_repo(plan):
     """The project repository of a plan as a Git: [project] repo (relative to the plan folder), which must be a
     repository's top folder (else exit 2), else the repository that holds the plan folder (git rev-parse
     --show-toplevel). A plan folder with a .git of its own (the plan history, PF3) needs [project] repo, since
-    git would find the plan's own repository (exit 2, naming the key). Exit 4 when git or the repository is missing."""
+    git would find the plan's own repository (exit 2, naming the key); under nested-git repo may not name the plan
+    folder itself (exit 2). Exit 4 when git or the repository is missing, or when it is a shallow clone: commits
+    beyond its boundary would look missing and the boundary commit would look as if it added every file. With
+    [project] branch empty and HEAD detached, one warning on stderr says that the integration branch is that
+    commit."""
     cfg, root = plan.cfg, os.path.abspath(plan.root)
     repo = cfg.project['repo']
+    nested = cfg.history['vcs'] == 'nested-git'
     if repo:
         start = os.path.normpath(os.path.join(root, repo))
         what = f'[project] repo = {repo!r} ({start})'
         if not os.path.isdir(start):
             raise Fatal(EXIT_ENV, f'{what}: no such folder')
+        repo_is_plan_folder(plan)
     elif os.path.lexists(os.path.join(root, '.git')):
+        hint = (' (the plan history, vcs = "nested-git"), so git would find that repository instead of the '
+                'project\'s; set repo to the project repository\'s top folder, relative to the plan folder') if nested \
+            else (', so git would find that repository; set repo to the project repository\'s top folder, relative to '
+                  'the plan folder ("." when it is the plan folder itself)')
         raise Fatal(EXIT_USAGE, f'{cfg.name}: [project] repo is required: the plan folder {plan.root} has a .git of '
-                                f'its own (the plan history), so git would find that repository instead of the '
-                                f'project\'s; set repo to the project repository\'s top folder, relative to the plan '
-                                f'folder ("." when it is the plan folder itself)')
+                                f'its own{hint}')
     else:
         start, what = root, f'the plan folder {plan.root}'
     g = Git(start, cfg.git['trailer'])
-    p = g.run(['rev-parse', '--show-toplevel'], ok=(0, 128))
-    top = git_text(p.stdout).rstrip('\n')
-    if p.returncode or not top:
+    p = g.run(['rev-parse', '--show-toplevel', '--is-shallow-repository', '--absolute-git-dir'], ok=(0, 128))
+    lines = git_text(p.stdout).split('\n')
+    top = lines[0]
+    if p.returncode or not top or len(lines) < 3:
         msg = ' '.join(git_text(p.stderr).split())
         raise Fatal(EXIT_ENV, f'no git work tree at {what}' + (f': {msg}' if msg else ''))
-    if repo and os.path.realpath(top) != os.path.realpath(start):
+    if repo and not same_folder(top, start):
         raise Fatal(EXIT_USAGE, f'{cfg.name}: [project] repo = {repo!r} is a folder inside the repository {top}, '
                                 f'not its top folder; name the top folder (may_change paths are relative to it)')
-    g.top = top
+    if lines[1] == 'true':
+        raise Fatal(EXIT_ENV, f'the repository {top} is a shallow clone: the git checks need its whole history '
+                              f'(commits beyond the clone\'s boundary would look missing); run git fetch --unshallow '
+                              f'there')
+    g.top, g.git_dir = top, lines[2]
+    head = g.head_ref() if not cfg.project['branch'] else None
+    if head and head[0] == 'sha':
+        print(f'plan.py: HEAD is detached at {head[1][:7]} in {top}: the integration branch is that commit; set '
+              f'[project] branch to check against a branch', file=sys.stderr)
     return g
 
 
@@ -2338,10 +2497,44 @@ def step_commit_range(plan, git, ids=None, to_tip=False, walk=None):
     return git.log(found + [tip] if to_tip else found, scan[rank[found[0]]][1]), found
 
 
+def commit_runs(plan, scan):
+    """{sha: run id} for the commits of the walk (scan) that name a step of a [[run]] table, by trailer or by
+    recorded commit: the latest of the runs (in plan order) whose steps it names, so a review's fix commit that also
+    names a step of an earlier run belongs to the later run."""
+    order, run_of = {r['id']: i for i, r in enumerate(plan.runs_in_order())}, step_runs(plan)
+    rec = recorded_steps(plan, [sha for sha, _, _ in scan])
+    out = {}
+    for sha, _, trailers in scan:
+        runs = [run_of[s] for s in (*trailers, *rec.get(sha, ())) if s in run_of]
+        if runs:
+            out[sha] = max(runs, key=order.get)
+    return out
+
+
 def run_commits(plan, git, n, walk=None):
-    """The commits of run n: step_commit_range of the steps its [[run]] table lists (README: the commits of a run).
-    Fatal (exit 2) for a run the plan does not have."""
-    return step_commit_range(plan, git, run_or_fail(plan, n, f'run {n}').get('steps', []), walk=walk)
+    """The commits of run n (README: the commits of a run), parents before children, and its step commits: each
+    commit on the integration branch that names steps of runs is a step commit of the latest of those runs
+    (commit_runs); run n's commits are the ones its step commits reach and neither the step commits of the runs
+    before it (plan order) nor the parents of the plan's earliest step commit reach; the newest run with step commits
+    also takes every commit up to the branch's tip. So every commit after the plan's first one belongs to exactly one
+    run, and in a linear history run n is <the last step commit of the run before>..<its last step commit> (the
+    newest: ..<tip>). Fatal (exit 2) for a run the plan does not have. walk: (tip, scan) when the caller has walked
+    the branch already."""
+    run_or_fail(plan, n, f'run {n}')
+    tip, scan = walk or (None, None)
+    if walk is None:
+        tip = git.tip(plan.cfg.project['branch'])
+        scan = git.scan(tip)
+    runs = commit_runs(plan, scan)
+    mine = [sha for sha, _, _ in scan if runs.get(sha) == n]
+    if not mine:
+        return [], []
+    order = [r['id'] for r in plan.runs_in_order()]
+    before = set(order[:order.index(n)])
+    first = next(i for i, (sha, _, _) in enumerate(scan) if sha in runs)
+    newest = max(set(runs.values()), key=order.index)
+    exclude = [sha for sha, _, _ in scan if runs.get(sha) in before] + list(scan[first][1])
+    return git.log(mine + ([tip] if n == newest else []), exclude), mine
 
 
 # ---------------------------------------------------------------- verify: the git checks, events and the clock
@@ -2352,10 +2545,12 @@ def run_commits(plan, git, n, walk=None):
 # recorded commit instead), V-DEPS (every dependency is done and its commit is an ancestor of this one; a waiting
 # dependency of a step whose kind is in [steps] proceed_past_waits is a warning), V-SCOPE (every path the commit
 # changes, both sides of a rename, is covered by the may_change of its steps or goes with a covered path as a
-# companion; a path under [git] protected is always reported; a step without may_change has its scope not recorded:
-# counted, never a flag), V-ORPHAN (run and range: a commit that names no step; a step that is not done while commits
-# carry its trailer) and V-LEFTOVER (uncommitted changes under the may_change of the steps checked: a warning
-# everywhere). done refuses only on V-SHA, V-ANCESTOR and V-DEPS and records the others; verify reports them as errors.
+# companion; a path under [git] protected is always reported, also for a commit that names no step; a step without
+# may_change has its scope not recorded: counted, never a flag; a merge that names a step is compared with its first
+# parent, one that names none reports its own changes), V-ORPHAN (run and range: a commit that names no step; a step
+# that is not done while commits carry its trailer; with --run, a step done in the plan that no commit names) and
+# V-LEFTOVER (uncommitted changes under the may_change of the steps checked: a warning everywhere). done refuses only
+# on V-SHA, V-ANCESTOR and V-DEPS and records the others; verify reports them as errors.
 # One walk over the integration branch (Git.scan) answers "on the branch" and the ancestry questions; the other calls
 # are batched (cat-file, diff-tree, log).
 #
@@ -2413,6 +2608,16 @@ def scope_of(plan, sid):
     """A step's may_change, or None when the step records none (a done-file entry: its scope is not recorded)."""
     v = plan.entry(sid).get('may_change')
     return v if is_type('list[str]', v) else None
+
+
+def background(call):
+    """A future for call() (a function without arguments) run in a thread of its own while the caller goes on: for a
+    git call whose answer is needed later. result() gives its value or raises its exception."""
+    pool = ThreadPoolExecutor(1)
+    try:
+        return pool.submit(call)
+    finally:
+        pool.shutdown(wait=False)
 
 
 def parallel(*calls):
@@ -2493,16 +2698,24 @@ class Checks:
         return False
 
     def trailers_of(self, sha):
-        """The step ids of a commit's trailers (the walk's, else one git log)."""
+        """The step ids of a commit's trailers (the walk's, else one git log, which also gives its parents)."""
         if sha not in self.trailers:
             got = self.git.log([sha], walk=False)
             self.trailers[sha] = got[0].trailers if got else ()
+            self.parents.setdefault(sha, got[0].parents if got else ())
         return self.trailers[sha]
 
+    def parents_of(self, sha):
+        """A commit's parents (the walk's, else one git log)."""
+        if sha not in self.parents:
+            self.trailers_of(sha)
+        return self.parents.get(sha, ())
+
     def scope(self, sha, sids, changes):
-        """V-SCOPE of one commit whose steps are sids (known ids): (recorded, findings). recorded is False when a step
-        records no may_change (the scope is not recorded: no path is flagged then, but protected paths are)."""
-        cfg, globs, recorded = self.cfg, [], True
+        """V-SCOPE of one commit whose steps are sids (known ids; none: a commit that names no step, whose scope is
+        not recorded): (recorded, findings). recorded is False when a step records no may_change (the scope is not
+        recorded: no path is flagged then, but protected paths are)."""
+        cfg, globs, recorded = self.cfg, [], bool(sids)
         for s in sids:
             sc = scope_of(self.plan, s)
             if sc is None:
@@ -2517,26 +2730,40 @@ class Checks:
                 seen.add(p)
                 covered = scope_glob(globs, p, cfg.companions) is not None
                 if any(glob_match(g, p) for g in cfg.git['protected']):
-                    out.append(error('V-SCOPE', commit_where(sha), f'{p}: a protected path ([git] protected)' +
+                    out.append(error('V-SCOPE', commit_where(sha), f'{path_text(p)}: a protected path ([git] '
+                                                                   f'protected)' +
                                      ('' if covered or not recorded else f'; outside the may_change of {names}'),
                                      sids[0] if len(sids) == 1 else ''))
                 elif recorded and not covered:
-                    out.append(error('V-SCOPE', commit_where(sha), f'{p}: outside the may_change of {names}',
-                                     sids[0] if len(sids) == 1 else ''))
+                    out.append(error('V-SCOPE', commit_where(sha), f'{path_text(p)}: outside the may_change of '
+                                                                   f'{names}', sids[0] if len(sids) == 1 else ''))
         return recorded, out
 
-    def leftovers(self, sids, found=None):
+    def merge_scope(self, sha, paths):
+        """V-SCOPE of a merge that names no step: each path it changes against every parent (Git.own_changes), a
+        change no step accounts for; a protected path says so."""
+        cfg = self.cfg
+        return [error('V-SCOPE', commit_where(sha), f'{path_text(p)}: ' + (
+            'a protected path ([git] protected), changed by a merge that names no step' if any(
+                glob_match(g, p) for g in cfg.git['protected']) else
+            'changed by a merge that names no step (a change of its own, against every parent)'))
+            for p in dict.fromkeys(paths)]
+
+    def leftovers(self, sids, found=False):
         """V-LEFTOVER (warnings): the work tree's uncommitted changes (found: Git.leftovers' result, else it runs
         now) under the may_change of the steps sids (companions count), each once, with the first step that covers
-        it."""
+        it; when git status failed (None), one warning that says so."""
         out = []
         globs = [(s, scope_of(self.plan, s) or []) for s in sids]
-        for xy, path, old in self.git.leftovers() if found is None else found:
+        found = self.git.leftovers() if found is False else found
+        if found is None:
+            return [warning('V-LEFTOVER', '', f'not checked: {self.git.leftover_problem}')] if sids else []
+        for xy, path, old in found:
             for p in [path] + ([old] if old else []):
                 hit = next((s for s, gs in globs if scope_glob(gs, p, self.cfg.companions)), None)
                 if hit:
-                    out.append(warning('V-LEFTOVER', '', f'{xy.strip() or xy} {p}: uncommitted, under the '
-                                                         f'may_change of {hit}', hit))
+                    out.append(warning('V-LEFTOVER', '', f'{xy.strip() or xy} {path_text(p)}: uncommitted, under '
+                                                         f'the may_change of {hit}', hit))
                     break
         return out
 
@@ -2565,8 +2792,9 @@ def dep_findings(plan, sid, sha='', where='', checks=None):
             dc = recorded_commit(plan, end)
             full = checks.resolve([dc])[dc] if dc else None
             if dc and not full:
-                out.append(error('V-DEPS', where, f'{sid} depends on {dep}, whose commit {dc} is not in the '
-                                                  f'repository', sid))
+                why = 'is ambiguous (it starts more than one commit)' if dc in checks.git.ambiguous else \
+                    'is not in the repository'
+                out.append(error('V-DEPS', where, f'{sid} depends on {dep}, whose commit {dc} {why}', sid))
             elif full and not checks.ancestor(full, sha):
                 out.append(error('V-DEPS', where, f'{sid} depends on {dep}, whose commit {dc[:7]} is no ancestor of '
                                                   f'{sha[:7]}', sid))
@@ -2599,10 +2827,13 @@ def done_checks(plan, sid, fm, sha):
     tip = git.tip(plan.cfg.project['branch'], resolved)
     full = resolved[sha]
     if not full:
-        out.append(error('V-SHA', rel, f'{sha} names no commit in {git.top}', sid))
+        out.append(error('V-SHA', rel, f'{sha} {git.no_commit(sha)}', sid))
         return out + dep_findings(plan, sid, '', rel)
     scan, changes, left = parallel(lambda: git.scan(tip), lambda: git.changes([full]), git.leftovers)
     ck = Checks(plan, git, tip=tip, scan=scan, resolved=resolved)
+    parents = ck.parents_of(full)
+    if len(parents) > 1:               # a merge: what it brings to the branch, against its first parent
+        changes = git.changes([full], {full: parents[0]})
     where = commit_where(full)
     if not ck.on_branch(full):
         out.append(error('V-ANCESTOR', where, f'the integration branch ({plan.cfg.project["branch"] or "HEAD"}) does '
@@ -2633,7 +2864,7 @@ def check_git(plan, only):
         st, c, where = plan.status(sid), rec[sid], step_where(plan, sid)
         if st == 'done' and c:
             if not got[c]:
-                plan.err('V-SHA', where, f'{sid} is done at {c}, which names no commit in {ck.git.top}', sid)
+                plan.err('V-SHA', where, f'{sid} is done at {c}, which {ck.git.no_commit(c)}', sid)
             elif not ck.on_branch(got[c]):
                 plan.err('V-ANCESTOR', where, f'{sid} is done at {c}, which the integration branch ({branch}) does not '
                                               f'reach', sid)
@@ -2901,13 +3132,21 @@ def work_tree(plan):
     return root if root and os.path.exists(os.path.join(root, '.git')) else ''
 
 
-def cmd_who(plan, args):
-    """The steps whose may_change matches a repository path, as git reads the entries (scope_glob without
-    companions), in plan order, each with the first entry that matches."""
-    p = args.path
+def repo_rel(plan, p):
+    """A path as who and tests-for match it: relative to the repository (an absolute path under [project] repo loses
+    that folder), without leading './' (as find prints paths)."""
     root = repo_root(plan)
     if root and p.startswith(root + '/'):
         p = p[len(root) + 1:]
+    while p.startswith('./'):
+        p = p[2:]
+    return p
+
+
+def cmd_who(plan, args):
+    """The steps whose may_change matches a repository path, as git reads the entries (scope_glob without
+    companions), in plan order, each with the first entry that matches."""
+    p = repo_rel(plan, args.path)
     hits = []
     for sid in plan.ordered_step_ids():
         e = plan.steps.get(sid)
@@ -2935,9 +3174,9 @@ def cmd_tests_for(plan, args):
     steps. may_change is read as who reads it (scope_glob), and a companion (a .meta file of [git] companions)
     counts for the file or folder it goes with, as in the scope check. The open and dropped steps that cover a path
     are named as left out (their tests mostly do not exist yet); a path that no step covers adds nothing (listed)."""
-    root, paths, left = repo_root(plan), [], []
+    paths, left = [], []
     for p in args.paths:
-        p = p[len(root) + 1:] if root and p.startswith(root + '/') else p
+        p = repo_rel(plan, p)
         if p not in paths:
             paths.append(p)
     hits = {}                          # step -> [(path, entry, companion template or '')], plan order
@@ -3072,7 +3311,8 @@ def cmd_log(plan, args):
         got = git.resolve([a, b])
         missing = [r for r in (a, b) if not got[r]]
         if missing:
-            raise Fatal(EXIT_USAGE, f'log --range {args.range}: {and_list(missing)} names no commit in {git.top}')
+            raise Fatal(EXIT_USAGE, f'log --range {args.range}: ' + '; '.join(f'{r} {git.no_commit(r)}'
+                                                                              for r in missing))
         commits = git.log([got[b]], [got[a]])
     else:
         commits = step_commit_range(plan, git, to_tip=True)[0]
@@ -3085,8 +3325,8 @@ def cmd_log(plan, args):
         vias[steps[0][1] if steps else ''] += 1
         print(commit_line(c, steps, known))
     if not args.quiet:
-        print(f'{len(rows)} commits: {vias["trailer"]} with a trailer, {vias["recorded"]} by a recorded commit, '
-              f'{vias[""]} naming no step')
+        print(f'{len(rows)} commit{"" if len(rows) == 1 else "s"}: {vias["trailer"]} with a trailer, '
+              f'{vias["recorded"]} by a recorded commit, {vias[""]} naming no step')
     return EXIT_OK
 
 
@@ -3130,6 +3370,7 @@ def cmd_verify(plan, args):
         a, b = range_or_fail('verify --range', args.range)
     by = cli_text(args.by, '--by') or ''
     git = plan.repo()
+    left = background(git.leftovers) if args.range is None else None      # git status meanwhile (a range: none)
     early_revs = [args.sha] if args.sha else []
     if args.range is not None:
         early_revs += [a, b]
@@ -3147,7 +3388,8 @@ def cmd_verify(plan, args):
         got = ck.resolve([a, b])
         missing = [r for r in (a, b) if not got[r]]
         if missing:
-            raise Fatal(EXIT_USAGE, f'verify --range {args.range}: {and_list(missing)} names no commit in {git.top}')
+            raise Fatal(EXIT_USAGE, f'verify --range {args.range}: ' + '; '.join(f'{r} {git.no_commit(r)}'
+                                                                                 for r in missing))
         commits, target = git.log([got[b]], [got[a]]), None
     else:
         what, target = args.step, [args.step]
@@ -3156,15 +3398,16 @@ def cmd_verify(plan, args):
         if args.sha:                   # the commit to check as this step's, as done would
             steady.add(args.step)
             if not sha:
-                early.append(error('V-SHA', step_where(plan, args.step), f'{rev} names no commit in {git.top}',
-                                   args.step))
+                early.append(error('V-SHA', step_where(plan, args.step), f'{rev} {git.no_commit(rev)}', args.step))
         commits = git.log([sha], walk=False) if sha else []
     rows = commit_steps(plan, commits)
     if args.step is not None:
         given = 'given' if args.sha else 'recorded'
         rows = [(c, steps if any(s == args.step for s, _ in steps) else steps + [(args.step, given)])
                 for c, steps in rows]
-    changes = git.changes([c.sha for c in commits])
+    merges = [(c, any(s in known for s, _ in steps)) for c, steps in rows if len(c.parents) > 1]
+    changes = git.changes([c.sha for c in commits], {c.sha: c.parents[0] for c, named in merges if named})
+    own = git.own_changes([c.sha for c, named in merges if not named])
     counts = dict.fromkeys(('commits', 'scope_checked', 'scope_not_recorded', 'no_step'), 0)
     counts['commits'] = len(rows)
     listed, off_branch = [], set()
@@ -3177,9 +3420,13 @@ def cmd_verify(plan, args):
         cf += [error('V-TRAILER', where, f'names {s}, which is not in the plan') for s, _ in steps if s not in known]
         if not ids:
             scope = 'merge' if len(c.parents) > 1 else 'no step'
-            if scope == 'no step':
+            if scope == 'merge':       # a merge that names no step: only a change of its own is reported
+                cf += ck.merge_scope(c.sha, own.get(c.sha, []))
+            else:                      # its trailer names only ids the plan does not have: V-TRAILER says so
                 counts['no_step'] += 1
-                cf.append(error('V-ORPHAN', where, 'names no step: no trailer, and no step records it'))
+                if not steps:
+                    cf.append(error('V-ORPHAN', where, 'names no step: no trailer, and no step records it'))
+                cf += ck.scope(c.sha, [], changes.get(c.sha, []))[1]       # protected paths, always
         else:
             recorded, found = ck.scope(c.sha, ids, changes.get(c.sha, []))
             cf += found
@@ -3194,12 +3441,21 @@ def cmd_verify(plan, args):
         for s in c.trailers:
             carried.setdefault(s, []).append(c.sha)
     late = list(early)
+    forced = {e.get('step') for e in plan.events() if e.get('event') == 'force' and e.get('sha') == 'none'} \
+        if args.run is not None else set()
     for sid in target:
         where, st = step_where(plan, sid), plan.status(sid)
         rev = args.sha if sid in steady else recorded_commit(plan, sid)
         full = (ck.resolve([rev])[rev] if rev else None) if sid not in steady else sha
         if rev and not full and sid not in steady:
-            late.append(error('V-SHA', where, f'{sid} records {rev}, which names no commit in {git.top}', sid))
+            late.append(error('V-SHA', where, f'{sid} records {rev}, which {git.no_commit(rev)}', sid))
+        elif args.run is not None and st == 'done' and not rev and sid in plan.steps and not carried.get(sid) and \
+                plan.steps[sid].get('kind') not in plan.cfg.steps['close_without_commit'] and sid not in forced:
+            c = plan.steps[sid].get('commit')
+            late.append(error('V-ORPHAN', where, f'{sid} is done in the plan, but no commit names it: it records '
+                                                 f'{json.dumps(c) if isinstance(c, str) and c else "no commit"}, no '
+                                                 f'commit of the run carries its trailer, and its kind does not close '
+                                                 f'without a commit', sid))
         elif full and not ck.on_branch(full) and full not in off_branch:
             off_branch.add(full)
             late.append(error('V-ANCESTOR', where, f'{sid} records {rev}, which the integration branch ({branch}) does '
@@ -3215,7 +3471,7 @@ def cmd_verify(plan, args):
                                                  f'{"1 commit carries" if n == 1 else f"{n} commits carry"} its '
                                                  f'trailer: {", ".join(x[:7] for x in carried[sid])}', sid))
     if args.range is None:
-        late += ck.leftovers(target)
+        late += ck.leftovers(target, left.result())
     findings = [f for _, _, _, cf in listed for f in cf] + late
     errors = sum(f.severity == 'error' for f in findings)
     code = EXIT_FINDINGS if errors else EXIT_OK
@@ -3248,12 +3504,13 @@ def cmd_run(plan, args):
     on the done ones), ready, blockers, notes and gates."""
     r = run_or_fail(plan, args.n, f'run {args.n}')
     shown = [f for f, spec in plan.cfg.fields.items() if spec['run']]
-    rows, lo, hi = [], 0.0, 0.0
+    rows, lo, hi, known = [], 0.0, 0.0, False
     for s in r.get('steps', []):
         e = plan.entry(s)
         h = hours_pair(e) or (('?', '?') if e.get('hours') else (0, 0))
         if h[0] != '?':
             lo, hi = lo + h[0], hi + h[1]
+        known = known or hours_pair(e) is not None
         rows.append((s, e, h, not e or plan.status(s) in CLOSED))
     if args.json:
         return json_out('run', plan.cfg.findings, {
@@ -3262,7 +3519,7 @@ def cmd_run(plan, args):
             'steps': [dict(step_json(plan, s), commit=e.get('commit') or None, fields={f: e.get(f) for f in shown},
                            ready=plan.status(s) == 'open' and not plan.blockers(s), **readiness_json(plan, s, closed))
                       for s, e, h, closed in rows],
-            'hours': [lo, hi]}, EXIT_OK)
+            'hours': [lo, hi] if known else None}, EXIT_OK)
     print(f'Run {args.n} ({r.get("stage")}): {r.get("title")}')
     for s, e, h, closed in rows:
         extra = ''.join(f'  {f}: {e[f]}' for f in shown if e.get(f) and e.get(f) != 'none')
@@ -3480,27 +3737,35 @@ def cmd_graph(plan, args):
 # ---------------------------------------------------------------- times: actual against estimate, the remaining time
 #
 # A done step's actual minutes come from events.jsonl, from the first start event of its last round of work (a round
-# ends with a done event) to its last done event; or from git, from the commit before its recorded commit (the
-# commit's first parent) to that commit, by author date: such a gap includes any waiting before the step began, and
-# the output says so. Minutes count as a clock shows them, each time cut to its minute (09:58:40 to 10:01:05 is 3
-# minutes), so the minutes of consecutive steps add up to their span. A step's ratio is its actual minutes against
-# its estimate, the midpoint of hours [low, high] in minutes. A kind's reference is the ratios of its done steps:
-# their median (statistics.median: the middle one, or the mean of the two middle ones) and their range (the lowest
-# and the highest). An open step's remaining time is its kind's median ratio times the midpoint of its hours, its
-# range the kind's lowest and highest ratio times that midpoint; a kind without a ratio has no reference. Text and
-# JSON carry the same numbers: ratios and hours rounded to 2 decimals, minutes whole.
+# ends with a done event) to its last done event, less the minutes it waited in that round (each wait event to the
+# resume event after it); or from git, from the commit before its recorded commit (the commit's first parent) to that
+# commit, by author date: such a gap includes any waiting before the step began, and the output says so. When the
+# commit before names no step of the step's run (the first step of a run: the commit before ends the run before),
+# the gap includes the wait between the runs: the step keeps its minutes but is marked, and left out of the kinds'
+# reference, the run's span and status's actual time. Minutes count as a clock shows them, each time cut to its
+# minute (09:58:40 to 10:01:05 is 3 minutes), so the minutes of consecutive steps add up to their span. A step's
+# ratio is its actual minutes against its estimate, the midpoint of hours [low, high] in minutes. A kind's reference
+# is the ratios of its done steps (not a time of 0 minutes, which is under a minute: no measure): their median
+# (statistics.median: the middle one, or the mean of the two middle ones) and their range (the lowest and the
+# highest). An open step's remaining time is its kind's median ratio times the midpoint of its hours, its range the
+# kind's lowest and highest ratio times that midpoint; a kind without a ratio has no reference. A gap between two runs
+# is known only when the later run's start comes from a start event. Text and JSON carry the same numbers: ratios and
+# hours rounded to 2 decimals (Python's round: half to even), minutes whole.
 
 TIME_SOURCES = ('events', 'git')
 
 
 class Timing(NamedTuple):
-    """A done step's actual time: start and end (aware datetimes), minutes (clock_minutes) and source ('events' or
-    'git'); without a time, minutes is None and note says why."""
+    """A done step's actual time: start and end (aware datetimes), minutes (clock_minutes, less the minutes waited)
+    and source ('events' or 'git'); without a time, minutes is None and note says why (with a time: what it leaves
+    out, or that it includes the wait between runs). between: by git, the commit before names no step of the step's
+    run, so the time includes the wait between the runs (left out of the reference and the span)."""
     start: object
     end: object
     minutes: object
     source: str
     note: str
+    between: bool = False
 
 
 def parse_time(v):
@@ -3540,17 +3805,36 @@ def kind_of(e):
 
 
 def event_rounds(plan):
-    """{step: (start or None, end)} from events.jsonl: each step's last done event and the first start event after
-    the done event before it (its last round of work); an event whose ts does not read is left out."""
-    out, started = {}, {}
+    """{step: (start or None, end, waited, rounds)} from events.jsonl, in the file's order: each step's last done
+    event, the first start event after the done event before it (its last round of work), the minutes it waited in
+    that round (from each wait event after the start to the resume event after it, or to the done event; clock
+    minutes), and how many rounds of work it had (its done events). An event whose ts does not read is left out."""
+    out, started, waits, rounds = {}, {}, {}, {}
     for e in plan.events():
         sid, t = e.get('step'), parse_time(e.get('ts'))
         if not isinstance(sid, str) or not sid or t is None:
             continue
-        if e.get('event') == 'start':
+        kind = e.get('event')
+        if kind == 'start':
             started.setdefault(sid, t)
-        elif e.get('event') == 'done':
-            out[sid] = (started.pop(sid, None), t)
+        elif kind == 'wait' and sid in started:
+            waits.setdefault(sid, []).append([t, None])
+        elif kind == 'resume' and waits.get(sid) and waits[sid][-1][1] is None:
+            waits[sid][-1][1] = t
+        elif kind == 'done':
+            rounds[sid] = rounds.get(sid, 0) + 1
+            waited = sum(max(0, clock_minutes(w, r or t)) for w, r in waits.pop(sid, []))
+            out[sid] = (started.pop(sid, None), t, waited, rounds[sid])
+    return out
+
+
+def step_runs(plan):
+    """{step: run id} from the [[run]] tables in plan order (a step listed twice: its first run)."""
+    out = {}
+    for r in plan.runs_in_order():
+        for s in r.get('steps', []):
+            if isinstance(s, str):
+                out.setdefault(s, r['id'])
     return out
 
 
@@ -3558,7 +3842,8 @@ def git_gaps(plan, sids):
     """{step: Timing} from git for the steps sids: from the commit before its recorded commit (the first parent) to
     that commit, by author date, in three git calls (one cat-file, two git log --no-walk). No time when the step
     records no commit, the commit is not in the repository or is a root commit, another step records it too, or it is
-    older than the commit before it."""
+    older than the commit before it. A step of a run whose commit before names no step of that run (by trailer or
+    recorded commit) is marked between: its time includes the wait between the runs."""
     rec = {s: recorded_commit(plan, s) for s in sids}
     out = {s: Timing(None, None, None, 'git', 'it records no commit') for s, c in rec.items() if not c}
     rec = {s: c for s, c in rec.items() if c}
@@ -3571,11 +3856,14 @@ def git_gaps(plan, sids):
     before = list(dict.fromkeys(c.parents[0] for c in commits.values() if c.parents and c.parents[0] not in commits))
     commits.update((c.sha, c) for c in (git.log(before, walk=False) if before else []))
     sharing = recorded_steps(plan, shas)
+    parents = recorded_steps(plan, [c.parents[0] for c in commits.values() if c.parents])
+    run_of = step_runs(plan)
     for s, c in rec.items():
         sha = full.get(c)
         commit = commits.get(sha)
         if commit is None:
-            out[s] = Timing(None, None, None, 'git', f'its commit {c} is not in the repository')
+            out[s] = Timing(None, None, None, 'git', f'its commit {c} ' + (
+                'is ambiguous (it starts more than one commit)' if c in git.ambiguous else 'is not in the repository'))
             continue
         others = [x for x in sharing.get(sha, []) if x != s]
         parent = commits.get(commit.parents[0]) if commit.parents else None
@@ -3587,7 +3875,12 @@ def git_gaps(plan, sids):
         elif start is None or end is None or end < start:
             note = f'its commit {sha[:7]} is older than the commit before it'
         else:
-            out[s] = Timing(start, end, clock_minutes(start, end), 'git', '')
+            run = run_of.get(s)
+            named = {*parent.trailers, *parents.get(parent.sha, ())}
+            between = run is not None and not any(run_of.get(x) == run for x in named)
+            out[s] = Timing(start, end, clock_minutes(start, end), 'git', (
+                f'the commit before it, {parent.sha[:7]}, names no step of run {run}: the time includes the wait '
+                f'before the run, so it is not in the reference or the span') if between else '', between)
             continue
         out[s] = Timing(None, None, None, 'git', note)
     return out
@@ -3599,12 +3892,15 @@ def step_timings(plan, sids, source=None):
     rounds = event_rounds(plan) if source != 'git' else {}
     out, need = {}, []
     for s in sids:
-        start, end = rounds.get(s, (None, None))
+        start, end, waited, n = rounds.get(s, (None, None, 0, 0))
         if start is not None and end >= start:
-            out[s] = Timing(start, end, clock_minutes(start, end), 'events', '')
+            notes = ([f'{waited} min of waiting left out (wait to resume)'] if waited else []) + \
+                ([f'the last of {n} rounds of work'] if n > 1 else [])
+            out[s] = Timing(start, end, max(0, clock_minutes(start, end) - waited), 'events', '; '.join(notes))
         elif source == 'events':
             out[s] = Timing(None, None, None, 'events', 'no done event' if end is None else 'no start event before '
-                                                                                            'its done event')
+                                                                                            'its done event'
+                            if start is None else 'its start event is later than its done event')
         else:
             need.append(s)
     out.update(git_gaps(plan, need))
@@ -3634,10 +3930,7 @@ def times_data(plan, source=None, run=None):
     run: the plan-wide kinds' median ratios times their estimates, with the range). run: only run N's steps, span,
     kinds and open steps (no gaps)."""
     order = plan.ordered_step_ids()
-    run_of = {}
-    for r in plan.runs_in_order():
-        for s in r.get('steps', []):
-            run_of.setdefault(s, r['id'])
+    run_of = step_runs(plan)
     known = plan.all_ids()
     done = [s for s in order if s in known and plan.status(s) == 'done']
     timing = step_timings(plan, done, source)
@@ -3650,23 +3943,29 @@ def times_data(plan, source=None, run=None):
                    'hours': list(est) if est else None,
                    'start': t.start.isoformat() if t.start else None, 'end': t.end.isoformat() if t.end else None,
                    'minutes': t.minutes, 'source': t.source if t.minutes is not None else None,
-                   'includes_waiting': t.minutes is not None and t.source == 'git', 'ratio': ratio, 'note': t.note}
+                   'includes_waiting': t.minutes is not None and t.source == 'git',
+                   'between_runs': t.minutes is not None and t.between, 'ratio': ratio, 'note': t.note}
+
+    def counts(s):                     # a ratio the reference takes: not between runs, not under a minute
+        return rows[s]['ratio'] is not None and not rows[s]['between_runs'] and rows[s]['minutes'] > 0
+
     ref_rows = {}
     for s in done:
-        if rows[s]['ratio'] is not None:
+        if counts(s):
             ref_rows.setdefault(rows[s]['kind'], []).append(rows[s]['ratio'])
     reference = kind_stats(ref_rows.items())
     shown = [s for s in done if run is None or run_of.get(s) == run]
     runs, gaps = [], []
     for r in plan.runs_in_order():
-        timed = [s for s in shown if run_of.get(s) == r['id'] and rows[s]['minutes'] is not None]
+        timed = [s for s in shown if run_of.get(s) == r['id'] and rows[s]['minutes'] is not None and
+                 not rows[s]['between_runs']]
         if not timed:
             continue
-        start = min(timing[s].start for s in timed)
-        end = max(timing[s].end for s in timed)
-        if runs:
-            gaps.append({'from': runs[-1]['id'], 'to': r['id'],
-                         'minutes': clock_minutes(runs[-1]['_end'], start)})
+        first = min(timed, key=lambda s: timing[s].start)
+        start, end = timing[first].start, max(timing[s].end for s in timed)
+        if runs:                       # known only when the run's start is a start event, not a commit
+            gaps.append({'from': runs[-1]['id'], 'to': r['id'], 'minutes': clock_minutes(runs[-1]['_end'], start)
+                         if timing[first].source == 'events' else None})
         runs.append({'id': r['id'], 'start': start.isoformat(), 'end': end.isoformat(),
                      'minutes': clock_minutes(start, end), 'includes_waiting': any(rows[s]['includes_waiting']
                                                                                    for s in timed),
@@ -3676,7 +3975,7 @@ def times_data(plan, source=None, run=None):
     kinds_seen = [rows[s]['kind'] for s in shown] + ([kind_of(plan.entry(s)) for s in open_ids] if run is None else [])
     shown_ratios = {k: [] for k in kinds_seen}
     for s in shown:
-        if rows[s]['ratio'] is not None:
+        if counts(s):
             shown_ratios[rows[s]['kind']].append(rows[s]['ratio'])
     stats = kind_stats(shown_ratios.items())
     kinds = [{'kind': k, 'steps': stats[k][0], 'median': rounded(stats[k][1]), 'low': rounded(stats[k][2]),
@@ -3770,8 +4069,13 @@ def cmd_times(plan, args):
                 continue
             out.append(f'run {r["id"]}  {r.get("title") or ""}'.rstrip() if r else 'in no run')
             for x in rows:
-                how = (('git (includes waiting)' if x['includes_waiting'] else x['source'])
-                       if x['minutes'] is not None else f'no time: {x["note"]}')
+                if x['minutes'] is None:
+                    how = f'no time: {x["note"]}'
+                elif x['between_runs']:
+                    how = 'git (includes the wait before the run; not in the reference or the span)'
+                else:
+                    how = ('git (includes waiting)' if x['includes_waiting'] else x['source']) + \
+                        (f' ({x["note"]})' if x['note'] else '')
                 mins = f'{x["minutes"]:>5} min' if x['minutes'] is not None else '    - min'
                 ratio = num(x['ratio']) if x['ratio'] is not None else '-'
                 out.append(f'  {x["id"]:12} {x["kind"] or "-":10} {mins}  {hours_text(x["hours"]):>12}  '
@@ -3782,14 +4086,20 @@ def cmd_times(plan, args):
                            f'{clock_text(span["end"], span["start"][:10])}' +
                            (' (includes waiting)' if span['includes_waiting'] else ''))
         for g in data['gaps']:
-            out.append(f'gap run {g["from"]} → run {g["to"]}: {g["minutes"]} min')
+            m = g['minutes']
+            out.append(f'gap run {g["from"]} → run {g["to"]}: ' + (
+                'unknown (by git the run starts at a commit, not at a start event)' if m is None else
+                f'overlaps by {-m} min' if m < 0 else f'{m} min'))
         if not args.quiet:
             timed = [x for x in data['steps'] if x['minutes'] is not None]
             by = {s: sum(1 for x in timed if x['source'] == s) for s in TIME_SOURCES}
-            out.append(f'{len(data["steps"])} done steps: {len(timed)} with a time ({by["events"]} by events, '
-                       f'{by["git"]} by git), {len(data["steps"]) - len(timed)} without')
+            n, ratios = len(data['steps']), sum(1 for x in timed if x['ratio'] is not None)
+            out.append(f'{n} done step{"" if n == 1 else "s"}: {len(timed)} with a time ({by["events"]} by events, '
+                       f'{by["git"]} by git), {n - len(timed)} without; {ratios} with a ratio, '
+                       f'{sum(1 for x in data["steps"] if x["hours"] is None)} without an estimate')
     if args.by_kind:
-        out.append('by kind: the median ratio and its range')
+        out.append('by kind: the median ratio and its range' +
+                   (f' (of run {args.run}\'s done steps)' if args.run is not None else ''))
         for k in data['kinds']:
             n = k['steps']
             steps = f'{n} step' + ('' if n == 1 else 's')
@@ -3798,7 +4108,9 @@ def cmd_times(plan, args):
                 'no reference'))
     if args.remaining:
         out.append('remaining: each open step\'s kind\'s median ratio times the midpoint of its hours (range: the '
-                   'kind\'s lowest and highest ratio)')
+                   'kind\'s lowest and highest ratio)' +
+                   ('; the ratios of every done step of the plan, not only run ' + str(args.run) + '\'s'
+                    if args.run is not None else ''))
         for r in data['remaining']['runs']:
             out.append(remaining_line(f'run {r["id"]}', r))
         out.append(remaining_line('total', data['remaining']['total']))
@@ -3833,7 +4145,10 @@ def day_of(v):
 
 
 def days_text(n):
-    return f'{n} day' + ('' if n in (1, -1) else 's')
+    """An age in days as text; a date after today says so instead of a negative age."""
+    if n < 0:
+        return f'dated {-n} day{"" if n == -1 else "s"} ahead'
+    return f'{n} day' + ('' if n == 1 else 's')
 
 
 def wait_of(e):
@@ -4013,7 +4328,7 @@ def status_data(plan, source=None, run=None):
     today = now().date()
     times = times_data(plan, source)
     rows = {x['id']: x for x in times['steps']}
-    runs, nxt = [], None
+    runs, nxt, then = [], None, None
     for r in plan.runs_in_order():
         ids = [s for s in dict.fromkeys(r.get('steps', [])) if isinstance(s, str)]
         counts = dict.fromkeys(STEP_STATUS + ('other',), 0)
@@ -4021,7 +4336,8 @@ def status_data(plan, source=None, run=None):
             st = plan.status(s)
             counts[st if st in counts else 'other'] += 1
         ests = [e for e in (estimate_of(plan.entry(s)) for s in ids) if e]
-        timed = [rows[s] for s in ids if s in rows and rows[s]['minutes'] is not None and rows[s]['hours']]
+        timed = [rows[s] for s in ids if s in rows and rows[s]['minutes'] is not None and rows[s]['hours'] and
+                 not rows[s]['between_runs']]
         actual = None
         if timed:
             minutes, mid = sum(x['minutes'] for x in timed), sum(sum(x['hours']) / 2 for x in timed)
@@ -4033,11 +4349,14 @@ def status_data(plan, source=None, run=None):
                      'actual': actual})
         if nxt is None and (r['id'] == run if run is not None else any(plan.status(s) in WORK_STATUS for s in ids)):
             nxt = next_run_data(plan, r, today)
+        elif nxt is not None and then is None and run is None and not nxt['ready'] and not nxt['in_progress'] and \
+                any(plan.status(s) in WORK_STATUS for s in ids):
+            then = next_run_data(plan, r, today)      # the next run cannot go on: the run after it too
     last = None
     for e in plan.events():
         if e.get('event') == 'verify':
             last = e
-    return {'today': today.isoformat(), 'source': source, 'run': run, 'runs': runs, 'next': nxt,
+    return {'today': today.isoformat(), 'source': source, 'run': run, 'runs': runs, 'next': nxt, 'then': then,
             'decisions': decision_queue(plan, today),
             'last_verify': {k: last.get(k, '') for k in EVENT_KEYS} if last else None,
             'remaining': times['remaining']}
@@ -4072,6 +4391,35 @@ def run_status_line(r, rem):
     return line
 
 
+def next_run_lines(n, what):
+    """A run as status describes it (next_run_data): its heading ('<what> N (<stage>): <title>'), its ready steps,
+    its steps in progress, then one line per thing that holds its steps back, each with those steps."""
+    out = [f'{what} {n["id"]} ({n["stage"] if isinstance(n["stage"], str) else "-"}): '
+           f'{n["title"] if isinstance(n["title"], str) else ""}'.rstrip(),
+           f'  ready: {", ".join(n["ready"]) or "none"}']
+    if n['in_progress']:
+        out.append('  in progress: ' + '; '.join(
+            f'{x["id"]} (since {clock_text(x["since"])})' if parse_time(x['since']) else f'{x["id"]} (no start event)'
+            for x in n['in_progress']))
+    held = []
+    for x in n['decisions']:
+        since = f', open since {x["since"]} ({days_text(x["age"])})' if x['since'] else ''
+        held.append((f'decision {x["id"]}{since}', x['steps']))
+    for x in n['externals']:
+        held.append((f'external {x["id"]} ({x["status"]})' if x['status'] else f'prerequisite „{x["id"]}“ (no '
+                                                                                f'status)', x['steps']))
+    for x in n['waiting']:
+        why = ': '.join(t for t in (x['on'], x['note']) if t)
+        held.append((f'{x["id"]} waits' + (f' (on {why})' if why else ''), x['steps']))
+    for x in n['dependencies']:
+        where = f' (run {x["run"]})' if x['run'] is not None else ''
+        held.append((f'dependency {x["id"]}{where} is {x["status"].replace("_", " ")}', x['steps']))
+    for x in n['gates']:
+        held.append((f'gate {x["id"]} ({x["status"]})' if x['status'] else f'gate „{x["id"]}“ (no status)',
+                     x['steps']))
+    return out + [f'  {label}: {", ".join(steps)}' if steps else f'  {label}' for label, steps in held]
+
+
 def cmd_status(plan, args):
     """What the orchestrator reads before a run (status_data): one line per run, the next run (or run N) and what
     holds it back, the question queue, the last recorded verify and the remaining time. --source as for times."""
@@ -4087,32 +4435,9 @@ def cmd_status(plan, args):
     if n is None:
         out.append('next run: none (no run has a step that is open, in progress or waits)')
     else:
-        what = 'run' if args.run is not None else 'next run'
-        out.append(f'{what} {n["id"]} ({n["stage"] if isinstance(n["stage"], str) else "-"}): '
-                   f'{n["title"] if isinstance(n["title"], str) else ""}'.rstrip())
-        out.append(f'  ready: {", ".join(n["ready"]) or "none"}')
-        if n['in_progress']:
-            out.append('  in progress: ' + '; '.join(
-                f'{x["id"]} (since {clock_text(x["since"])})' if parse_time(x['since']) else f'{x["id"]} (no start '
-                                                                                             f'event)'
-                for x in n['in_progress']))
-        held = []
-        for x in n['decisions']:
-            since = f', open since {x["since"]} ({days_text(x["age"])})' if x['since'] else ''
-            held.append((f'decision {x["id"]}{since}', x['steps']))
-        for x in n['externals']:
-            held.append((f'external {x["id"]} ({x["status"]})' if x['status'] else f'prerequisite „{x["id"]}“ (no '
-                                                                                    f'status)', x['steps']))
-        for x in n['waiting']:
-            why = ': '.join(t for t in (x['on'], x['note']) if t)
-            held.append((f'{x["id"]} waits' + (f' (on {why})' if why else ''), x['steps']))
-        for x in n['dependencies']:
-            where = f' (run {x["run"]})' if x['run'] is not None else ''
-            held.append((f'dependency {x["id"]}{where} is {x["status"].replace("_", " ")}', x['steps']))
-        for x in n['gates']:
-            held.append((f'gate {x["id"]} ({x["status"]})' if x['status'] else f'gate „{x["id"]}“ (no status)',
-                         x['steps']))
-        out += [f'  {label}: {", ".join(steps)}' if steps else f'  {label}' for label, steps in held]
+        out += next_run_lines(n, 'run' if args.run is not None else 'next run')
+    if data['then'] is not None:
+        out += next_run_lines(data['then'], 'then run')
     out += queue_lines(data['decisions'])
     v = data['last_verify']
     if v:
@@ -4439,6 +4764,7 @@ def cmd_done(plan, args):
         line += f' [forced: {reason}; ' + '; '.join(f'{f.code} {f.msg}' for f in refusals) + ']'
     if recorded:
         line += ' [warnings: ' + '; '.join(f'{f.code} {f.msg}' for f in recorded) + ']'
+    line = LINE_BREAKS.sub(' ', line)              # one change-log line, whatever a message holds
     text = edit_front_matter(text, {'status': 'done', 'commit': sha}, rel)
     write_text_atomic(path, append_change_log(text, line, FM_RE.match(text).start(2)))
     events = [event('force', sid, sha, by, '; '.join([reason] + [f'{f.code} {f.msg}' for f in refusals]), when)] \
@@ -4680,18 +5006,20 @@ class PlanRepo(Git):
 
     def __init__(self, plan, what):
         super().__init__(os.path.realpath(plan.root))
-        self.dot_git, self.what, self.shown = os.path.join(self.top, '.git'), what, plan.root
+        self.dot_git, self.what, self.shown, self.plan = os.path.join(self.top, '.git'), what, plan.root, plan
+        self.paths = None              # check(): what ls-files lists, tracked first ([path], {tracked})
 
     def run(self, args, stdin=None, cwd=None, ok=(0,), env=None):
-        return super().run([f'--git-dir={self.dot_git}', f'--work-tree={self.top}', '-c', 'core.fsmonitor=false',
-                            '-c', f'core.hooksPath={os.devnull}', *args], stdin, cwd, ok, env)
+        return super().run([f'--git-dir={self.dot_git}', f'--work-tree={self.top}', '-c',
+                            f'core.hooksPath={os.devnull}', *args], stdin, cwd, ok, env)
 
     def init(self):
         """git init in the plan folder (refused, exit 3, when it has a .git already), then the .gitignore: its lines
         HISTORY_IGNORE added to the plan folder's own .gitignore, if it has one."""
         if os.path.lexists(self.dot_git):
-            raise Fatal(EXIT_REFUSED, f'{self.what}: the plan folder {self.shown} has a .git already; take snapshots '
-                                      f'without --init-repo')
+            raise Fatal(EXIT_REFUSED, f'{self.what}: the plan folder {self.shown} has a .git already: when it is the '
+                                      f'plan history, take snapshots without --init-repo (a project repository whose '
+                                      f'top folder is the plan folder cannot hold the plan history)')
         self.run(['init', '-q'])       # with --git-dir and --work-tree its parent: no core.worktree is recorded
         path = os.path.join(self.top, '.gitignore')
         old = read_text(path, '.gitignore', raw=True) if os.path.isfile(path) else ''
@@ -4702,7 +5030,11 @@ class PlanRepo(Git):
 
     def check(self):
         """Exit 4 unless the plan folder has a .git folder of its own (not a link, not a file that points to
-        another repository) and git sees the plan folder as that repository's work tree."""
+        another repository), git sees the plan folder as that repository's work tree, and the repository tracks
+        only the plan's files (history_paths): one that tracks others is a project's repository whose top is the
+        plan folder, and a snapshot would commit into it, with whatever its user has staged. Exit 2 when [project]
+        repo names the plan folder (repo_is_plan_folder). Before any write."""
+        repo_is_plan_folder(self.plan)
         if not os.path.lexists(self.dot_git):
             raise Fatal(EXIT_ENV, f'{self.what}: the plan folder {self.shown} has no .git: [history] vcs = '
                                   f'"nested-git" keeps the plan history in a git repository of its own there; '
@@ -4717,6 +5049,16 @@ class PlanRepo(Git):
             msg = ' '.join(git_text(p.stderr).split())
             raise Fatal(EXIT_ENV, f'{self.what}: git does not see the plan folder {self.shown} as the work tree of '
                                   f'{self.dot_git}' + (f' ({msg})' if msg else ''))
+        listed, tracked = self.listed()
+        plans = set(history_paths(self.plan, sorted(tracked)))
+        foreign = [p for p in listed if p in tracked and p not in plans]
+        if foreign:
+            more = f' and {len(foreign) - 3} more' if len(foreign) > 3 else ''
+            raise Fatal(EXIT_ENV, f'{self.what}: the git repository in the plan folder {self.shown} tracks files '
+                                  f'that are not the plan\'s ({", ".join(path_text(p) for p in foreign[:3])}{more}), '
+                                  f'so it is no plan history of its own (a project repository whose top folder is '
+                                  f'the plan folder?); [history] vcs = "nested-git" needs a repository of the plan\'s '
+                                  f'own; nothing was written')
 
     def head(self):
         """The full sha of the last snapshot (HEAD), or None when the plan history has no commit yet."""
@@ -4725,10 +5067,13 @@ class PlanRepo(Git):
         return sha if not p.returncode and SHA_FULL.fullmatch(sha) else None
 
     def listed(self):
-        """The paths git sees in the plan folder: tracked ones (also when deleted from the work tree) and untracked
-        ones that no ignore file excludes, relative to the plan folder (surrogateescape keeps any bytes)."""
-        raw = self.run(['ls-files', '-z', '--cached', '--others', '--exclude-standard']).stdout
-        return list(dict.fromkeys(x.decode('utf-8', 'surrogateescape') for x in raw.split(b'\0') if x))
+        """([path], {tracked path}): the paths git sees in the plan folder, tracked ones (also when deleted from the
+        work tree) and untracked ones that no ignore file excludes, relative to the plan folder (surrogateescape
+        keeps any bytes), in one `git ls-files -t` (its tag '?' marks an untracked path)."""
+        raw = self.run(['ls-files', '-z', '-t', '--cached', '--others', '--exclude-standard']).stdout
+        entries = [x.decode('utf-8', 'surrogateescape') for x in raw.split(b'\0') if len(x) > 2]
+        self.paths = (list(dict.fromkeys(x[2:] for x in entries)), {x[2:] for x in entries if x[0] != '?'})
+        return self.paths
 
     def snapshots(self):
         """[(sha, time, label)] of the snapshots on HEAD's first-parent line, oldest first (time: the commit time
@@ -4792,9 +5137,10 @@ def cmd_snapshot(plan, args):
     when = now()                       # before any write: a bad clock stops snapshot here
     repo = PlanRepo(plan, f'snapshot {label}')
     if args.init_repo:
+        repo_is_plan_folder(plan)      # before git init writes anything
         repo.init()
     repo.check()
-    paths = history_paths(plan, repo.listed())
+    paths = history_paths(plan, repo.paths[0])
     if paths:
         repo.run(['update-index', '--add', '--remove', '-z', '--stdin'],
                  b''.join(p.encode('utf-8', 'surrogateescape') + b'\0' for p in paths))
@@ -4857,6 +5203,30 @@ def snapshot_text(s):
     return f'{s[0][:12]} {s[1].isoformat() if s[1] else "?"} {s[2]}'
 
 
+@contextlib.contextmanager
+def index_copy(repo):
+    """For the git calls of a read command that compare with the files now: {'GIT_INDEX_FILE': a copy of the plan
+    repository's index in a temporary folder outside the plan} (repo None: None, no copy). A porcelain `git diff`
+    against the work tree refreshes stale stat data and writes the index back, also without optional locks; with
+    the copy, the plan's .git stays as it was. The copy goes afterwards."""
+    if repo is None:
+        yield None
+        return
+    fd, tmp = tempfile.mkstemp(prefix='plan-index-', suffix='.tmp')
+    os.close(fd)
+    try:
+        src = os.path.join(repo.dot_git, 'index')
+        if os.path.isfile(src):
+            shutil.copyfile(src, tmp)
+        else:
+            os.unlink(tmp)             # no index yet: git reads none
+        yield {'GIT_INDEX_FILE': tmp}
+    finally:
+        for p in (tmp, tmp + '.lock'):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(p)
+
+
 def cmd_diff(plan, args):
     """What changed in the plan history (vcs = "nested-git"): diff [A] [B] as git diff (no revision: the last
     snapshot against the files now; A: A against the files now; A B: A against B; the files now as git sees the
@@ -4906,10 +5276,12 @@ def cmd_diff(plan, args):
     changes, full = [], None
     if frm is not None and (to is None or to[0] != frm[0]):
         pair = [frm[0]] + ([to[0]] if to else [])
-        changes = diff_names(repo.run(['diff', '-z', '--name-status', '--no-renames', '--no-ext-diff', *pair,
-                                       '--']).stdout)
-        if args.full:
-            full = git_text(repo.run(['diff', '--no-ext-diff', '--no-textconv', '--no-color', *pair, '--']).stdout)
+        with index_copy(repo if to is None else None) as env:
+            changes = [(k, path_text(p)) for k, p in diff_names(repo.run(
+                ['diff', '-z', '--name-status', '--no-renames', '--no-ext-diff', *pair, '--'], env=env).stdout)]
+            if args.full:
+                full = git_text(repo.run(['diff', '--no-ext-diff', '--no-textconv', '--no-color', *pair, '--'],
+                                         env=env).stdout)
     steps = {}
     for kind, path in changes:
         m = STEP_FILE.fullmatch(path)
@@ -5031,8 +5403,8 @@ def parser():
                                                 '--mermaid prints) instead of printing the graph')
     p = sub.add_parser('log', parents=read)
     which = p.add_mutually_exclusive_group()
-    which.add_argument('--run', type=int, metavar='N', help='the commits of run N: from the earliest commit of its '
-                                                            'steps to the latest (README)')
+    which.add_argument('--run', type=int, metavar='N', help='the commits of run N: after the run before it, up to its '
+                                                            'last step commit (README: the commits of a run)')
     which.add_argument('--range', metavar='A..B', help='the commits B reaches and A does not, as git log A..B')
     p = sub.add_parser('verify', parents=read)
     p.add_argument('step', nargs='?', help='a step: its recorded commit (or --sha)')

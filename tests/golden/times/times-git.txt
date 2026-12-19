@@ -6,10 +6,10 @@ run 1  The first lantern
   REV-1        review        50 min         1-1 h  ratio 0.83  git (includes waiting)
   span 120 min, 2026-03-02 09:00 → 11:00 (includes waiting)
 run 2  The second lantern
-  T-3          build       1320 min         2-3 h  ratio 8.8   git (includes waiting)
+  T-3          build       1320 min         2-3 h  ratio 8.8   git (includes the wait before the run; not in the reference or the span)
   T-4          build         20 min   0.25-0.75 h  ratio 0.67  git (includes waiting)
   T-5          docs           - min       0.5-1 h  ratio -     no time: it records no commit
   REV-2        review        70 min         1-2 h  ratio 0.78  git (includes waiting)
-  span 1410 min, 2026-03-02 11:00 → 2026-03-03 10:30 (includes waiting)
-gap run 1 → run 2: 0 min
-8 done steps: 6 with a time (0 by events, 6 by git), 2 without
+  span 90 min, 2026-03-03 09:00 → 10:30 (includes waiting)
+gap run 1 → run 2: unknown (by git the run starts at a commit, not at a start event)
+8 done steps: 6 with a time (0 by events, 6 by git), 2 without; 6 with a ratio, 1 without an estimate

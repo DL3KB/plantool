@@ -797,7 +797,7 @@ class EveryWriteLeavesThePlanParseable(HistoryCase):
         rng = random.Random(SEED + 1)
         shas = [self.a, self.history.two, self.b, 'none']
         notes = ['', 'He said "go"\x7f', "it's \\ done\nreally", '„ok“ # = [x]']
-        for n in range(12):
+        for n in range(8):             # 12 plans until the run 2 review: the suite's time (each done runs git)
             plan = self.linked('two-step', self.history)
             (plan / 'steps' / 'T-2.md').unlink()
             ids = [f'T-{k}' for k in range(2, 2 + rng.randint(1, 4))]

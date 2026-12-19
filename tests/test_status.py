@@ -145,6 +145,40 @@ class Status(StatusCase):
         self.assertEqual([(q['id'], q['since'], q['age']) for q in queue], [('Q2', '2026-02-20', 13),
                                                                            ('Q1', None, None)])
         self.assertIn('\n  Q1  no date  blocks T-7, T-9, T-11\n', self.run_s(plan, 'decisions', '--open').out)
+        self.edit(plan, 'decisions.toml', ('date = 2026-02-20', 'date = 2026-03-07'))
+        text = self.run_s(plan, 'decisions', '--open').out
+        self.assertIn('\n  Q2  since 2026-03-07 (dated 2 days ahead)  blocks T-12\n', text,
+                      'the run 2 review\'s NUM-8: a date after today is no negative age')
+
+    def test_a_next_run_that_cannot_go_on_shows_the_run_after_it(self):
+        """The run 2 review's NUM-11: run 3 stays the next run while a step of it is open, but when none of its
+        steps is ready or in progress (T-6 named by the open Q1, T-8 waiting on it), status also describes run 4, the
+        first run after it with an open step; with a ready step it does not."""
+        plan = self.fixture('status')
+        self.assertIsNone(self.data(plan, 'status')['then'])
+        self.edit(plan, 'steps/T-6.md', ('decisions = []', 'decisions = ["Q1"]'))
+        self.edit(plan, 'steps/T-8.md', ('status = "in_progress"', 'status = "waits"\nwait = { on = "Q1", note = '
+                                                                      '"the metal" }'))
+        data = self.data(plan, 'status')
+        self.assertEqual((data['next']['id'], data['next']['ready'], data['next']['in_progress']), (3, [], []))
+        self.assertEqual((data['then']['id'], data['then']['stage']), (4, 'S2'))
+        text = self.run_s(plan, 'status').out
+        self.assertIn('\nthen run 4 (S2): ', text)
+        self.assertLess(text.index('\nnext run 3 (S1): '), text.index('\nthen run 4 (S2): '))
+        self.assertIsNone(self.data(plan, 'status', '--run', '3')['then'], '--run N describes that run only')
+
+    def test_run_json_hours_are_null_without_an_estimate(self):
+        """The run 2 review's NUM-13: run --json gives no hours [0.0, 0.0] for a run none of whose steps has an
+        estimate (status says no estimate too); the text keeps the baseline's line."""
+        plan = self.fixture('status')
+        self.assertIsNotNone(self.data(plan, 'run', '2')['hours'])
+        for sid in ('T-3', 'T-4', 'REV-2'):
+            step = plan / 'steps' / f'{sid}.md'
+            step.write_text('\n'.join(x for x in step.read_text(encoding='utf-8').split('\n')
+                                      if not x.startswith('hours = ')), encoding='utf-8')
+        self.assertIsNone(self.data(plan, 'run', '2')['hours'])
+        self.assertIsNone(self.data(plan, 'status')['runs'][1]['hours'])
+        self.assertIn('  hours 0-0\n', self.run_s(plan, 'run', '2').out)
 
     def test_the_register(self):
         data = self.data(self.fixture('status'), 'decisions')

@@ -19,6 +19,7 @@
         "minutes": null,
         "source": null,
         "includes_waiting": false,
+        "between_runs": false,
         "ratio": null,
         "note": "its commit <c0> has no commit before it"
       },
@@ -33,6 +34,7 @@
         "minutes": 30,
         "source": "git",
         "includes_waiting": true,
+        "between_runs": false,
         "ratio": 0.33,
         "note": ""
       },
@@ -47,6 +49,7 @@
         "minutes": 40,
         "source": "git",
         "includes_waiting": true,
+        "between_runs": false,
         "ratio": 0.67,
         "note": ""
       },
@@ -61,6 +64,7 @@
         "minutes": 50,
         "source": "git",
         "includes_waiting": true,
+        "between_runs": false,
         "ratio": 0.83,
         "note": ""
       },
@@ -75,6 +79,7 @@
         "minutes": 46,
         "source": "events",
         "includes_waiting": false,
+        "between_runs": false,
         "ratio": 0.31,
         "note": ""
       },
@@ -89,6 +94,7 @@
         "minutes": 20,
         "source": "git",
         "includes_waiting": true,
+        "between_runs": false,
         "ratio": 0.67,
         "note": ""
       },
@@ -103,6 +109,7 @@
         "minutes": 30,
         "source": "events",
         "includes_waiting": false,
+        "between_runs": false,
         "ratio": 0.67,
         "note": ""
       },
@@ -117,6 +124,7 @@
         "minutes": 70,
         "source": "git",
         "includes_waiting": true,
+        "between_runs": false,
         "ratio": 0.78,
         "note": ""
       }
