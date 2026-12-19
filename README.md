@@ -272,6 +272,7 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `[git] companions` | list, `[]` | files that go with a covered file or folder, such as `["{path}.meta", "{dir}.meta"]` for Unity's `.meta` files (below); a template holds `{path}` or `{dir}` once, with plain text around it (else exit 2) |
 | `[git] trailer` | string, `"Plan-Step"` | the commit trailer that names a step (`Plan-Step: T-3`; letters, digits and `-`, else exit 2) |
 | `[git] protected` | list of `may_change`-style globs, `[]` | paths the scope check always reports (`V-SCOPE`), even when a `may_change` entry covers them, such as `["ProjectSettings/**", "Packages/**"]` |
+| `[git] run_commits` | `"branch"` | where the commits of a run (`log --run N`, `verify --run N`) begin and end (below: the commits of a run): `branch`, every commit after the plan's first belongs to a run, the newest run's up to the branch's tip; `steps`, each run from its first step commit to its last, for a branch that several plans or other work share. Any other value is a configuration error (exit 2) |
 | `[history] vcs` | `"none"` | the plan history (below): `nested-git`, a git repository of the plan's own in the plan folder, or `none`, folder copies in `.history/`; any other value (`project-git` is not built) is a configuration error (exit 2) |
 | `[history] track` | list of `may_change`-style globs, `[]` | with `nested-git`: more plan files a snapshot commits besides the ones the tool reads, such as `["*.md", "notes.json", "checklists/**"]` (relative to the plan folder) |
 | `[tool] version`, `sha256` | strings, `""` | the `plan.py` this plan is checked with: its version and the sha256 of the file (64 hex digits); `init` writes both, `doctor` compares the running `plan.py` with them (above: versions and releases) |
@@ -478,17 +479,29 @@ repository gets commits: `snapshot`, below: the plan history). One layer (`Git` 
   `plan only`, counts `plan_only`), and git times look past it for the commit before a step's commit. A commit that carries a step's trailer is that step's commit, whatever it
   changes, so plan-only commits should carry none. A plan folder outside the work tree, or one that is the
   repository's top folder, changes nothing.
-- **The commits of a run** (`log --run N`, `verify --run N`): every commit on the integration branch belongs to exactly
-  one run, once the plan has a commit. A commit whose trailer names steps of `[[run]]` tables, or that such steps
-  record, is a step commit of the latest of those runs (plan order), so a review's fix commit that also names a step
-  of an earlier run belongs to the review's run. Run N's commits are the ones its step commits reach and neither the
-  step commits of the runs before it nor the parents of the plan's earliest step commit reach; the newest run with
-  step commits also takes every commit up to the branch's tip. In a linear history that is `<the last step commit of
-  the run before>..<the last step commit of run N>` (the newest run: `..<tip>`; the first: from the parent of its
-  first step commit): a commit between two runs that names no step belongs to the later run (its gate sees it), one
-  after the newest run's last step commit to that run. A run whose steps name no commit on the branch has no commits.
-  Runs are taken to follow plan order on the branch. Plain `log` takes every step of the plan and ends at the
-  branch's tip.
+- **The commits of a run** (`log --run N`, `verify --run N`), as `[git] run_commits` sets them. A commit whose trailer
+  names steps of `[[run]]` tables, or that such steps record, is a step commit of the latest of those runs (plan
+  order), so a review's fix commit that also names a step of an earlier run belongs to the review's run.
+  - `"branch"` (the default): every commit on the integration branch belongs to exactly one run, once the plan has a
+    commit. Run N's commits are the ones its step commits reach and neither the step commits of the runs before it
+    nor the parents of the plan's earliest step commit reach; the newest run with step commits also takes every
+    commit up to the branch's tip. In a linear history that is `<the last step commit of the run before>..<the last
+    step commit of run N>` (the newest run: `..<tip>`; the first: from the parent of its first step commit): a commit
+    between two runs that names no step belongs to the later run (its gate sees it), one after the newest run's last
+    step commit to that run.
+  - `"steps"`: each run is its own span. Run N's commits are the ones its step commits reach and neither the step
+    commits of the runs before it nor the parents of run N's own earliest step commit reach, and no run reaches past
+    its last step commit; in a linear history `<the first step commit of run N>^..<the last step commit of run N>`. A
+    commit before a run's first or after its last step commit belongs to no run, so no gate sees it; one that names no
+    step between two step commits of the same run is still that run's (a `V-ORPHAN` there). Choose it for a branch
+    that several plans or other work share: the commits of the others between the runs (which no rule by path can
+    tell apart when their paths lie inside the steps' `may_change`) are then no `V-ORPHAN` of the next run. Check
+    the gaps with `verify --range A..B` when they matter.
+
+  Under both, a run whose steps name no commit on the branch has no commits, and runs are taken to follow plan order
+  on the branch. `run_commits` changes only `--run N`: plain `log` (every step of the plan, up to the branch's tip),
+  `log --range` and `verify --range A..B` stay as they are, and so does `check --git` (its `V-ORPHAN` is about steps,
+  not commits).
 - **The leftover check** (for `V-LEFTOVER`): `git status --porcelain -z --untracked-files=all` under
   `GIT_OPTIONAL_LOCKS=0`: the uncommitted changes and untracked files, while `.git/index` stays byte for byte as it
   was, its time stamp too, even when its stat data is stale. It runs the repository's clean and process filters as
@@ -890,7 +903,9 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   the events file and the fixed-time hook; `verify` per step, run and range in text and JSON with goldens, a rename
   into scope, companions, a step without `may_change`, leftovers, `--record`, three concurrent calls that leave the
   plan as it was; `check --git`; every commit in exactly one run, merges that name a step or none, an "evil" merge,
-  protected paths of commits that name no step, done steps that no commit names, `done` at a merge; paths with line
+  protected paths of commits that name no step, done steps that no commit names, `done` at a merge; `[git]
+  run_commits` on a branch that another plan's commits share, as `branch` and as `steps`: each run's span, a review's
+  fix commit, a side line forked before an earlier run, a run without commits, an unknown value; paths with line
   breaks or bytes that are not UTF-8; a filter `git status` cannot run), on one replayed invented history per
   class, and `test_times.py` (`start`: in
   progress and its event, a no-op the second time, refused for a blocker, a waiting dependency, a done or dropped

@@ -672,6 +672,214 @@ class RunsAndMerges(PlanTestCase):
         return dst / 'plan'
 
 
+def invented_log(commits):
+    """A log in the '@@commit' format (tests/replay.py) of [(key, parent keys, subject, trailer ids, changes)]: the
+    commit <key> has the sha <key> * 40 and is dated an hour after the one before, from 08:00."""
+    out = ['# An invented log in the format of tests/local/real-commits.txt.']
+    for i, (key, parents, subject, ids, changes) in enumerate(commits):
+        date = f'2026-05-01T{8 + i:02d}:00:00+02:00'
+        out += [f'@@commit {key * 40}', ' '.join(['@@parents', *(p * 40 for p in parents)]), f'@@author-date {date}',
+                f'@@commit-date {date}', f'@@subject {subject}', '@@body', *(f'Plan-Step: {s}' for s in ids),
+                '@@end-body'] + (['', *changes] if changes else [])
+    return '\n'.join(out) + '\n'
+
+
+# A branch that the plan shares with another plan (README: the commits of a run, [git] run_commits). The other plan's
+# commits name no step: c1 before the plan's first step commit, c4 between run 1 and run 2, c6 between two step commits
+# of run 2, c8 after run 2's last step commit. c7 is the fix commit of run 2's review T-4 that also names run 1's T-1.
+# Run 3 (T-5, open) has no commit.
+SHARED_LOG = invented_log([
+    ('0', '', 'The base', (), ['A\tsrc/base.txt']),
+    ('1', '0', 'Another plan: before the first step', (), ['A\tother/one.txt']),
+    ('2', '1', 'Run 1: the frame', ('T-1',), ['A\tsrc/a1.txt']),
+    ('3', '2', 'Run 1: the glass', ('T-2',), ['A\tsrc/a2.txt']),
+    ('4', '3', 'Another plan: between the runs', (), ['A\tother/two.txt']),
+    ('5', '4', 'Run 2: the handle', ('T-3',), ['A\tsrc/a3.txt']),
+    ('6', '5', 'Another plan: inside run 2', (), ['A\tother/three.txt']),
+    ('7', '6', 'Run 2 review: the frame fixed', ('T-4', 'T-1'), ['M\tsrc/a1.txt']),
+    ('8', '7', 'Another plan: after run 2', (), ['A\tother/four.txt'])])
+SHARED_STEPS = {    # id: (run, kind, recorded commit (done) or '' (open), may_change)
+    'T-1': (1, 'build', '2222222', ['src/**']), 'T-2': (1, 'build', '3333333', ['src/**']),
+    'T-3': (2, 'build', '5555555', ['src/**']), 'T-4': (2, 'review', '7777777', ['src/**']),
+    'T-5': (3, 'build', '', ['src/**'])}
+# Run 2's first step commit (c3, T-3) sits on a side line that forks from the base before run 1 and is merged after it
+# (c4, no step); c1 (before run 1) and c6 (after run 2) are the other plan's.
+SIDE_LOG = invented_log([
+    ('0', '', 'The base', (), ['A\tsrc/base.txt']),
+    ('1', '0', 'Another plan: before the first step', (), ['A\tother/one.txt']),
+    ('2', '1', 'Run 1: the frame', ('T-1',), ['A\tsrc/a1.txt']),
+    ('3', '0', 'Run 2: the side part, forked before run 1', ('T-3',), ['A\tside/s1.txt']),
+    ('4', '23', 'Merge the side part', (), []),
+    ('5', '4', 'Run 2 review: the handle', ('T-4',), ['A\tsrc/a4.txt']),
+    ('6', '5', 'Another plan: after run 2', (), ['A\tother/four.txt'])])
+SIDE_STEPS = {'T-1': (1, 'build', '2222222', ['src/**']), 'T-3': (2, 'build', '3333333', ['side/**']),
+              'T-4': (2, 'review', '5555555', ['src/**']), 'T-5': (3, 'build', '', ['src/**'])}
+
+
+def runs_plan(folder, repo, steps, run_commits=None):
+    """A plan folder for steps ({id: (run, kind, recorded commit, may_change)}: done when it records a commit, else
+    open) on the branch main of repo; run_commits: the value of [git] run_commits, None for no such line."""
+    runs = {}
+    for sid, (run, *_) in steps.items():
+        runs.setdefault(run, []).append(sid)
+    files = {'plan.toml': '[ids]\nstep = [\'T-\\d+\']\n\n[steps]\nkinds = ["build", "review"]\n\n[project]\n'
+                          f'repo = {json.dumps(str(repo))}\nbranch = "main"\n' +
+                          ('' if run_commits is None else f'\n[git]\nrun_commits = {json.dumps(run_commits)}\n'),
+             'decisions.toml': '', 'stages/order.toml': 'order = ["S1"]\n',
+             'stages/S1.toml': '[[stage]]\nid = "S1"\ntitle = "Lamps"\n' + ''.join(
+                 f'\n[[run]]\nid = {n}\nstage = "S1"\ntitle = "Run {n}"\nsteps = {json.dumps(ids)}\n'
+                 for n, ids in runs.items())}
+    for sid, (run, kind, commit, scope) in steps.items():
+        files[f'steps/{sid}.md'] = (
+            f'+++\nid = "{sid}"\ntitle = "{sid}"\nstage = "S1"\nrun = {run}\nkind = "{kind}"\n'
+            f'status = "{"done" if commit else "open"}"\ncommit = "{commit}"\nhours = [0.5, 1.0]\ndepends_on = []\n'
+            f'needs = []\ndecisions = []\nmay_change = {json.dumps(scope)}\ntests = []\nstop_rules = []\n+++\n{sid}.\n')
+    for rel, text in files.items():
+        (Path(folder) / rel).parent.mkdir(parents=True, exist_ok=True)
+        (Path(folder) / rel).write_text(text, encoding='utf-8')
+    return Path(folder)
+
+
+@requires_git
+class SharedBranch(PlanTestCase):
+    """[git] run_commits (1.0.1) on a branch that the plan shares with another plan's commits: "branch", the default,
+    gives 1.0.0's commits of a run (every commit after the plan's first belongs to one run, the newest run's up to the
+    tip); "steps" gives each run its own span, from its first step commit to its last, and the commits outside every
+    span to no run."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix='plantest-shared-'))
+        cls.c, cls.side, cls.plans = {}, {}, {}
+        for log, repo, keys in ((SHARED_LOG, 'repo', cls.c), (SIDE_LOG, 'side-repo', cls.side)):
+            records = replay.parse_log(log)
+            shas = replay.replay(records, cls.tmp / repo, checkout=True)
+            keys.update({r.sha[0]: shas[r.sha] for r in records})
+        for name, value in (('default', None), ('branch', 'branch'), ('steps', 'steps'), ('side', 'steps')):
+            side = name == 'side'
+            plan = runs_plan(cls.tmp / name, cls.tmp / ('side-repo' if side else 'repo'),
+                             SIDE_STEPS if side else SHARED_STEPS, value)
+            replay.remap_recorded(plan, {k * 40: v for k, v in (cls.side if side else cls.c).items()})
+            cls.plans[name] = plan
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def doc(self, name, *args, code=0):
+        """The JSON envelope of a command on the plan name, with no warning of its own (no W-CONFIG-KEY)."""
+        res = self.plan(self.plans[name], '--json', *args, env={'PLAN_TEST_NOW': NOW})
+        self.assertEqual(res.code, code, res.text)
+        doc = envelope(res, args[0])
+        self.assertEqual(doc['warnings'], [], res.out)
+        return doc
+
+    def keys(self, name, commits):
+        """The commits of a JSON result as the keys of the plan's log (side: SIDE_LOG's, else SHARED_LOG's)."""
+        back = {v: k for k, v in (self.side if name == 'side' else self.c).items()}
+        return ''.join(back[c['sha']] for c in commits)
+
+    def run_keys(self, name, *runs):
+        """[the commits of log --run n as keys for each n of runs] on the plan name."""
+        return [self.keys(name, self.doc(name, 'log', '--run', str(n))['data']['commits']) for n in runs]
+
+    def test_branch_is_the_default_and_gives_1_0_0s_commits(self):
+        """The other plan's commits after run 1 belong to run 2, the newest run with step commits, the last one (c8)
+        too, and each of them is a V-ORPHAN of run 2; c1, before the plan's first step commit, belongs to no run.
+        "branch" says the same as no run_commits line, in JSON and in text."""
+        docs = {name: [self.doc(name, 'log', '--run', str(n)) for n in (1, 2, 3)] +
+                [self.doc(name, 'verify', '--run', '2', code=1)] for name in ('default', 'branch')}
+        self.assertEqual(docs['branch'], docs['default'])
+        *runs, two = docs['branch']
+        self.assertEqual([self.keys('branch', r['data']['commits']) for r in runs], ['23', '45678', ''])
+        self.assertEqual(sorted((f['where'], f['code']) for f in two['errors']),
+                         sorted((f'commit {self.c[k][:7]}', 'V-ORPHAN') for k in '468'))
+        self.assertEqual(two['data']['counts'], {'commits': 5, 'scope_checked': 2, 'scope_not_recorded': 0,
+                                                 'no_step': 3, 'plan_only': 0})
+        self.assertEqual(*(self.plan(self.plans[name], 'verify', '--run', '2') for name in ('default', 'branch')))
+
+    def test_steps_gives_each_run_its_own_span(self):
+        """Run 1 is c2 and c3, run 2 c5 to c7 (only c6, inside its span, names no step: V-ORPHAN), run 3 none; c1, c4
+        and c8 belong to no run. Text and JSON agree on the commits and the counts."""
+        self.assertEqual(self.run_keys('steps', 1, 3), ['23', ''])
+        one = self.doc('steps', 'verify', '--run', '1')
+        self.assertEqual((one['errors'], one['data']['counts']), ([], {
+            'commits': 2, 'scope_checked': 2, 'scope_not_recorded': 0, 'no_step': 0, 'plan_only': 0}))
+        two = self.doc('steps', 'verify', '--run', '2', code=1)
+        s = {k: v[:7] for k, v in self.c.items()}
+        self.assertEqual([(f['where'], f['code'], f['msg']) for f in two['errors']],
+                         [(f'commit {s["6"]}', 'V-ORPHAN', 'names no step: no trailer, and no step records it')])
+        self.assertEqual(two['data']['counts'], {'commits': 3, 'scope_checked': 2, 'scope_not_recorded': 0,
+                                                 'no_step': 1, 'plan_only': 0})
+        self.assertEqual(self.keys('steps', two['data']['commits']), '567')
+        self.assertEqual(self.doc('steps', 'log', '--run', '2')['data']['commits'],
+                         [{k: v for k, v in c.items() if k != 'scope'} for c in two['data']['commits']])
+        rows = [f'{s["5"]}  2026-05-01 13:00  T-3  Run 2: the handle',
+                f'{s["6"]}  2026-05-01 14:00  no step  Another plan: inside run 2',
+                f'{s["7"]}  2026-05-01 15:00  T-4, T-1  Run 2 review: the frame fixed']
+        text = self.plan(self.plans['steps'], 'verify', '--run', '2')
+        self.assertEqual((text.code, text.err), (1, ''), text.text)
+        self.assertEqual(text.out.splitlines(), rows[:2] + [
+            f'ERROR: commit {s["6"]}: V-ORPHAN names no step: no trailer, and no step records it', rows[2],
+            'verify --run 2: 3 commits: 2 scope checked, 0 scope not recorded, 1 naming no step; 1 error, 0 warnings'])
+        log = self.plan(self.plans['steps'], 'log', '--run', '2')
+        self.assertEqual((log.code, log.err), (0, ''), log.text)
+        self.assertEqual(log.out.splitlines(), rows + ['3 commits: 2 with a trailer, 0 by a recorded commit, 1 naming '
+                                                       'no step'])
+
+    def test_steps_leaves_plain_log_ranges_and_check_git_as_they_are(self):
+        """Plain log still runs from the plan's first step commit to the tip, a range is what git log gives, and
+        check --git (its V-ORPHAN is about steps, not commits) says what it says with "branch"."""
+        self.assertEqual(self.keys('steps', self.doc('steps', 'log')['data']['commits']), '2345678')
+        rng = f'{self.c["0"]}..main'
+        docs = [self.doc(name, 'verify', '--range', rng, code=1) for name in ('steps', 'branch')]
+        self.assertEqual(docs[0], docs[1])
+        self.assertEqual(sorted(f['where'] for f in docs[0]['errors']),
+                         sorted(f'commit {self.c[k][:7]}' for k in '1468'))
+        self.assertEqual(*(self.plan(self.plans[name], 'check', '--git') for name in ('steps', 'branch')))
+
+    def test_a_fix_that_also_names_a_step_of_run_1_is_run_2s(self):
+        """c7 names run 2's review T-4 and run 1's T-1: a step commit of run 2, the latest of them (as in 1.0.0), so
+        run 1 still ends at c3, and run 2, from its first step commit c5, ends at c7."""
+        one, two = (self.doc('steps', 'log', '--run', n)['data']['commits'] for n in ('1', '2'))
+        self.assertEqual(self.keys('steps', one), '23')
+        self.assertEqual([(c['sha'], [x['id'] for x in c['steps']]) for c in two],
+                         [(self.c['5'], ['T-3']), (self.c['6'], []), (self.c['7'], ['T-4', 'T-1'])])
+
+    def test_a_side_line_forked_before_run_1_does_not_pull_run_1_in(self):
+        """Run 2's first step commit (c3) forks from the base: run 2 is c3, the merge and c5, without run 1's c2, the
+        other plan's c1 (which run 1's step commits reach) and c6 (after its last step commit)."""
+        self.assertEqual(self.run_keys('side', 1), ['2'])
+        two = self.doc('side', 'verify', '--run', '2')
+        self.assertEqual(two['errors'], [])
+        self.assertEqual(self.keys('side', two['data']['commits']), '345')
+        self.assertEqual(two['data']['counts'], {'commits': 3, 'scope_checked': 2, 'scope_not_recorded': 0,
+                                                 'no_step': 0, 'plan_only': 0})
+        self.assertEqual([c['scope'] for c in two['data']['commits']], ['checked', 'merge', 'checked'])
+
+    def test_a_run_without_step_commits_has_none_and_the_tip_is_in_no_run(self):
+        """Run 3 has no step commit: no commits, also as the run after the newest run with step commits, whose span
+        still ends at its last step commit (c8 is in no run)."""
+        three = self.doc('steps', 'verify', '--run', '3')
+        self.assertEqual((three['errors'], three['data']['commits'], three['data']['counts']['commits']), ([], [], 0))
+        self.assertEqual(self.run_keys('steps', 2, 3), ['567', ''])
+
+    def test_an_unknown_value_exits_2_with_one_line_naming_both(self):
+        plan = self.tempdir() / 'plan'
+        shutil.copytree(self.plans['steps'], plan)
+        toml = plan / 'plan.toml'
+        text = toml.read_text(encoding='utf-8')
+        for value in ('"tip"', '"Steps"', '""', '1'):
+            toml.write_text(text.replace('run_commits = "steps"', f'run_commits = {value}'), encoding='utf-8')
+            for args in (('check',), ('log', '--run', '2'), ('verify', '--run', '2')):
+                with self.subTest(value=value, args=args):
+                    res = self.plan(plan, *args)
+                    self.assertEqual((res.code, res.out, len(res.err.splitlines())), (2, '', 1), res.text)
+                    self.assertIn('[git] run_commits', res.err)
+                    if value != '1':
+                        self.assertIn('must be "branch" (', res.err)
+                        self.assertIn(' or "steps" (', res.err)
+
 
 @requires_git
 class OddRepositories(PlanTestCase):

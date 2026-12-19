@@ -5,6 +5,13 @@ project can tell which copy it holds: `python3 -I plan.py doctor` compares the r
 sha256 its `plan.toml` pins (README.md: "Versions and releases"). A version marked "(unreleased)" is still being
 built; its release sets the date and the final sha256.
 
+## 1.0.1 (unreleased)
+
+- `[git] run_commits = "steps"`: each run's commits (`log --run N`, `verify --run N`) span its first step commit to
+  its last, for a branch that several plans share; the default `"branch"` keeps 1.0.0's commits of a run.
+
+plan.py sha256: 36d96c57248b76816f4e44ddc631127ffbb1648dd3534eb6d56c287261a4ddc7
+
 ## 1.0.0 (2026-12-19)
 
 The first version as a tool of its own, built from a baseline that checked one project's plan from inside it:

@@ -90,7 +90,7 @@ import traceback  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 from typing import NamedTuple  # noqa: E402
 
-VERSION = '1.0.0'                  # this plan.py's version: --version, init's [tool] pin, doctor; CHANGELOG.md
+VERSION = '1.0.1'                  # this plan.py's version: --version, init's [tool] pin, doctor; CHANGELOG.md
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PLAN = os.path.normpath(os.path.join(HERE, '..', 'plan'))
 
@@ -380,6 +380,7 @@ DONE_STATUS = ('done', 'in_progress', 'dropped')                      # entries 
 DECISION_MEANINGS = ('in_force', 'open', 'replaced', 'not_ours')      # what a decision status means to the tool
 HISTORY_VCS = ('nested-git', 'none')      # PF3 picked nested-git; project-git is not built
 TRAILER_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*')                  # [git] trailer: a git trailer key
+RUN_COMMITS = ('branch', 'steps')  # [git] run_commits: the commits of a run (README; run_commits below)
 CONFIG_KEYS = {                    # [table] key: (type, default)
     'tool': {'version': ('str', ''), 'sha256': ('str', '')},
     'project': {'name': ('str', ''), 'repo': ('str', ''), 'branch': ('str', '')},
@@ -393,7 +394,8 @@ CONFIG_KEYS = {                    # [table] key: (type, default)
                                             'info': 'not_ours'}),
                   'deciders': ('list[str]', ['developer', 'orchestrator']), 'decided_by': ('table[str]', {})},
     'files': {'scan': ('list[str]', []), 'done': ('str', 'done.toml')},
-    'git': {'trailer': ('str', 'Plan-Step'), 'companions': ('list[str]', []), 'protected': ('list[str]', [])},
+    'git': {'trailer': ('str', 'Plan-Step'), 'companions': ('list[str]', []), 'protected': ('list[str]', []),
+            'run_commits': ('str', 'branch')},
     'history': {'vcs': ('str', 'none'), 'track': ('list[str]', [])},
     'brief': {'preamble': ('str', ''), 'empty': ('table[str]', {}), 'also_read': ('list[str]', [RULES_FILE]),
               'max_tokens': ('int', 0)},
@@ -549,6 +551,10 @@ class Config:
         if not TRAILER_KEY.fullmatch(self.git['trailer']):
             self._fail(f'[git] trailer {self.git["trailer"]!r} must be a trailer key: letters, digits and -, such as '
                        f'"Plan-Step"')
+        if self.git['run_commits'] not in RUN_COMMITS:
+            self._fail(f'[git] run_commits = {self.git["run_commits"]!r} must be "branch" (a run\'s commits reach back '
+                       f'to the run before it, the newest run\'s up to the branch\'s tip) or "steps" (from a run\'s '
+                       f'first step commit to its last)')
         branch = self.project['branch']
         if branch and (branch.startswith('-') or re.search(r'[\s\x00-\x1f\x7f]', branch)):
             self._fail(f'[project] branch {branch!r} is no branch name (no spaces, no leading -)')
@@ -2726,12 +2732,15 @@ def commit_runs(plan, scan):
 def run_commits(plan, git, n, walk=None):
     """The commits of run n (README: the commits of a run), parents before children, and its step commits: each
     commit on the integration branch that names steps of runs is a step commit of the latest of those runs
-    (commit_runs); run n's commits are the ones its step commits reach and neither the step commits of the runs
-    before it (plan order) nor the parents of the plan's earliest step commit reach; the newest run with step commits
-    also takes every commit up to the branch's tip. So every commit after the plan's first one belongs to exactly one
-    run, and in a linear history run n is <the last step commit of the run before>..<its last step commit> (the
-    newest: ..<tip>). Fatal (exit 2) for a run the plan does not have. walk: (tip, scan) when the caller has walked
-    the branch already."""
+    (commit_runs). [git] run_commits = "branch" (the default): run n's commits are the ones its step commits reach
+    and neither the step commits of the runs before it (plan order) nor the parents of the plan's earliest step
+    commit reach; the newest run with step commits also takes every commit up to the branch's tip. So every commit
+    after the plan's first one belongs to exactly one run, and in a linear history run n is <the last step commit of
+    the run before>..<its last step commit> (the newest: ..<tip>). "steps" (a branch that several plans share): the
+    parents of run n's own earliest step commit instead of the plan's, and no run reaches past its last step commit,
+    so in a linear history run n is <its first step commit>^..<its last step commit>, and a commit outside every run's
+    span belongs to no run. Fatal (exit 2) for a run the plan does not have. walk: (tip, scan) when the caller has
+    walked the branch already."""
     run_or_fail(plan, n, f'run {n}')
     tip, scan = walk or (None, None)
     if walk is None:
@@ -2743,10 +2752,14 @@ def run_commits(plan, git, n, walk=None):
         return [], []
     order = [r['id'] for r in plan.runs_in_order()]
     before = set(order[:order.index(n)])
-    first = next(i for i, (sha, _, _) in enumerate(scan) if sha in runs)
-    newest = max(set(runs.values()), key=order.index)
-    exclude = [sha for sha, _, _ in scan if runs.get(sha) in before] + list(scan[first][1])
-    return git.log(mine + ([tip] if n == newest else []), exclude), mine
+    if plan.cfg.git['run_commits'] == 'steps':      # the run's own span, from its first step commit to its last
+        start, to_tip = mine[0], False
+    else:                                           # from the plan's first step commit; the newest run to the tip
+        start = next(sha for sha, _, _ in scan if sha in runs)
+        to_tip = n == max(set(runs.values()), key=order.index)
+    exclude = [sha for sha, _, _ in scan if runs.get(sha) in before] + \
+        list(next(parents for sha, parents, _ in scan if sha == start))
+    return git.log(mine + ([tip] if to_tip else []), exclude), mine
 
 
 # ---------------------------------------------------------------- verify: the git checks, events and the clock
@@ -6323,13 +6336,18 @@ def parser():
     p = sub.add_parser('log', parents=read)
     which = p.add_mutually_exclusive_group()
     which.add_argument('--run', type=int, metavar='N', help='the commits of run N: after the run before it, up to its '
-                                                            'last step commit (README: the commits of a run)')
+                                                            'last step commit (the newest run: up to the tip); with '
+                                                            '[git] run_commits = "steps" from its first step commit '
+                                                            'to its last (README: the commits of a run)')
     which.add_argument('--range', metavar='A..B', help='the commits B reaches and A does not, as git log A..B')
     p = sub.add_parser('verify', parents=read)
     p.add_argument('step', nargs='?', help='a step: its recorded commit (or --sha)')
     p.add_argument('--sha', help='check this commit as the step\'s, as done would')
     which = p.add_mutually_exclusive_group()
-    which.add_argument('--run', type=int, metavar='N', help='the commits of run N (README: the commits of a run)')
+    which.add_argument('--run', type=int, metavar='N', help='the commits of run N: after the run before it, up to its '
+                                                            'last step commit (the newest run: up to the tip); with '
+                                                            '[git] run_commits = "steps" from its first step commit '
+                                                            'to its last (README: the commits of a run)')
     which.add_argument('--range', metavar='A..B', help='the commits B reaches and A does not, as git log A..B')
     p.add_argument('--record', action='store_true', help='add a verify event with the summary to events.jsonl (the '
                                                          'only write verify makes)')
