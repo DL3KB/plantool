@@ -160,7 +160,8 @@ def plan_files(plan):
 
 
 def write_file(path, data):
-    """Write bytes atomically (a temporary file, then os.replace), only when they differ; True when written."""
+    """Write bytes atomically and durably, only when they differ: a temporary file, flushed and fsynced, then
+    os.replace, then the folder fsynced (as plan.py's write_text_atomic); True when written."""
     path = Path(path)
     if path.is_file() and not path.is_symlink() and path.read_bytes() == data:
         return False
@@ -169,12 +170,20 @@ def write_file(path, data):
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
         raise
+    with contextlib.suppress(OSError):
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     return True
 
 

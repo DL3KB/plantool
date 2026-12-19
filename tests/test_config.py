@@ -5,9 +5,11 @@ The plans here start from the two-step fixture (a two-line plan.toml) or rich-sa
 import contextlib
 import io
 import json
+import os
 import re
 import shutil
 from pathlib import Path
+from unittest import mock
 
 from plantest import FIXTURES, PLAN_PY, PlanTestCase, counts, findings, load_module, naming, plan_args
 
@@ -185,6 +187,14 @@ class BadConfig(ConfigCase):
         self.assertEqual((res.code, res.out), (2, ''), res.text)
         self.assertIn('no plan.toml', res.err)
 
+    def test_a_plan_folder_that_does_not_exist_exits_2_and_says_so(self):
+        """Not 'no plan.toml', which sends one looking for a file in a folder that is not there."""
+        missing = self.tempdir() / 'nowhere'
+        res = self.plan(missing, 'check')
+        self.assertEqual((res.code, res.out, res.err), (2, '', f'plan.py: --plan {missing}: no such folder\n'))
+        res = self.plan(None, 'check', cwd=self.tempdir(), env={'PLAN_DIR': str(missing)})
+        self.assertEqual((res.code, res.out, res.err), (2, '', f'plan.py: PLAN_DIR {missing}: no such folder\n'))
+
 
 class Lookup(ConfigCase):
     """The plan folder: --plan, else PLAN_DIR, else the nearest folder upwards with a plan.toml, else ../plan next to
@@ -234,6 +244,18 @@ class Lookup(ConfigCase):
         self.assertEqual(counts(by_flag.out), (0, 0), by_flag.text)
         by_flag = self.plan(self.a, '--config', strict, 'check')
         self.assertEqual(by_flag.code, 1, by_flag.text)
+
+    def test_the_test_runs_own_environment_does_not_reach_a_call(self):
+        """An in-process call gets the clean environment a separate process gets (no PLAN_* or GIT_* variables of the
+        test run), and the test run's environment is back afterwards."""
+        strict = self.root / 'strict.toml'
+        strict.write_text("[ids]\nstep = ['Z-\\d+']\n", encoding='utf-8')
+        leak = {'PLAN_CONFIG': str(strict), 'PLAN_DIR': str(self.b), 'GIT_DIR': str(self.outside)}
+        with mock.patch.dict(os.environ, leak):
+            res = self.plan(self.a, 'check')
+            self.assertEqual((res.code, counts(res.out)), (0, (0, 0)), res.text)
+            self.assertIn('1 step files', self.summary(res))
+            self.assertEqual({k: os.environ.get(k) for k in leak}, leak)
 
     def test_a_missing_config_file_exits_2(self):
         res = self.plan(self.a, '--config', self.root / 'nowhere.toml', 'check')
@@ -420,10 +442,10 @@ class FindingRecord(PlanTestCase):
         self.assertEqual([PLAN.exit_code(x, strict=True) for x in ([], [w])], [0, 1])
 
     def test_codes_follow_the_naming_on_every_fixture(self):
-        """E-... codes are errors, W-... codes warnings; AREA-WHAT in capitals."""
+        """E-... codes are errors, W-... codes warnings; AREA-WHAT in capitals. (On copies of the fixtures.)"""
         seen = set()
         for fixture in sorted(p.name for p in FIXTURES.iterdir() if p.is_dir()):
-            for f in check_findings(FIXTURES / fixture)[0]:
+            for f in check_findings(self.fixture(fixture))[0]:
                 seen.add(f.code)
                 self.assertRegex(f.code, r'^[EW]-[A-Z0-9]+(?:-[A-Z0-9]+)*$')
                 self.assertEqual(f.severity, {'E': 'error', 'W': 'warning'}[f.code[0]], f)

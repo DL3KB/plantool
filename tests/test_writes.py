@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from plantest import (CONVERT_NOTES, PLAN_PY, PlanTestCase, call_plan, clean_env, load_module, make_repo,
+from plantest import (CONVERT_NOTES, PLAN_PY, PlanTestCase, call_plan, clean_env, counts, load_module, make_repo,
                       read_front_matter, requires_git, run_plan, tree_bytes)
 
 PLAN = load_module(PLAN_PY)
@@ -88,6 +88,22 @@ class Snapshots(PlanTestCase):
         self.assertEqual(same_second, [f'{stamp}-before_edits'] + [f'{stamp}-before_edits-{k}'
                                                                    for k in range(2, len(same_second) + 1)])
         self.assertEqual(sorted(os.listdir(plan / '.history')), sorted(names))   # no temporary folder left over
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads every file')
+    def test_a_file_that_cannot_be_read_gives_one_line_and_no_snapshot(self):
+        """Exit 4 with one line naming the first file and its error (the run 1 review's BEH-10: the raw list of every
+        failure), and no half copy left in .history."""
+        plan = self.fixture('d9')
+        locked = plan / 'sketches' / 'pier.md'          # a file of the folder that no command reads
+        locked.parent.mkdir()
+        locked.write_text('the pier\n', encoding='utf-8')
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o644)
+        res = self.plan(plan, 'snapshot', 'probe')
+        self.assertEqual((res.code, res.out), (4, ''), res.text)
+        self.assertRegex(res.err, r'\Aplan\.py: snapshot probe: 1 files could not be copied; the first: \S+pier\.md '
+                                  r'\(\[Errno 13\] Permission denied: [^\n]+\); nothing was kept\n\Z')
+        self.assertEqual(os.listdir(plan / '.history'), [])
 
     def test_a_crash_before_the_rename_leaves_no_snapshot(self):
         plan = self.fixture('d9')
@@ -212,6 +228,96 @@ class Done(PlanTestCase):
         self.assertEqual(self.plan(self.plan_dir, 'check').code, 0)
 
 
+class LineEnds(PlanTestCase):
+    """A plan whose files end their lines with '\\r\\n' (a Windows checkout, git's core.autocrlf) is the same plan
+    (the run 1 review's BEH-1: v1 read no step of such a plan, where v0 read them all), and done keeps a file's line
+    ends; a byte order mark at the start of a file (U+FEFF) is fine too."""
+
+    def crlf_copy(self, name):
+        plan = self.fixture(name, parent=self.tempdir())
+        for p in plan.rglob('*'):
+            if p.is_file():
+                p.write_bytes(p.read_bytes().replace(b'\n', b'\r\n'))
+        return plan
+
+    def test_every_read_command_reads_it_as_the_plan_with_lf(self):
+        lf, crlf = self.fixture('rich-sample', parent=self.tempdir()), self.crlf_copy('rich-sample')
+        self.assertIn(b'\r\n', (crlf / 'steps' / 'T-3.md').read_bytes())
+        calls = [('check',), ('check', '--json'), ('ready', '--all'), ('ready', '--all', '--json'), ('run', '1'),
+                 ('run', '2', '--json'), ('who', 'Assets/Scenes/Harbor.unity'), ('deps', 'T-3'), ('affects', 'D4'),
+                 ('affects', 'OC-1'), ('graph', '--json'), ('graph', '--mermaid')]
+        calls += [(cmd, p.stem) + extra for p in sorted((lf / 'steps').iterdir()) for cmd, extra in
+                  (('brief', ()), ('brief', ('--json',)))]
+        for args in calls:
+            with self.subTest(args=args):
+                want = self.plan(lf, *args)
+                self.assertEqual((want.code, want.err), (0, ''), want.text)
+                self.assertEqual(self.plan(crlf, *args), want)
+
+    def test_done_keeps_the_line_ends(self):
+        plan = self.crlf_copy('two-step')
+        step = plan / 'steps' / 'T-2.md'
+        before = step.read_bytes()
+        res = self.plan(plan, 'done', 'T-2', 'abc1234', '--note', 'on a Windows checkout')
+        self.assertEqual((res.code, res.out), (0, 'T-2: done at abc1234\n'), res.text)
+        head = before.replace(b'status = "open"', b'status = "done"').replace(b'commit = ""', b'commit = "abc1234"')
+        self.assertIn(step.read_bytes(), {head.rstrip(b'\r\n') + f'\r\n\r\n## Change log\r\n- {day}: done at abc1234 '
+                                          f'(on a Windows checkout)\r\n'.encode() for day in today_set()})
+        self.assertEqual(self.plan(plan, 'check').code, 0)
+        res = self.plan(plan, 'done', 'T-2', 'abc1234')
+        self.assertEqual((res.code, res.out), (0, 'T-2: done at abc1234 already; nothing changed\n'), res.text)
+
+    def test_an_added_key_ends_its_line_as_the_file_does(self):
+        text = '+++\r\nid = "T-1"\r\nstatus = "open"\r\n+++\r\nBody.\r\n'
+        self.assertEqual(PLAN.edit_front_matter(text, {'status': 'done', 'commit': 'abc1234'}, 'steps/T-1.md'),
+                         '+++\r\nid = "T-1"\r\nstatus = "done"\r\ncommit = "abc1234"\r\n+++\r\nBody.\r\n')
+
+    def test_a_byte_order_mark_is_read_and_kept(self):
+        plan = self.fixture('two-step')
+        step = plan / 'steps' / 'T-2.md'
+        for p in (step, plan / 'plan.toml', plan / 'decisions.toml'):
+            p.write_bytes(b'\xef\xbb\xbf' + p.read_bytes())
+        res = self.plan(plan, 'check')
+        self.assertEqual((res.code, counts(res.out)), (0, (0, 0)), res.text)
+        self.assertEqual(self.plan(plan, 'brief', 'T-2').code, 0)
+        self.assertEqual(self.plan(plan, 'done', 'T-2', 'abc1234').code, 0)
+        self.assertTrue(step.read_bytes().startswith(b'\xef\xbb\xbf+++\nid = "T-2"\n'))
+        self.assertEqual(self.plan(plan, 'check').code, 0)
+
+
+class ChangeLog(PlanTestCase):
+    """done's line goes to the end of the '## Change log' section, before the next heading of level 1 or 2 (the run 1
+    review's BEH-9: it went to the end of the file, under whatever section came last)."""
+
+    def test_the_line_ends_the_section(self):
+        cases = [
+            ('## Change log\n- one\n\n## Notes\nlast\n', '## Change log\n- one\n- new\n\n## Notes\nlast\n'),
+            ('## Change log\n## Notes\n', '## Change log\n- new\n## Notes\n'),
+            ('## Change log\n- one\n### Detail\n- two  \n\n\n# Appendix\n',
+             '## Change log\n- one\n### Detail\n- two  \n- new\n\n\n# Appendix\n'),
+            ('Text.\n\n## Change log\n- one\n', 'Text.\n\n## Change log\n- one\n- new\n'),
+            ('Text.\n\n## Change log\n- one\n\n\n', 'Text.\n\n## Change log\n- one\n- new\n'),      # v0: the end
+            ('Text.\n## Change logs\n- one', 'Text.\n## Change logs\n- one\n- new\n'),
+            ('Text.\n', 'Text.\n\n## Change log\n- new\n'),                                      # v0: added
+        ]
+        for body, want in cases:
+            with self.subTest(body=body):
+                text = fm_file('id = "T-1"\n## Change log: a TOML comment in the front matter', body)
+                self.assertEqual(PLAN.append_change_log(text, '- new', PLAN.FM_RE.match(text).start(2)),
+                                 fm_file('id = "T-1"\n## Change log: a TOML comment in the front matter', want))
+
+    def test_done_on_a_step_whose_change_log_is_not_last(self):
+        plan = self.fixture('two-step')
+        step = plan / 'steps' / 'T-2.md'
+        step.write_text(step.read_text(encoding='utf-8') + '\n## Change log\n- 2026-01-01: started\n\n## Notes\nlast\n',
+                        encoding='utf-8')
+        self.assertEqual(self.plan(plan, 'done', 'T-2', 'abc1234').code, 0)
+        lines = step.read_text(encoding='utf-8').splitlines()
+        i = lines.index('## Change log')
+        self.assertIn(lines[i + 1:], [['- 2026-01-01: started', f'- {day}: done at abc1234', '', '## Notes', 'last']
+                                      for day in today_set()])
+
+
 class FrontMatterEdits(PlanTestCase):
     """edit_front_matter (in this process): the value of a key is replaced where it stands, in any form; a missing key
     goes to the end of the top level; the result is parsed again and must differ in exactly the intended keys."""
@@ -306,8 +412,8 @@ class TomlStrings(PlanTestCase):
         texts = singles + [''.join(rng.choice(pool) for _ in range(rng.randint(0, 12))) for _ in range(2000)]
         for s in texts:
             enc = PLAN.toml_string(s)
-            self.assertEqual(tomllib.loads('v = ' + enc)['v'], s, repr(s))
-            self.assertNotRegex(enc, '[\x00-\x1f\x7f]')       # one line, every control character escaped
+            self.assertEqual(tomllib.loads('v = ' + enc)['v'], s, f'seed {SEED}: {s!r}')
+            self.assertNotRegex(enc, '[\x00-\x1f\x7f]', f'seed {SEED}')    # one line, every control character escaped
 
     def test_a_lone_surrogate_is_refused(self):
         with self.assertRaises(ValueError):
@@ -437,7 +543,7 @@ class MalformedFiles(PlanTestCase):
 
     def test_as_a_separate_process_too(self):
         plan, place = self.broken('decisions.toml', lambda d: (d + b'x = = 1\n', f'{d.count(10) + 1}:5'))
-        res = self.plan(plan, 'ready')
+        res = self.cli(plan, 'ready')
         self.assertNoTraceback(res)
         self.assertEqual((res.code, res.out), (2, ''), res.text)
         self.assertEqual(res.err, f'decisions.toml:{place}: not valid TOML: Invalid value\n')
@@ -608,7 +714,7 @@ class EveryWriteLeavesThePlanParseable(PlanTestCase):
             chunks, tables = random_front_matter(rng, f'T-{n}')
             fm = join(chunks, tables)
             changes = {'status': 'done', 'commit': rng.choice(['abc1234', 'def5678', 'none'])}
-            with self.subTest(n=n, fm=fm):
+            with self.subTest(seed=SEED, n=n, fm=fm):
                 old = tomllib.loads(fm)
                 body = rng.choice(['', 'Body.\n', '+++\nstatus = "open"\n+++\n'])
                 new = PLAN.edit_front_matter(fm_file(fm, body), changes, 'steps/T.md')
@@ -645,7 +751,7 @@ class EveryWriteLeavesThePlanParseable(PlanTestCase):
                     if rng.random() < 0.3:
                         args += ('--force', 'a reason')
                 before = tree_bytes(plan)
-                with self.subTest(plan=n, call=k, args=args):
+                with self.subTest(seed=SEED + 1, plan=n, call=k, args=args):
                     res = call_plan(plan, *args)
                     if args[0] == 'done':
                         status, commit = model[sid]

@@ -1,10 +1,12 @@
 """Shared helpers for plantool's tests (not a test module itself: unittest only collects test*.py).
 
-- run_plan / PlanTestCase.plan: run plan.py as a subprocess (python -I plan.py --plan DIR ...), with an environment
-  stripped of GIT_* and PLAN_* variables and git's global and system config switched off.
-- call_plan: the same call inside the test process (main(argv) of plan.py v1, a fresh load of the plan every call,
-  PLAN_* variables hidden): for bulk comparisons that would take too long as separate processes. plan_args: the
-  Namespace plan.py's parser makes of a command line, for calling a cmd_* function directly.
+- run_plan / PlanTestCase.cli: run plan.py as a subprocess (python -I plan.py --plan DIR ...), with an environment
+  stripped of GIT_* and PLAN_* variables and git's global and system config switched off: for the tests where the
+  command line itself is under test (a process start costs about 55 ms, an in-process call about 3 ms).
+- call_plan / PlanTestCase.plan: the same call inside the test process (main(argv) of plan.py v1 or convert/notes.py,
+  a fresh load of the plan every call), with the same working folder and the same clean environment for the call.
+  run_many: several calls in one separate process (its own string hash seed). plan_args: the Namespace plan.py's
+  parser makes of a command line, for calling a cmd_* function directly.
 - PlanTestCase.fixture: a temporary copy of tests/fixtures/<name>; tests never write into tests/fixtures/ or
   tests/local/ themselves.
 - PlanTestCase.assertGolden: compare with tests/golden/<rel>; PLAN_UPDATE_GOLDEN=1 rewrites the golden instead.
@@ -104,23 +106,60 @@ def plan_args(*argv, tool=PLAN_PY):
     return load_module(tool).parser().parse_args([str(a) for a in argv])
 
 
-def call_plan(plan_dir, *args, tool=PLAN_PY):
-    """run_plan inside this process: main(['--plan', plan_dir, *args]) of the tool (plan.py v1: main(argv) returns
-    the exit code and loads the plan afresh, so no state is shared between calls), with stdout and stderr captured
-    and the PLAN_* variables hidden. argparse's exit (code 2) is caught. Use run_plan for anything that writes."""
+def call_plan(plan_dir, *args, tool=PLAN_PY, cwd=None, env=None):
+    """run_plan inside this process: main(['--plan', plan_dir, *args]) of the tool (plan.py v1 or convert/notes.py:
+    main(argv) returns the exit code and loads the plan afresh, so no state is shared between calls), with stdout and
+    stderr captured. As in run_plan, the call runs in cwd (default: the plan folder's parent, so a relative path
+    resolves as on the command line) with the environment clean_env(env) (no GIT_* or PLAN_* variables of this
+    process); both are restored afterwards. argparse's exit (code 2) is caught."""
     module = load_module(tool)
     argv = (['--plan', str(plan_dir)] if plan_dir is not None else []) + [str(a) for a in args]
-    hidden = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith('PLAN_')}
+    if cwd is None:
+        cwd = Path(plan_dir).parent if plan_dir is not None else tempfile.gettempdir()
+    saved = dict(os.environ)
     out, err = io.StringIO(), io.StringIO()
     try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        os.environ.clear()
+        os.environ.update(clean_env(env))
+        with contextlib.chdir(cwd), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 code = module.main(argv)
             except SystemExit as e:
                 code = e.code if isinstance(e.code, int) else 2
     finally:
-        os.environ.update(hidden)
+        os.environ.clear()
+        os.environ.update(saved)
     return Result(code, out.getvalue(), err.getvalue())
+
+
+MANY = """
+import contextlib, importlib.util, io, json, sys
+spec = importlib.util.spec_from_file_location('tool_under_test', sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+results = []
+for argv in json.loads(sys.argv[2]):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = tool.main(argv)
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else 2
+    results.append([code, out.getvalue(), err.getvalue()])
+sys.stdout.write(json.dumps(results))
+"""
+
+
+def run_many(calls, tool=PLAN_PY, cwd=None):
+    """Several calls of the tool's main(argv) in one separate process (python -I -B, so with a string hash seed of
+    its own), each with stdout and stderr captured: [Result, ...]. For what must not depend on the process, at the
+    cost of one start. calls: argument lists (with --plan when wanted)."""
+    p = subprocess.run([sys.executable, '-I', '-B', '-c', MANY, str(tool),
+                        json.dumps([[str(a) for a in c] for c in calls])], cwd=cwd or tempfile.gettempdir(),
+                       env=clean_env(), capture_output=True, text=True, encoding='utf-8', timeout=TIMEOUT)
+    if p.returncode:
+        raise AssertionError(f'the helper process failed ({p.returncode}):\n{p.stderr}')
+    return [Result(*r) for r in json.loads(p.stdout)]
 
 
 # ---------------------------------------------------------------- reading the text output
@@ -189,11 +228,21 @@ def read_front_matter(path):
 
 
 def write_atomic(path, text):
+    """Write a golden: a hidden temporary file of its own in the same folder, flushed and fsynced, then os.replace;
+    on an error the temporary file goes and the old golden stays."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(text, encoding='utf-8', newline='\n')
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 class Golden(NamedTuple):
@@ -282,11 +331,21 @@ class PlanTestCase(unittest.TestCase):
         shutil.copytree(FIXTURES / name, dst)
         return dst
 
-    def plan(self, plan_dir, *args, **kw):
+    def plan(self, plan_dir, *args, tool=PLAN_PY, cwd=None, env=None, timeout=TIMEOUT):
+        """plan.py or convert/notes.py on a plan folder, in this process (call_plan: the same working folder and
+        environment as the command line); any other tool, such as a copy of plan.py, as a separate process."""
+        if Path(tool) in (PLAN_PY, CONVERT_NOTES):
+            return call_plan(plan_dir, *args, tool=tool, cwd=cwd, env=env)
+        return run_plan(plan_dir, *args, tool=tool, cwd=cwd, env=env, timeout=timeout)
+
+    def cli(self, plan_dir, *args, **kw):
+        """The tool as a separate process (run_plan): for the tests where the command line itself is under test."""
         return run_plan(plan_dir, *args, **kw)
 
     def assertNoTraceback(self, res):
+        """No traceback, and no 'internal error' line (plan.py's main() turns an unexpected exception into one)."""
         self.assertNotIn('Traceback (most recent call last)', res.text, res.text)
+        self.assertNotIn('internal error', res.text, res.text)
 
     def assertGolden(self, rel, actual, replace=None):
         """actual (with each key of replace swapped for its value) equals tests/golden/<rel>.

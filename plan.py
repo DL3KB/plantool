@@ -24,7 +24,8 @@ summary and confirmation lines. The plan folder: --plan DIR, else $PLAN_DIR, els
 working directory that holds a plan.toml, else ../plan next to this file. The configuration: --config FILE, else
 $PLAN_CONFIG, else <plan folder>/plan.toml.
 Exit codes: 0 ok; 1 findings; 2 usage or configuration error, or a malformed file ('<file>:<line>:<col>: <message>'
-on stderr); 3 refused state change; 4 environment. Every write is atomic; read commands write nothing.
+on stderr); 3 refused state change; 4 environment, or a defect of plan.py ('plan.py: internal error: ...'). Every write
+is atomic; read commands write nothing. Output is UTF-8.
 """
 import sys
 
@@ -40,7 +41,6 @@ import copy  # noqa: E402
 import datetime  # noqa: E402
 import errno  # noqa: E402
 import glob  # noqa: E402
-import graphlib  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 import os  # noqa: E402
@@ -49,6 +49,7 @@ import shutil  # noqa: E402
 import stat  # noqa: E402
 import tempfile  # noqa: E402
 import tomllib  # noqa: E402
+import traceback  # noqa: E402
 from typing import NamedTuple  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -205,20 +206,25 @@ def decode_text(data, rel):
                         f'not valid UTF-8 (byte 0x{data[e.start]:02x})') from None
 
 
-def read_text(path, rel=None):
+def read_text(path, rel=None, raw=False):
     """A file's text: Malformed when it is not UTF-8, Fatal (exit 2) when it cannot be read; rel names it in messages
-    (default: path)."""
+    (default: path). Line ends are read as Python's text files read them ('\\r\\n' and '\\r' become '\\n'), unless raw:
+    then the text keeps every character, for an edit that writes the file back."""
     try:
         with open(path, 'rb') as f:
             data = f.read()
     except OSError as e:
         raise Fatal(EXIT_USAGE, f'{rel or path}: cannot read it ({e.strerror})') from None
-    return decode_text(data, rel or path)
+    text = decode_text(data, rel or path)
+    return text if raw or '\r' not in text else text.replace('\r\n', '\n').replace('\r', '\n')
 
 
 def parse_toml(text, rel, first_line=1):
     """tomllib.loads(text), or Malformed with the line and column of the error. first_line: the file's line on which
-    text starts (a step's front matter starts on line 2)."""
+    text starts (a step's front matter starts on line 2). A byte order mark at the start (U+FEFF, which some editors
+    write) is no part of the text."""
+    if text.startswith('\ufeff'):
+        text = text[1:]
     try:
         return tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
@@ -507,10 +513,11 @@ class Config:
 def find_plan_dir(flag):
     """--plan DIR, else $PLAN_DIR, else the nearest folder upwards from the working directory with a plan.toml, else
     ../plan next to plan.py when that holds one."""
-    if flag:
-        return flag
-    if os.environ.get('PLAN_DIR'):
-        return os.environ['PLAN_DIR']
+    for given, what in ((flag, '--plan'), (os.environ.get('PLAN_DIR'), 'PLAN_DIR')):
+        if given:
+            if not os.path.isdir(given):
+                raise Fatal(EXIT_USAGE, f'{what} {given}: no such folder')
+            return given
     d = os.getcwd()
     while True:
         if os.path.isfile(os.path.join(d, 'plan.toml')):
@@ -547,6 +554,26 @@ def alternation(words):
     return '|'.join(re.escape(w) for w in sorted(set(words), key=lambda w: (-len(w), w)))
 
 
+def word_trie(words):
+    """A regex that matches what alternation(words) matches, the longest word first, written as a tree of the
+    words' characters: at each place in a text it follows one path instead of trying every word, so thousands of
+    decision names cost little more than a few."""
+    root = {}
+    for w in set(words):
+        node = root
+        for c in w:
+            node = node.setdefault(c, {})
+        node[''] = {}
+
+    def build(node):
+        alts = [re.escape(c) + build(child) for c, child in sorted(node.items()) if c]
+        if not alts:
+            return ''
+        body = alts[0] if len(alts) == 1 else '(?:' + '|'.join(alts) + ')'
+        return '(?:' + body + ')?' if '' in node else body    # a longer word first, then the word that ends here
+    return build(root)
+
+
 def and_list(items):
     items = list(items)
     return ', '.join(items[:-1]) + ' and ' + items[-1] if len(items) > 1 else ''.join(items)
@@ -579,6 +606,8 @@ class Grammar:
         lc = '[' + ''.join(re.escape(c) for c in d['letters']) + ']'
         conn = alternation(d['connectors'])
         seps = alternation(d['separators'])
+        glued = [x for x in d['separators'] if re.match(r'[\w-]', x)]     # such as '->': 'D2->b' names D2 too
+        self.boundary = r'(?![\w-])' if not glued else r'(?:(?![\w-])|(?=' + alternation(glued) + r'))'
         letters = lc + r'(?:\s*(?:' + conn + r')\s*' + lc + r')*(?![\w-])'
         self.letters = re.compile(letters)
         self.single = re.compile(r'(?<![^\W\d_])' + lc + r'(?![^\W\d_])')   # not the letters inside "and"
@@ -598,12 +627,12 @@ class Grammar:
         self.marker = d['ignore']
         self.ignore_ids = re.compile(r'\s+([^\s:,]+(?:\s*,\s*[^\s:,]+)*)\s*:')
 
-    @staticmethod
-    def names(names):
-        """The regex that finds these ids and aliases as whole words, or None."""
+    def names(self, names):
+        """The regex that finds these ids and aliases as whole words (a separator that starts with a word sign or
+        '-', such as '->', may follow without a space), or None."""
         if not names:
             return None
-        return re.compile(r'(?<![\w/.-])(' + alternation(names) + r')(?![\w-])')
+        return re.compile(r'(?<![\w/.-])(' + word_trie(names) + r')' + self.boundary)
 
     def read_value(self, value):
         """A decision value as the grammar reads it: ('choice', letters), ('labels', {label: letters}) or
@@ -696,18 +725,22 @@ class Grammar:
 
     def directive(self, line, known):
         """A line's ignore directive ([decisions] ignore, such as "plan-check: ignore"): (the text to check, the ids
-        it names, whether the line holds one). "<marker> <id>[, <id>...]: <reason>", where every id is known, skips
-        only those ids' mentions and checks the text before the marker; any other form (v0's "<marker>" or
-        "<marker>: <reason>") skips the whole line: the text to check is None."""
+        it names, whether the line holds one, the names in the id list that are not known). "<marker> <id>[, <id>...]:
+        <reason>", where every id is known, skips only those ids' mentions and checks the text before the marker; any
+        other form (v0's "<marker>" or "<marker>: <reason>") skips the whole line: the text to check is None. When the
+        id list names something that is not known (a typo, a removed id), the whole line is skipped too, and the
+        unknown names are returned so that check can warn (W-MENTION-IGNORE)."""
         i = line.find(self.marker) if self.marker else -1
         if i < 0:
-            return line, frozenset(), False
+            return line, frozenset(), False, ()
         m = self.ignore_ids.match(line, i + len(self.marker))
         if m:
             ids = [x.strip() for x in m.group(1).split(',')]
-            if all(known(x) for x in ids):
-                return line[:i], frozenset(ids), True
-        return None, frozenset(), True
+            unknown = tuple(x for x in ids if not known(x))
+            if not unknown:
+                return line[:i], frozenset(ids), True, ()
+            return None, frozenset(), True, unknown
+        return None, frozenset(), True, ()
 
 
 # ---------------------------------------------------------------- schema: step fields
@@ -733,6 +766,12 @@ CORE_FIELDS = {
 }
 CORE_FIELDS = {k: dict({key: default for key, (kind, default) in FIELD_KEYS.items()}, **v)
                for k, v in CORE_FIELDS.items()}
+
+
+def section_text(texts, n):
+    """The text of number n of a numbered-sections file (texts: {number: text}), or None (also for a value that is
+    no number or text)."""
+    return texts.get(n) if isinstance(n, (int, str)) and not isinstance(n, bool) else None
 
 
 def section_key(s):
@@ -795,6 +834,27 @@ def check_step_fields(plan, sid, e, where):
         plan.err('E-HOURS', where, 'hours must be [low, high]', sid)
     if kind in cfg.steps['need_may_change'] and status == 'open' and not e.get('may_change'):
         plan.warn('W-SCOPE-MISSING', where, f'an open {kind} step without may_change', sid)
+
+
+def in_stages(e, stages):
+    """True when a step's stage is one of stages (a set of stage ids)."""
+    st = e.get('stage')
+    return isinstance(st, str) and st in stages
+
+
+def as_list(v):
+    """A field's value as a list for display: a list as it is, nothing (None, '' or []) as [], anything else as
+    [v]."""
+    if isinstance(v, list):
+        return v
+    return [] if v is None or v == '' else [v]
+
+
+def hours_pair(e):
+    """A step's hours as (low, high) numbers, or None when the field is not two numbers (check: E-FIELD-TYPE or
+    E-HOURS)."""
+    h = e.get('hours')
+    return (h[0], h[1]) if is_type('list[float]', h) and len(h) == 2 else None
 
 
 def str_list(e, field):
@@ -1015,7 +1075,13 @@ class Readiness(NamedTuple):
 
 # ---------------------------------------------------------------- loading
 
-FM_RE = re.compile(r'\A\+\+\+[ \t]*\n(.*?)\n\+\+\+[ \t]*\n?(.*)\Z', re.S)
+# The types of the fields of [[stage]] and [[run]] tables that the tool reads (Plan._shaped); a stage's needs and gates
+# are check_needs' (E-STAGE-FIELD).
+STAGE_FIELDS = {'id': 'str', 'title': 'str'}
+RUN_FIELDS = {'id': 'int', 'stage': 'str', 'title': 'str', 'steps': 'list[str]', 'review': 'list[str]', 'look': 'str'}
+# A step file: '+++' lines around its TOML front matter, then the text. Any line end ('\n' or '\r\n'; the loaders read
+# text with '\n' only, done keeps the file's own) and a byte order mark at the start (U+FEFF) are fine.
+FM_RE = re.compile(r'\A\ufeff?\+\+\+[ \t]*\r?\n(.*?)\r?\n\+\+\+[ \t]*(?:\r?\n)?(.*)\Z', re.S)
 
 
 class Plan:
@@ -1076,6 +1142,28 @@ class Plan:
             return entries
         self.err(code, rel, f'{key} must be an array of tables: [[{key}]]')
         return []
+
+    def _shaped(self, table, kind, fields, rel):
+        """A [[stage]] or [[run]] table whose fields have their types (fields: {key: type}, the id first): a field of
+        another type is an error (E-STAGE-FIELD) and is left out ('_bad' names it), and of a list of strings only
+        the strings stay; None, after the error, for a table without such an id."""
+        kind_id = fields['id']
+        if not is_type(kind_id, table.get('id')) or table.get('id') == '':
+            self.err('E-STAGE-FIELD', rel, f'a [[{kind}]] without an id ({TYPE_WORDS[kind_id]}): {table}')
+            return None
+        out, bad = dict(table), []
+        for key, kind_v in fields.items():
+            if key not in table or is_type(kind_v, table[key]):
+                continue
+            self.err('E-STAGE-FIELD', rel, f'{kind} {table["id"]}: {key} must be {TYPE_WORDS[kind_v]}')
+            bad.append(key)
+            if kind_v == 'list[str]' and isinstance(table[key], list):
+                out[key] = [x for x in table[key] if isinstance(x, str)]
+            else:
+                del out[key]
+        if bad:
+            out['_bad'] = tuple(bad)
+        return out
 
     def _load_decisions(self):
         """decisions.toml. An alias that equals a decision id, or that two decisions claim, is an error here and
@@ -1152,13 +1240,19 @@ class Plan:
                     else:
                         self.err('E-STAGE-FIELD', rel, 'order must be a list of stage ids')
                 for s in self._tables(t, 'stage', rel, 'E-STAGE-FIELD'):
-                    if s.get('id') in self.stages:
-                        self.err('E-STAGE-DUP', rel, f'duplicate stage {s.get("id")}')
-                    self.stages[s.get('id')] = dict(s, _file=fn)
+                    s = self._shaped(s, 'stage', STAGE_FIELDS, rel)
+                    if s is None:
+                        continue
+                    if s['id'] in self.stages:
+                        self.err('E-STAGE-DUP', rel, f'duplicate stage {s["id"]}')
+                    self.stages[s['id']] = dict(s, _file=fn)
                 for r in self._tables(t, 'run', rel, 'E-STAGE-FIELD'):
-                    if r.get('id') in self.runs:
-                        self.err('E-RUN-DUP', rel, f'duplicate run {r.get("id")}')
-                    self.runs[r.get('id')] = dict(r, _file=fn)
+                    r = self._shaped(r, 'run', RUN_FIELDS, rel)
+                    if r is None:
+                        continue
+                    if r['id'] in self.runs:
+                        self.err('E-RUN-DUP', rel, f'duplicate run {r["id"]}')
+                    self.runs[r['id']] = dict(r, _file=fn)
         st = self.path('steps')
         if os.path.isdir(st):
             for fn in sorted(os.listdir(st)):
@@ -1209,26 +1303,29 @@ class Plan:
         return self._ids
 
     def entry(self, sid):
-        """A step's front matter, else its done-file entry, else {}."""
+        """A step's front matter, else its done-file entry, else {} (also for an id that is no string)."""
+        if not isinstance(sid, str):
+            return {}
         return self.steps.get(sid) or self.done.get(sid) or {}
 
     def is_done(self, sid):
-        if sid in self.steps:
-            return self.steps[sid].get('status') == 'done'
-        if sid in self.done:
-            return self.done[sid].get('status', 'done') == 'done'
-        return False
+        return self.status(sid) == 'done'
 
     def status(self, sid):
+        """A step's status as text: its front matter's (a value of another type as its text, which check reports),
+        a done-file entry's (default done), or 'unknown'."""
+        if not isinstance(sid, str):
+            return 'unknown'
         if sid in self.steps:
-            return self.steps[sid].get('status', '?')
-        if sid in self.done:
-            return self.done[sid].get('status', 'done')
-        return 'unknown'
+            v = self.steps[sid].get('status', '?')
+        elif sid in self.done:
+            v = self.done[sid].get('status', 'done')
+        else:
+            return 'unknown'
+        return v if isinstance(v, str) else str(v)
 
     def title(self, sid):
-        e = self.steps.get(sid) or self.done.get(sid) or {}
-        return e.get('title', '')
+        return self.entry(sid).get('title', '')
 
     def stage_rank(self, stage):
         return self.order.index(stage) if stage in self.order else len(self.order)
@@ -1273,9 +1370,11 @@ class Plan:
 
     def decided_by(self, did):
         """Who decided: the decision's own decided_by, else the one its status names ([decisions] decided_by), else
-        the first of [decisions] deciders."""
+        the first of [decisions] deciders (a value that is no string counts as none: check reports it)."""
         d, e = self.cfg.decisions, self.decisions[did]
-        return e.get('decided_by') or d['decided_by'].get(e.get('status')) or d['deciders'][0]
+        who, st = e.get('decided_by'), e.get('status')
+        return (who if isinstance(who, str) else '') or (d['decided_by'].get(st) if isinstance(st, str) else '') or \
+            d['deciders'][0]
 
     def chain(self, did):
         """The supersession chain from did: [did, its superseded_by, ...] until a decision that is not replaced, a
@@ -1283,7 +1382,7 @@ class Plan:
         out = [did]
         while self.is_replaced(out[-1]):
             nxt = self.decisions[out[-1]].get('superseded_by')
-            if nxt not in self.decisions:
+            if not isinstance(nxt, str) or nxt not in self.decisions:
                 break
             out.append(nxt)
             if nxt in out[:-1]:
@@ -1292,7 +1391,8 @@ class Plan:
 
     def replaced_by_text(self, did):
         """'D4' for a replaced decision, or 'D4, now D5' when its chain goes on to D5 in force; '?' when unknown."""
-        nxt = self.decisions[did].get('superseded_by') or '?'
+        nxt = self.decisions[did].get('superseded_by')
+        nxt = nxt if isinstance(nxt, str) and nxt else '?'
         chain = self.chain(did)
         end = chain[-1]
         if len(chain) > 2 and end not in chain[:-1] and self.cfg.meaning(self.decisions[end].get('status')) == \
@@ -1300,20 +1400,28 @@ class Plan:
             return f'{nxt}, now {end}'
         return nxt
 
+    def decision_named(self, name):
+        """(the decision id, its [[decision]] entry) that a name in a step's decisions stands for (an alias leads
+        to its decision); the entry is None for a name that is no decision (also for a value that is no string)."""
+        if not isinstance(name, str):
+            return name, None
+        did = self.aliases.get(name, name)
+        return did, self.decisions.get(did)
+
     def known_name(self, x):
         """A decision id or alias, or a step id by the configured patterns: what an ignore directive may name."""
         return x in self.decisions or x in self.aliases or x in self.bad_names or bool(self.cfg.step_id_rx.fullmatch(x))
 
     def directive(self, line):
         """Grammar.directive with aliases resolved: (the text to check, or None for a line-wide ignore; the names and
-        decision ids to skip; whether the line holds a directive)."""
-        body, skip, found = self.cfg.grammar.directive(line, self.known_name)
-        return body, skip | {self.aliases.get(x, x) for x in skip}, found
+        decision ids to skip; whether the line holds a directive; the unknown names its id list holds)."""
+        body, skip, found, unknown = self.cfg.grammar.directive(line, self.known_name)
+        return body, skip | {self.aliases.get(x, x) for x in skip}, found, unknown
 
     def mentions_in(self, line):
         """The decision mentions in a line (the part an ignore directive leaves to check), as Mention records."""
         if self._names_rx is None:
-            self._names_rx = Grammar.names(list(self.decisions) + list(self.aliases)) or False
+            self._names_rx = self.cfg.grammar.names(list(self.decisions) + list(self.aliases)) or False
         if not self._names_rx:
             return []
         g, out, covered = self.cfg.grammar, [], 0
@@ -1350,7 +1458,7 @@ class Plan:
         out = set()
         for _, text in self.step_texts(e):
             for line in text.splitlines():
-                body, skip, _ = self.directive(line)
+                body, skip, _, _ = self.directive(line)
                 if body is not None:
                     out.update(mn.did for mn in self.mentions_in(body) if mn.name not in skip and mn.did not in skip)
         return out
@@ -1362,7 +1470,7 @@ class Plan:
         e = self.steps[sid]
         named = [d for d in (e.get('decisions') if is_type('list[str]', e.get('decisions')) else [])
                  if d in self.bad_names]
-        rx = Grammar.names(self.bad_names)
+        rx = self.cfg.grammar.names(self.bad_names)
         for _, text in self.step_texts(e):
             named += rx.findall(text)
         return [n for n in self.bad_names if n in named]
@@ -1379,19 +1487,19 @@ class Plan:
         return [f for f, spec in self.cfg.fields.items() if spec['ref'] == sid]
 
     def upstream(self, sid):
-        out, todo = [], list((self.steps.get(sid) or {}).get('depends_on', []))
+        out, todo = [], list(str_list(self.steps.get(sid) or {}, 'depends_on'))
         while todo:
             x = todo.pop()
             if x in out:
                 continue
             out.append(x)
-            todo.extend((self.steps.get(x) or {}).get('depends_on', []))
+            todo.extend(str_list(self.steps.get(x) or {}, 'depends_on'))
         return out
 
     def downstream(self, sid):
         rev = {}
         for s, e in self.steps.items():
-            for d in e.get('depends_on', []):
+            for d in str_list(e, 'depends_on'):
                 rev.setdefault(d, []).append(s)
         out, todo = [], list(rev.get(sid, []))
         while todo:
@@ -1515,11 +1623,15 @@ def scan_text(plan, where, text, used=None, step=''):
     whole line). Every directive counts in plan.suppressions; every compared mention goes to plan.mentions."""
     cfg = plan.cfg
     for ln, line in enumerate(text.splitlines(), 1):
-        body, skip, directive = plan.directive(line)
+        body, skip, directive, unknown = plan.directive(line)
         plan.suppressions += directive
+        at = f'{where}:{ln}'
+        if unknown:
+            plan.warn('W-MENTION-IGNORE', at, f'the ignore directive names {and_list(unknown)}, which is no decision, '
+                                              f'alias or step id, so it skips the whole line: fix the id, or write '
+                                              f'„{cfg.grammar.marker}: <reason>“ to skip the line', step)
         if body is None:
             continue
-        at = f'{where}:{ln}'
         for rule in cfg.forbid:
             if rule['rx'].search(line):
                 plan.err('E-FORBID', at, rule['message'], step)
@@ -1574,7 +1686,7 @@ def check_decisions(plan):
         if meaning is None:
             plan.err('E-DECISION-STATUS', 'decisions.toml',
                      f'{did}: status {st!r} not in {sorted(cfg.decisions["status"])}')
-        who, implied = e.get('decided_by'), cfg.decisions['decided_by'].get(st)
+        who, implied = e.get('decided_by'), cfg.decisions['decided_by'].get(st) if isinstance(st, str) else None
         if who is not None and who not in deciders:
             plan.err('E-DECISION-FIELD', 'decisions.toml', f'{did}: decided_by {who!r} not in {deciders}')
         elif who is not None and implied and who != implied:
@@ -1582,9 +1694,10 @@ def check_decisions(plan):
                      f'{did}: decided_by {who!r}, but the status {st!r} says {implied!r}')
         if meaning != 'replaced':
             continue
-        if e.get('superseded_by') not in plan.decisions:
-            plan.err('E-DECISION-SUPERSEDED-BY', 'decisions.toml',
-                     f'{did}: superseded_by {e.get("superseded_by")!r} is not a decision')
+        nxt = e.get('superseded_by')
+        if not isinstance(nxt, str) or nxt not in plan.decisions:
+            plan.err('E-DECISION-SUPERSEDED-BY', 'decisions.toml', f'{did}: superseded_by is missing' if nxt is None
+                     else f'{did}: superseded_by {nxt!r} is not a decision')
             continue
         chain = plan.chain(did)
         end = chain[-1]
@@ -1677,23 +1790,74 @@ def check_globs(plan, sid, e, where, folders, tree):
 
 
 def dependency_cycles(plan):
-    """The cycles of depends_on (graphlib), each as a path that starts and ends at the same step and reads 'depends
-    on' (T-1 → T-2 → T-1), starting at its step that comes first in the plan. Cycles that share a step are reported
-    as one."""
+    """The cycles of depends_on: one per group of steps that depend on each other in a circle (a strongly connected
+    group, found in one pass, Tarjan's algorithm), as a closed path that reads 'depends on' (T-1 → T-2 → T-1), starts
+    at the group's step that comes first in the plan and passes every step of the group (two cycles that share a
+    step are one group, T-1 → T-2 → T-3 → T-2 → T-1); a step that depends on itself is a group of one. In plan
+    order."""
     order = plan.ordered_step_ids()
     pos = {s: i for i, s in enumerate(order)}
-    graph = {s: str_list(plan.entry(s), 'depends_on') for s in order}
+    graph = {s: [d for d in str_list(plan.entry(s), 'depends_on') if d in pos] for s in order}
+    index, low, on, stack, work, groups = {}, {}, set(), [], [], []
+
+    def visit(v):
+        index[v] = low[v] = len(index)
+        stack.append(v)
+        on.add(v)
+        work.append([v, 0])
+
+    for root in order:
+        if root in index:
+            continue
+        visit(root)
+        while work:
+            item = work[-1]
+            v, deps = item[0], graph[item[0]]
+            if item[1] < len(deps):
+                w = deps[item[1]]
+                item[1] += 1
+                if w not in index:
+                    visit(w)
+                elif w in on:
+                    low[v] = min(low[v], index[w])
+                continue
+            work.pop()
+            if work:
+                low[work[-1][0]] = min(low[work[-1][0]], low[v])
+            if low[v] == index[v]:
+                group = []
+                while not group or group[-1] != v:
+                    group.append(stack.pop())
+                    on.discard(group[-1])
+                if len(group) > 1 or v in graph[v]:
+                    groups.append(set(group))
+
+    def shortest(src, group, target):
+        """The shortest path src → ... → a step of group for which target(step) holds (at least one step on)."""
+        came, todo = {}, [src]
+        for x in todo:
+            for d in graph[x]:
+                if d in group and d not in came:
+                    came[d] = x
+                    if target(d):
+                        path = [d]
+                        while path[-1] != src or len(path) == 1:
+                            path.append(came[path[-1]])
+                        return path[::-1]
+                    todo.append(d)
+        raise AssertionError('a strongly connected group without a path')       # never: the group is connected
+
     cycles = []
-    while True:
-        try:
-            graphlib.TopologicalSorter(graph).prepare()
-            return cycles
-        except graphlib.CycleError as e:
-            path = list(reversed(e.args[1]))[:-1]          # graphlib walks from a step to the steps that need it
-            i = min(range(len(path)), key=lambda k: pos.get(path[k], len(pos)))
-            path = path[i:] + path[:i]
-            cycles.append(path + path[:1])
-            graph = {s: [d for d in ds if d not in path] for s, ds in graph.items() if s not in path}
+    for group in sorted(groups, key=lambda g: min(pos[s] for s in g)):
+        first = min(group, key=pos.get)
+        path, seen = [first], {first}
+        while len(seen) < len(group):
+            step = shortest(path[-1], group, lambda d: d not in seen)
+            path += step[1:]
+            seen.update(step)
+        path += shortest(path[-1], group, lambda d: d == first)[1:]
+        cycles.append(path)
+    return cycles
 
 
 def check_schedule(plan, only, run_of):
@@ -1707,7 +1871,7 @@ def check_schedule(plan, only, run_of):
             if isinstance(s, str):
                 pos.setdefault(s, (i, j))
     for sid, e in plan.steps.items():
-        if only and e.get('stage') not in only:
+        if only and not in_stages(e, only):
             continue
         where = f'steps/{e["_file"]}'
         active = e.get('status') not in CLOSED
@@ -1733,7 +1897,7 @@ def check_schedule(plan, only, run_of):
             check_needs(plan, st, f'stages/{st["_file"]}', '', True)
     for path in dependency_cycles(plan):
         steps = [s for s in path[:-1] if s in plan.steps]
-        if steps and (not only or any(plan.steps[s].get('stage') in only for s in steps)):
+        if steps and (not only or any(in_stages(plan.steps[s], only) for s in steps)):
             plan.err('E-DEP-CYCLE', f'steps/{plan.steps[steps[0]]["_file"]}', f'depends on itself through a cycle: '
                                                                               f'{" → ".join(path)}', steps[0])
 
@@ -1757,7 +1921,7 @@ def cmd_check(plan, args):
     run_of = {}
     for r in plan.runs_in_order():     # plan order, whatever the order of the [[run]] tables
         rid, where = r.get('id'), f'stages/{r["_file"]}'
-        if r.get('stage') not in plan.stages:
+        if r.get('stage') not in plan.stages and 'stage' not in r.get('_bad', ()):
             plan.err('E-RUN-STAGE', where, f'run {rid} has unknown stage {r.get("stage")!r}')
         for s in r.get('steps', []):
             if s not in plan.all_ids():
@@ -1770,9 +1934,14 @@ def cmd_check(plan, args):
             plan.warn('W-DONE-NO-RUN', done_file, f'{sid}: in no run', sid)
     # steps
     only = set(args.stage or [])
+    known = set(plan.stages) | {e.get('stage') for e in plan.steps.values() if isinstance(e.get('stage'), str)}
+    unknown = sorted(only - known, key=natural_key)
+    if unknown:
+        raise Fatal(EXIT_USAGE, f'check --stage {" ".join(unknown)}: no such stage (the stages: '
+                                f'{", ".join(sorted(known, key=natural_key)) or "none"})')
     folders, tree = plan_folders(plan), work_tree(plan)
     for sid, e in plan.steps.items():
-        if only and e.get('stage') not in only:
+        if only and not in_stages(e, only):
             continue
         where = f'steps/{e["_file"]}'
         if not cfg.step_id_rx.fullmatch(str(sid)):
@@ -1782,7 +1951,7 @@ def cmd_check(plan, args):
         if run_of.get(sid) != e.get('run'):
             plan.err('E-RUN-MISMATCH', where, f'run = {e.get("run")} but the stages list it in run {run_of.get(sid)}',
                      sid)
-        r = plan.runs.get(e.get('run'))
+        r = plan.runs.get(e.get('run')) if is_type('int', e.get('run')) else None
         if r and r.get('stage') != e.get('stage'):
             plan.err('E-STAGE-MISMATCH', where, f'stage {e.get("stage")} but run {e.get("run")} belongs to '
                                                 f'{r.get("stage")}', sid)
@@ -1909,13 +2078,13 @@ def cmd_ready(plan, args):
     for sid in shown:
         e, blockers = plan.steps[sid], plan.blockers(sid)
         mark = 'READY  ' if not blockers else 'blocked'
-        hours = e.get('hours', ['?', '?'])
-        line = f'{mark} {sid:12} run {e.get("run")}  {e.get("title")}  ({hours[0]}-{hours[-1]} h)'
+        low, high = hours_pair(e) or ('?', '?')
+        line = f'{mark} {sid:12} run {e.get("run")}  {e.get("title")}  ({low}-{high} h)'
         waits = [b.id for b in blockers if b.kind in ('dep', 'waits')]
         if waits:
             line += f'  waits for: {", ".join(waits)}'
         if e.get('needs'):
-            line += f'  needs: {"; ".join(e["needs"])}'
+            line += f'  needs: {"; ".join(str(x) for x in as_list(e["needs"]))}'
         print(line)
         plain = {f'dependency {d} is open' for d in waits} | {f'dependency {d} is in progress' for d in waits}
         more = [b for b in blockers if b.reason not in plain]      # 'waits for' says all there is about these
@@ -1932,9 +2101,8 @@ def brief_json(plan, sid):
     the later steps that depend on it (in plan order)."""
     cfg, e = plan.cfg, plan.steps[sid]
     decisions = []
-    for d in e.get('decisions', []):
-        did = plan.aliases.get(d, d)
-        x = plan.decisions.get(did)
+    for d in as_list(e.get('decisions')):
+        did, x = plan.decision_named(d)
         decisions.append({'name': d, 'id': did if x else None, 'value': x.get('value') if x else None,
                           'status': x.get('status') if x else None, 'date': x.get('date') if x else None,
                           'decided_by': plan.decided_by(did) if x else None,
@@ -1944,8 +2112,8 @@ def brief_json(plan, sid):
         sec = cfg.section(spec['ref'])
         if sec is not None and e.get(f):
             texts = plan.sections.get(sec['id'], {})
-            sections += [{'section': sec['id'], 'field': f, 'number': n, 'text': texts.get(n)}
-                         for n in (e[f] if isinstance(e[f], list) else [e[f]])]
+            sections += [{'section': sec['id'], 'field': f, 'number': n, 'text': section_text(texts, n)}
+                         for n in as_list(e[f])]
     return dict(
         step=dict(step_json(plan, sid), commit=e.get('commit') or None),
         preamble=cfg.brief['preamble'] or None,
@@ -1953,7 +2121,7 @@ def brief_json(plan, sid):
         needs=e.get('needs', []),
         **readiness_json(plan, sid, e.get('status') in CLOSED),
         depends_on=[{'id': d, 'title': plan.entry(d).get('title'), 'status': plan.status(d),
-                     'commit': plan.entry(d).get('commit') or None} for d in e.get('depends_on', []) or []],
+                     'commit': plan.entry(d).get('commit') or None} for d in as_list(e.get('depends_on'))],
         decisions=decisions,
         sections=sections,
         may_change=e.get('may_change', []), tests=e.get('tests', []), stop_rules=e.get('stop_rules', []),
@@ -1983,7 +2151,7 @@ def cmd_brief(plan, args):
     print(f'Hours: {e.get("hours")}' + ''.join(f'   {spec["brief"]}: {e.get(f)}'
                                                for f, spec in cfg.fields.items() if spec['brief']))
     if e.get('needs'):
-        print('Outside prerequisites: ' + '; '.join(e['needs']))
+        print('Outside prerequisites: ' + '; '.join(str(x) for x in as_list(e['needs'])))
     if e.get('status') not in CLOSED:
         r = plan.readiness(args.step)
         for label, items in (('Blocked by', r.blockers), ('Note', r.notes), ('Gate', r.gates)):
@@ -1991,19 +2159,18 @@ def cmd_brief(plan, args):
                 print(f'{label}: {b.reason}{plan.external_title(b)}')
     empty = cfg.brief_empty
     print('\n## Depends on')
-    deps = e.get('depends_on', []) or []
+    deps = as_list(e.get('depends_on'))
     if not deps:
         print(f'- {empty["depends_on"]}')
     for d in deps:
-        c = (plan.steps.get(d) or plan.done.get(d) or {}).get('commit', '')
-        print(f'- {d} {plan.title(d)}: {plan.status(d)}{" at " + c if c else ""}')
+        c = plan.entry(d).get('commit', '')
+        print(f'- {d} {plan.title(d)}: {plan.status(d)}{" at " + c if c and isinstance(c, str) else ""}')
     print('\n## Decisions this step relies on (binding values)')
-    ids = list(e.get('decisions', []))
+    ids = as_list(e.get('decisions'))
     if not ids:
         print(f'- {empty["decisions"]}')
     for d in ids:
-        did = plan.aliases.get(d, d)
-        x = plan.decisions.get(did)
+        did, x = plan.decision_named(d)
         if not x:
             print(f'- {d}: UNKNOWN (not in decisions.toml)')
             continue
@@ -2014,14 +2181,15 @@ def cmd_brief(plan, args):
             continue
         print(f'\n## {sec["title"]}')
         texts = plan.sections.get(sec['id'], {})
-        for n in (e[f] if isinstance(e[f], list) else [e[f]]):
-            print(texts.get(n, f'## {sec["prefix"]}{n}: MISSING in {sec["file"]}'))
+        for n in as_list(e[f]):
+            print(section_text(texts, n) or f'## {sec["prefix"]}{n}: MISSING in {sec["file"]}')
             print()
     print('\n## May change')
-    for g in e.get('may_change', []) or [empty['may_change']]:
+    for g in as_list(e.get('may_change')) or [empty['may_change']]:
         print(f'- {g}')
-    print('\n## Tests\n' + ('\n'.join(f'- {t}' for t in e.get('tests', [])) or f'- {empty["tests"]}'))
-    print('\n## Stop rules\n' + ('\n'.join(f'- {s}' for s in e.get('stop_rules', [])) or f'- {empty["stop_rules"]}'))
+    print('\n## Tests\n' + ('\n'.join(f'- {t}' for t in as_list(e.get('tests'))) or f'- {empty["tests"]}'))
+    print('\n## Stop rules\n' + ('\n'.join(f'- {s}' for s in as_list(e.get('stop_rules'))) or
+                                  f'- {empty["stop_rules"]}'))
     for f, spec in cfg.fields.items():
         v = e.get(f)
         if spec['brief_section'] and v:
@@ -2091,7 +2259,7 @@ def cmd_affects(plan, args):
         kind, head = 'decision', f'{did} = {d.get("value")} ({d.get("status")}): {d.get("meaning")}'
         target = {'id': did, 'value': d.get('value'), 'status': d.get('status'), 'meaning': d.get('meaning')}
         steps = [sid for sid in plan.ordered_step_ids() if sid in plan.steps and
-                 (did in [plan.aliases.get(i, i) for i in plan.steps[sid].get('decisions', [])]
+                 (did in [plan.aliases.get(i, i) for i in str_list(plan.steps[sid], 'decisions')]
                   or did in plan.mentioned(plan.steps[sid]))]
     elif x in plan.externals:
         xe = plan.externals[x]
@@ -2099,11 +2267,12 @@ def cmd_affects(plan, args):
         kind, head = 'external', f'{x} = {xe.get("status")} ({mode}): {xe.get("title")}'
         target = {'id': x, 'title': xe.get('title'), 'kind': xe.get('kind'), 'status': xe.get('status'), 'mode': mode}
         steps = external_users(plan, x)
-    elif sec is not None:
+    elif sec is not None and (n in plan.sections.get(sec['id'], {}) or x not in plan.all_ids()):
         title = plan.sections.get(sec['id'], {}).get(n)
-        kind, head = 'section', (title or f'{x} missing').split('\n')[0]
-        target = {'section': sec['id'], 'number': n, 'title': title.split('\n')[0].lstrip('#').strip() if title
-                  else None}
+        if title is None:
+            return refuse(plan, args, [error('E-ID-UNKNOWN', '', f'{x}: {sec["name"]} {n} is not in {sec["file"]}')])
+        kind, head = 'section', title.split('\n')[0]
+        target = {'section': sec['id'], 'number': n, 'title': title.split('\n')[0].lstrip('#').strip()}
         fields = plan.section_fields(sec['id'])
         steps = [sid for sid in plan.ordered_step_ids() if sid in plan.steps and
                  any(n in (v if isinstance(v, list) else [v]) for v in (plan.steps[sid].get(f) for f in fields))]
@@ -2155,8 +2324,9 @@ def cmd_run(plan, args):
     rows, lo, hi = [], 0.0, 0.0
     for s in r.get('steps', []):
         e = plan.entry(s)
-        h = e.get('hours') or [0, 0]
-        lo, hi = lo + h[0], hi + h[1]
+        h = hours_pair(e) or (('?', '?') if e.get('hours') else (0, 0))
+        if h[0] != '?':
+            lo, hi = lo + h[0], hi + h[1]
         rows.append((s, e, h, not e or plan.status(s) in CLOSED))
     if args.json:
         return json_out('run', plan.cfg.findings, {
@@ -2169,7 +2339,7 @@ def cmd_run(plan, args):
     print(f'Run {args.n} ({r.get("stage")}): {r.get("title")}')
     for s, e, h, closed in rows:
         extra = ''.join(f'  {f}: {e[f]}' for f in shown if e.get(f) and e.get(f) != 'none')
-        print(f'  {s:12} {plan.status(s):11} {e.get("kind", ""):9} {h[0]}-{h[1]} h  {e.get("title", "")}{extra}')
+        print(f'  {s:12} {plan.status(s):11} {str(e.get("kind", "")):9} {h[0]}-{h[1]} h  {e.get("title", "")}{extra}')
         if not closed:
             for x in readiness_lines(plan, s, 15):
                 print(x)
@@ -2360,6 +2530,9 @@ def cmd_graph(plan, args):
     """The typed graph on stdout: text (nodes with their edges), --json (the envelope with nodes and edges) or
     --mermaid (one flowchart per stage). With --out DIR it writes DIR/graph.json (what --json prints) and DIR/graph.md
     (what --mermaid prints) instead and says so; without --out it writes nothing."""
+    if args.mermaid and not args.out and not args.json:
+        print(graph_mermaid(plan))     # the flowcharts need no typed graph
+        return EXIT_OK
     nodes, edges = plan_graph(plan)
     data = {'nodes': list(nodes.values()), 'edges': [{'from': f, 'to': t, 'type': k} for f, t, k in edges]}
     if args.out:
@@ -2555,20 +2728,21 @@ def edit_front_matter(text, changes, rel):
     other byte kept: a key's value is replaced where it stands, whatever its form (a string in any of TOML's four
     forms, an array over several lines, ...), and a missing key gets a line of its own at the end of the top level
     (before the first table). The new front matter is parsed again: unless exactly the keys of changes changed, to
-    exactly their values, Fatal (exit 3) and nothing is written. Returns the new text."""
+    exactly their values, Fatal (exit 3) and nothing is written. Returns the new text. An added line ends as the
+    file's lines end ('\\r\\n' when the file has one, else '\\n')."""
     m = FM_RE.match(text)
     if not m:
         raise Fatal(EXIT_REFUSED, f'{rel}: no +++ front matter at the top; nothing was written')
-    fm = m.group(1)
+    fm, nl = m.group(1), line_end(text)
     old = parse_toml(fm, rel, 2)
     try:
         pairs, end = toml_top_level(fm)
         new = fm
         added = [f'{toml_key(k)} = {toml_value(v)}' for k, v in changes.items() if k not in pairs]
         if added and end < len(fm):
-            new = new[:end] + ''.join(a + '\n' for a in added) + new[end:]
+            new = new[:end] + ''.join(a + nl for a in added) + new[end:]
         elif added:
-            new += ('\n' if new and not new.endswith('\n') else '') + '\n'.join(added)
+            new += (nl if new and not new.endswith('\n') else '') + nl.join(added)
         for k in sorted((k for k in changes if k in pairs), key=lambda k: -pairs[k][0]):
             start, stop = pairs[k]
             new = new[:start] + toml_value_as(new[start:stop], changes[k]) + new[stop:]
@@ -2584,12 +2758,31 @@ def edit_front_matter(text, changes, rel):
     return text[:m.start(1)] + new + text[m.end(1):]
 
 
-def append_change_log(text, line):
-    """text with line at the end of its '## Change log' section (v0's layout: the section is added at the end of
-    the file when there is none)."""
-    if '\n## Change log' not in text:
-        text = text.rstrip('\n') + '\n\n## Change log\n'
-    return text.rstrip('\n') + '\n' + line + '\n'
+def line_end(text):
+    """How a text's lines end: '\\r\\n' when it holds one, else '\\n'."""
+    return '\r\n' if '\r\n' in text else '\n'
+
+
+CHANGE_LOG = re.compile(r'^## Change log', re.M)
+NEXT_HEADING = re.compile(r'^#{1,2} ', re.M)
+LAST_TEXT_LINE = re.compile(r'\n(?:[ \t]*\r?\n)*\Z')      # the line end after which only blank lines follow
+
+
+def append_change_log(text, line, start=0):
+    """text with line as the last line of its '## Change log' section (searched for from start, the step's text after
+    its front matter): right after the section's last line that is not blank, before the blank lines and the next
+    heading of level 1 or 2. A section that ends the file ends with the new line; without a section, v0's layout: the
+    section is added at the end of the file. The new lines end as the file's lines end."""
+    nl = line_end(text)
+    head = CHANGE_LOG.search(text, start)
+    if head is None:
+        return text.rstrip('\r\n') + nl + nl + '## Change log' + nl + line + nl
+    eol = text.find('\n', head.end())
+    nxt = NEXT_HEADING.search(text, eol + 1) if eol >= 0 else None
+    if nxt is None:
+        return text.rstrip('\r\n') + nl + line + nl
+    cut = LAST_TEXT_LINE.search(text, 0, nxt.start()).start() + 1
+    return text[:cut] + line + nl + text[cut:]
 
 
 SHA_ARG = re.compile(r'[0-9a-f]{7,64}')
@@ -2641,7 +2834,7 @@ def cmd_done(plan, args):
         raise Fatal(EXIT_USAGE, f'done {sid}: --force needs a reason')
     rel = f'steps/{e["_file"]}'
     path = plan.path('steps', e['_file'])
-    text = read_text(path, rel)        # the file as it is now
+    text = read_text(path, rel, raw=True)          # the file as it is now, every byte of it
     m = FM_RE.match(text)
     fm = parse_toml(m.group(1), rel, 2) if m else {}
     old = fm.get('commit')
@@ -2657,7 +2850,8 @@ def cmd_done(plan, args):
     line = f'- {datetime.date.today().isoformat()}: done at {sha}' + (f' ({note})' if note else '')
     if refusals:
         line += f' [forced: {reason}; ' + '; '.join(f'{f.code} {f.msg}' for f in refusals) + ']'
-    write_text_atomic(path, append_change_log(edit_front_matter(text, {'status': 'done', 'commit': sha}, rel), line))
+    text = edit_front_matter(text, {'status': 'done', 'commit': sha}, rel)
+    write_text_atomic(path, append_change_log(text, line, FM_RE.match(text).start(2)))
     if not args.quiet:
         print(f'{sid}: done at {sha}')
     return EXIT_OK
@@ -2674,8 +2868,14 @@ def cmd_snapshot(plan, args):
     os.makedirs(history, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix='.snapshot-', suffix='.tmp', dir=history)
     try:
-        shutil.copytree(plan.root, tmp, dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns('.history', 'graph', 'archive'))
+        try:
+            shutil.copytree(plan.root, tmp, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns('.history', 'graph', 'archive'))
+        except shutil.Error as e:      # its message is the list of every file that failed: one line instead
+            failed = [x for x in (e.args[0] if e.args and isinstance(e.args[0], list) else []) if len(x) == 3]
+            first = f'; the first: {failed[0][0]} ({failed[0][2]})' if failed else f' ({e})'
+            raise Fatal(EXIT_ENV, f'snapshot {args.label}: {len(failed) or "some"} files could not be copied{first}; '
+                                  f'nothing was kept') from None
         n = 1
         while True:
             dst = os.path.join(history, base if n == 1 else f'{base}-{n}')
@@ -2751,8 +2951,22 @@ def parser():
     return ap
 
 
+def internal_error(e):
+    """The one line main() prints for an exception no command expects (a defect of plan.py): its type, its message
+    and the line of plan.py where it happened."""
+    here = [f for f in traceback.extract_tb(e.__traceback__) if os.path.abspath(f.filename) == os.path.abspath(
+        __file__)]
+    place = f' (plan.py line {here[-1].lineno}, in {here[-1].name})' if here else ''
+    return f'plan.py: internal error: {type(e).__name__}: {e}{place}; please report it'
+
+
 def main(argv=None):
-    """Run one command; returns its exit code (2 for a usage error, as argparse reports it on stderr)."""
+    """Run one command; returns its exit code (2 for a usage error, as argparse reports it on stderr). Results and
+    diagnostics are written as UTF-8 whatever the locale says. An exception no command expects prints one line
+    (internal_error) and exits 4, never 1 (findings), so a script can tell a defect of the tool from findings."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure') and (stream.encoding or '').lower().replace('-', '') != 'utf8':
+            stream.reconfigure(encoding='utf-8', errors=stream.errors)
     try:
         args = parser().parse_args(argv)
     except SystemExit as e:            # argparse: a usage error (2), or -h (0)
@@ -2772,6 +2986,9 @@ def main(argv=None):
         return e.code
     except OSError as e:               # a file the command needs cannot be written (or read): the environment
         print(f'plan.py: {e}', file=sys.stderr)
+        return EXIT_ENV
+    except Exception as e:             # a defect of plan.py: one line, and an exit code that is no finding
+        print(internal_error(e), file=sys.stderr)
         return EXIT_ENV
 
 

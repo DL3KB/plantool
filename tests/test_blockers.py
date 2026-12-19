@@ -5,6 +5,7 @@ import io
 import json
 import random
 import re
+import time
 from pathlib import Path
 
 from plantest import (PLAN_PY, PlanTestCase, call_plan, counts, findings, load_module, naming, plan_args,
@@ -211,7 +212,8 @@ class ScheduleOrder(PlanTestCase):
 
 
 class Cycles(PlanTestCase):
-    """Cycles of depends_on, found with graphlib: one error per cycle, with its path."""
+    """Cycles of depends_on: one error per group of steps that depend on each other in a circle (a strongly
+    connected group), with a path through all of them."""
 
     def plan_with(self, deps):
         """d6 with these depends_on lists (step: [ids]) and every step open."""
@@ -241,6 +243,40 @@ class Cycles(PlanTestCase):
             'steps/T-1.md: depends on itself through a cycle: T-1 → T-1',
             'steps/T-2.md: depends on itself through a cycle: T-2 → T-3 → T-2',
             'steps/T-4.md: depends on itself through a cycle: T-4 → T-6 → T-4'])
+
+    def test_two_cycles_that_share_a_step_are_one_error_naming_every_step(self):
+        """T-4 → T-6 → T-4 and T-6 → T-3 → T-6 share T-6: one finding whose path passes T-4, T-6 and T-3 (the run 1
+        review's BEH-7: the second cycle's T-3 got no E-DEP-CYCLE)."""
+        plan = self.plan_with({'T-1': [], 'T-2': [], 'T-3': ['T-6'], 'T-4': ['T-6'], 'T-6': ['T-4', 'T-3'],
+                               'T-5': []})
+        self.assertEqual(self.cycle_errors(plan),
+                         ['steps/T-3.md: depends on itself through a cycle: T-3 → T-6 → T-4 → T-6 → T-3'])
+        cycles = PLAN.dependency_cycles(load(plan))
+        self.assertEqual([sorted(set(c)) for c in cycles], [['T-3', 'T-4', 'T-6']])
+
+    def test_many_cycles_in_one_pass(self):
+        """1,000 disjoint two-step cycles and a chain of 2,000 steps: 1,000 paths, each in plan order, found in one
+        pass (the earlier search ran graphlib once per cycle: quadratic, the run 1 review's SAF-6)."""
+        class Steps:
+            def __init__(self, deps):
+                self.deps = deps
+
+            def ordered_step_ids(self):
+                return list(self.deps)
+
+            def entry(self, sid):
+                return {'depends_on': self.deps.get(sid, [])}
+
+        deps = {}
+        for n in range(1000):
+            deps[f'A-{n}'], deps[f'B-{n}'] = [f'B-{n}'], [f'A-{n}']
+        for n in range(2000):
+            deps[f'C-{n}'] = [f'C-{n + 1}'] if n < 1999 else []
+        t = time.perf_counter()
+        cycles = PLAN.dependency_cycles(Steps(deps))
+        took = time.perf_counter() - t
+        self.assertEqual(cycles, [[f'A-{n}', f'B-{n}', f'A-{n}'] for n in range(1000)])
+        self.assertLess(took, 1.0)
 
     def test_the_steps_of_a_cycle_are_blocked_and_ready_still_answers(self):
         plan = self.plan_with({'T-1': ['T-2'], 'T-2': ['T-1'], 'T-5': [], 'T-6': []})
@@ -615,7 +651,18 @@ def brute_readiness(m, sid):
     return kinds, notes, gates
 
 
+def shared(plan, *argv):
+    """A read command on an already loaded plan, in this process: its stdout."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        PLAN.COMMANDS[argv[0]](plan, plan_args(*argv))
+    return out.getvalue()
+
+
 class BruteForce(PlanTestCase):
+    """ready against its definition on 200 seeded random plans (PLAN.md PT-5). Each plan is loaded once; ready and
+    ready --all run on that load (the read commands only read it), and the first plan also through the command
+    line's main() for comparison."""
     PLANS = 200
     SEED = 20261218
 
@@ -634,7 +681,7 @@ class BruteForce(PlanTestCase):
                     continue
                 kinds, notes, gates = brute_readiness(m, sid)
                 r = loaded.readiness(sid)
-                with self.subTest(plan=n, step=sid):
+                with self.subTest(seed=self.SEED, plan=n, step=sid):
                     self.assertEqual(({b.kind for b in r.blockers}, {b.id for b in r.notes}, {b.id for b in r.gates}),
                                      (kinds, notes, gates))
                 mark = 'blocked' if kinds else 'READY'
@@ -643,18 +690,18 @@ class BruteForce(PlanTestCase):
                     seen[key] += 1
                 seen['READY with a note'] += not kinds and bool(notes)
                 seen['READY with a gate'] += not kinds and bool(gates)
-            with self.subTest(plan=n):
-                res = call_plan(plan, 'ready', '--all')
-                self.assertEqual(res.code, 0, res.text)
-                got = [tuple(line.split()[:2]) for line in res.out.splitlines()
-                       if line.startswith(('READY ', 'blocked '))]
-                self.assertEqual(got, expected, res.out)
-                res = call_plan(plan, 'ready')
+            with self.subTest(seed=self.SEED, plan=n):
+                out = shared(loaded, 'ready', '--all')
+                if n == 0:
+                    self.assertEqual(call_plan(plan, 'ready', '--all'), (0, out, ''))
+                got = [tuple(line.split()[:2]) for line in out.splitlines() if line.startswith(('READY ', 'blocked '))]
+                self.assertEqual(got, expected, out)
+                out = shared(loaded, 'ready')
                 ready = [sid for mark, sid in expected if mark == 'READY']
-                self.assertEqual([line.split()[1] for line in res.out.splitlines() if line.startswith('READY ')],
-                                 ready, res.out)
+                self.assertEqual([line.split()[1] for line in out.splitlines() if line.startswith('READY ')],
+                                 ready, out)
                 if not ready:
-                    self.assertEqual(res.out, 'nothing ready\n')
+                    self.assertEqual(out, 'nothing ready\n')
         for key, count in seen.items():         # every path of the definition is taken, both answers often
-            with self.subTest(case=key):
+            with self.subTest(seed=self.SEED, case=key):
                 self.assertGreaterEqual(count, 60 if key in ('READY', 'blocked') else 10, seen)

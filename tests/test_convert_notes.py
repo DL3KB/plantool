@@ -37,8 +37,11 @@ NOTES = [
 
 
 class Notes(PlanTestCase):
+    """convert/notes.py in this process (its main(argv), as plan.py's); MalformedNotes in test_writes.py runs it as a
+    separate process."""
+
     def notes(self, plan, *args):
-        return run_plan(plan, *args, tool=CONVERT_NOTES)
+        return self.plan(plan, *args, tool=CONVERT_NOTES)
 
     def setUp(self):
         self.plan_dir = self.fixture('two-step')
@@ -111,6 +114,16 @@ class Notes(PlanTestCase):
         self.assertEqual(len(res.out.splitlines()), 2, res.text)        # Global rules#1 only
         res = self.notes(self.plan_dir, 'check', '--field', 'tests')
         self.assertIn('note T-1#1 (From T-0, old line 10): neither merged', res.out)
+
+    def test_step_files_with_crlf_line_ends(self):
+        """As plan.py, notes.py reads a step file whose lines end in '\\r\\n' (it read none such: 'no +++ front
+        matter')."""
+        self.write_coverage(['T-1#1', 'Stage S1 review#1'], {'a': [('Global rules#1', 'kept in the rules')],
+                                                             'b': [('Run 2 finishing#1', 'bought already')]})
+        for p in [self.plan_dir / 'steps' / 'T-2.md', *self.plan_dir.glob('dropped-*.md')]:
+            p.write_bytes(p.read_bytes().replace(b'\n', b'\r\n'))
+        res = self.notes(self.plan_dir, 'check')
+        self.assertEqual((res.code, res.out, res.err), (0, '4 notes; 0 errors\n', ''))
 
     def test_plan_py_ignores_notes(self):
         """The core knows no notes: an uncovered note is no finding of plan.py check."""

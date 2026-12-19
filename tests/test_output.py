@@ -8,12 +8,19 @@ import json
 import random
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import tomllib
+import unittest
 from pathlib import Path
 from typing import NamedTuple
+from unittest import mock
 
-from plantest import FIXTURES, PlanTestCase, Result, call_plan, read_front_matter, run_plan, tree_bytes
+from plantest import (FIXTURES, PLAN_PY, PlanTestCase, Result, call_plan, clean_env, load_module, read_front_matter,
+                      run_many, run_plan, tree_bytes)
+
+PLAN = load_module(PLAN_PY)
 
 # ---------------------------------------------------------------- the validator
 
@@ -272,7 +279,10 @@ class JsonShape(FixtureCopies):
                 self.assertEqual(call_plan(plan, '--json', *args), call_plan(plan, *args, '--json'))
 
     def test_the_json_agrees_with_the_text(self):
-        """ready, run, who, deps and affects name the same steps in the same order as text and as JSON."""
+        """ready, run, who, deps and affects name the same steps as text and as JSON; ready, run and who in the same
+        order. The text of deps and affects keeps v0's order (deps walks the dependencies, affects of a step lists
+        its dependents as found) and their JSON plan order (the order rule), so those two compare as sets; the
+        goldens pin both orders (deps-T-3.txt and deps-T-3.json)."""
         for fixture, calls in READ_CALLS.items():
             for args in calls:
                 if args[0] not in ('ready', 'run', 'who', 'deps', 'affects'):
@@ -334,14 +344,48 @@ class JsonShape(FixtureCopies):
 
 class ExitCodes(PlanTestCase):
     def test_argparse_errors_give_2(self):
+        """Each in this process (main() returns argparse's code); two of them also as separate processes, where
+        sys.exit(main()) gives the code."""
         plan = self.fixture('rich-sample')
-        for args in ((), ('nosuch',), ('ready', '--bogus'), ('brief',), ('run', 'x'), ('ready', '--run', 'x'),
-                     ('done', 'T-3', 'abc1234', '--json'), ('--json',), ('check', '--strict=1')):
+        cases = ((), ('nosuch',), ('ready', '--bogus'), ('brief',), ('run', 'x'), ('ready', '--run', 'x'),
+                 ('done', 'T-3', 'abc1234', '--json'), ('--json',), ('check', '--strict=1'))
+        for args in cases:
             with self.subTest(args=args):
                 res = self.plan(plan, *args)
                 self.assertEqual((res.code, res.out), (2, ''), res.text)
                 self.assertIn('usage: ', res.err)
                 self.assertNoTraceback(res)
+        for args in (cases[1], cases[6]):
+            with self.subTest(args=args, process=True):
+                res = self.cli(plan, *args)
+                self.assertEqual((res.code, res.out), (2, ''), res.text)
+                self.assertIn('usage: plan.py ', res.err)
+                self.assertNoTraceback(res)
+
+    def test_an_unknown_stage_is_a_usage_error(self):
+        """check --stage with a stage the plan does not have: exit 2 and the plan's stages, not a pass that checked
+        nothing (the run 1 review's BEH-5: a typo in the launch gate passed)."""
+        plan = self.fixture('rich-sample')
+        for args in (('check', '--stage', 'ZZ'), ('check', '--strict', '--stage', 'a'),
+                     ('check', '--stage', 'A', '--stage', 'B', '--json')):
+            with self.subTest(args=args):
+                res = self.plan(plan, *args)
+                self.assertEqual((res.code, res.out, res.err),
+                                 (2, '', f'plan.py: check --stage {args[-1] if args[-1] != "--json" else "B"}: no such '
+                                         f'stage (the stages: A)\n'))
+        res = self.plan(plan, 'check', '--stage', 'A')
+        self.assertEqual(res.code, 0, res.text)
+
+    def test_an_unexpected_exception_is_one_line_and_exit_4(self):
+        """A defect of plan.py: one line naming it and the place, exit 4 (not 1, which means findings), no JSON."""
+        plan = self.fixture('rich-sample')
+        with mock.patch.dict(PLAN.COMMANDS, ready=mock.Mock(side_effect=ZeroDivisionError('a defect'))):
+            for args in (('ready',), ('ready', '--json')):
+                with self.subTest(args=args):
+                    res = self.plan(plan, *args)
+                    self.assertEqual((res.code, res.out), (4, ''), res.text)
+                    self.assertRegex(res.err, r'\Aplan\.py: internal error: ZeroDivisionError: a defect \(plan\.py '
+                                              r'line \d+, in main\); please report it\n\Z')
 
     def test_an_unknown_step_or_run_is_a_usage_error(self):
         plan = self.fixture('rich-sample')
@@ -354,15 +398,31 @@ class ExitCodes(PlanTestCase):
                     self.assertEqual((res.code, res.out, res.err), (2, '', err))
 
     def test_an_unknown_id_exits_1(self):
+        """A section number the plan does not have is an unknown id too (the run 1 review's BEH-4: affects OC-99
+        printed 'OC-99 missing' and exited 0)."""
         plan = self.fixture('rich-sample')
         for args, msg in ((('deps', 'T-9'), 'T-9: no step file and no done.toml entry'),
-                          (('affects', 'Z9'), 'Z9: not a decision, external, own call (OC-<n>) or step')):
+                          (('affects', 'Z9'), 'Z9: not a decision, external, own call (OC-<n>) or step'),
+                          (('affects', 'OC-99'), 'OC-99: own call 99 is not in own-calls.md'),
+                          (('affects', 'OC-x'), 'OC-x: own call x is not in own-calls.md')):
             with self.subTest(args=args):
                 res = call_plan(plan, *args)
                 self.assertEqual((res.code, res.out, res.err), (1, '', f'ERROR: {msg}\n'))
                 doc = envelope(call_plan(plan, *args, '--json'), args[0])
                 self.assertEqual((doc['ok'], doc['data']), (False, None))
                 self.assertEqual(doc['errors'], [{'code': 'E-ID-UNKNOWN', 'where': '', 'step': '', 'msg': msg}])
+
+    def test_a_step_id_that_reads_as_a_missing_section_number_stays_a_step(self):
+        """With a section prefix that step ids share ('T-'), affects T-4 (no section 4) still answers for the step."""
+        plan = self.fixture('rich-sample')
+        toml = (plan / 'plan.toml').read_text(encoding='utf-8')
+        (plan / 'plan.toml').write_text(toml.replace('prefix = "OC-"', 'prefix = "T-"'), encoding='utf-8')
+        doc = envelope(call_plan(plan, 'affects', 'T-4', '--json'), 'affects')
+        self.assertEqual((doc['data']['type'], doc['data']['target']['id']), ('step', 'T-4'))
+        doc = envelope(call_plan(plan, 'affects', 'T-1', '--json'), 'affects')     # own call 1 exists: the section
+        self.assertEqual(doc['data']['type'], 'section')
+        res = call_plan(plan, 'affects', 'T-9')
+        self.assertEqual((res.code, res.err), (1, 'ERROR: T-9: own call 9 is not in own-calls.md\n'))
 
     def test_brief_of_a_step_with_an_ambiguous_name_as_json(self):
         res = call_plan(self.fixture('d3'), 'brief', 'T-1', '--json')
@@ -425,6 +485,25 @@ class ExitCodes(PlanTestCase):
                 doc = envelope(call_plan(plan, *args, '--json'), args[0])
                 self.assertEqual(doc['warnings'], [warn])
 
+    @unittest.skipUnless('en_US.ISO8859-1' in subprocess.run(['locale', '-a'], capture_output=True, text=True,
+                                                             errors='replace').stdout.split(),
+                         'the locale en_US.ISO8859-1 is missing')
+    def test_the_output_is_utf8_whatever_the_locale(self):
+        """Under a Latin-1 locale, check prints the same UTF-8 bytes as under a UTF-8 locale (the run 1 review's
+        TST-2: '„' in a message stopped plan.py with a UnicodeEncodeError, and -I ignores PYTHONIOENCODING)."""
+        plan = self.fixture('d2')
+        for args in (('check',), ('check', '--json')):
+            runs = {}
+            for loc in ('en_US.UTF-8', 'en_US.ISO8859-1'):
+                runs[loc] = subprocess.run([sys.executable, '-I', str(PLAN_PY), '--plan', str(plan), *args],
+                                           cwd=plan.parent, env=clean_env({'LC_ALL': loc, 'LANG': loc}),
+                                           capture_output=True, timeout=60)
+            with self.subTest(args=args):
+                utf8, latin = runs['en_US.UTF-8'], runs['en_US.ISO8859-1']
+                self.assertEqual((utf8.returncode, utf8.stderr), (1, b''))
+                self.assertIn('„'.encode('utf-8'), utf8.stdout)
+                self.assertEqual((latin.returncode, latin.stdout, latin.stderr), (1, utf8.stdout, b''))
+
     def test_quiet_leaves_out_summary_and_confirmation_lines(self):
         plan = self.fixture('two-step')
         self.assertEqual(tuple(call_plan(plan, 'check', '--quiet')), (0, '', ''))
@@ -462,7 +541,11 @@ def shuffle_front_matter(text, rng):
     return '+++\n' + '\n'.join(lines) + '\n+++\n' + body
 
 
-class SameBytes(PlanTestCase):
+class SameBytes(FixtureCopies):
+    """The read commands run on class-wide copies of the fixtures (FixtureCopies checks that they stay
+    byte-identical); the shuffled copies are new folders."""
+    NAMES = ('rich-sample', 'gates', 'd2', 'd3', 'd5', 'd6', 'globs', 'minor-ids')
+
     def shuffled_copy(self, name, seed):
         """A copy of a fixture written file by file in a shuffled order, with the [[...]] tables of its TOML files
         (plan.toml aside) and the front-matter lines of its steps shuffled: the same plan."""
@@ -484,15 +567,17 @@ class SameBytes(PlanTestCase):
         return dst
 
     def test_two_runs_give_identical_bytes(self):
-        """Separate processes (each with its own string hash seed): the same bytes, text and JSON."""
-        plan = self.fixture('rich-sample')
-        for args in (('check', '--json'), ('ready', '--all', '--json'), ('brief', 'T-3', '--json'),
-                     ('run', '1', '--json'), ('who', 'Assets/Scenes/Harbor.unity', '--json'), ('deps', 'T-4', '--json'),
-                     ('affects', 'D2', '--json'), ('graph', '--json'), ('graph',), ('graph', '--mermaid')):
+        """Two separate processes (each with its own string hash seed), each running every call through main():
+        the same bytes, text and JSON."""
+        plan = self.copies['rich-sample']
+        calls = [('check', '--json'), ('ready', '--all', '--json'), ('brief', 'T-3', '--json'), ('run', '1', '--json'),
+                 ('who', 'Assets/Scenes/Harbor.unity', '--json'), ('deps', 'T-4', '--json'),
+                 ('affects', 'D2', '--json'), ('graph', '--json'), ('graph',), ('graph', '--mermaid')]
+        first, second = (run_many([('--plan', plan) + args for args in calls], cwd=plan.parent) for _ in range(2))
+        for args, a, b in zip(calls, first, second):
             with self.subTest(args=args):
-                first = self.plan(plan, *args)
-                self.assertEqual(first.code, 0, first.text)
-                self.assertEqual(self.plan(plan, *args), first)
+                self.assertEqual(a.code, 0, a.text)
+                self.assertEqual(b, a)
 
     def test_shuffled_files_and_entries_give_identical_bytes(self):
         """The JSON of every read command, and the text of all of them but check (whose text lists findings as it
@@ -500,7 +585,7 @@ class SameBytes(PlanTestCase):
         front-matter lines are shuffled."""
         for fixture, calls in READ_CALLS.items():
             calls = [args + extra for args in calls for extra in ((), ('--json',)) if args[0] != 'check' or extra]
-            plain = {args: call_plan(FIXTURES / fixture, *args) for args in calls}
+            plain = {args: call_plan(self.copies[fixture], *args) for args in calls}
             for seed in (1, 2):
                 shuffled = self.shuffled_copy(fixture, seed)
                 for args in calls:
@@ -510,7 +595,7 @@ class SameBytes(PlanTestCase):
     def test_shuffled_entries_give_the_same_findings_in_json(self):
         """Fixtures with findings: check --json lists them in natural order, whatever the order of the entries."""
         for fixture in ('d2', 'd3', 'd5', 'd6', 'globs', 'minor-ids'):
-            plain = call_plan(FIXTURES / fixture, 'check', '--json')
+            plain = call_plan(self.copies[fixture], 'check', '--json')
             self.assertTrue(json.loads(plain.out)['errors'] or json.loads(plain.out)['warnings'], fixture)
             for seed in (3, 4):
                 with self.subTest(fixture=fixture, seed=seed):

@@ -10,6 +10,7 @@ import random
 import re
 import subprocess
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from plantest import (PLAN_PY, PlanTestCase, clean_env, counts, findings, load_module, make_repo, requires_git,
@@ -143,7 +144,8 @@ class Reading(PlanTestCase):
 class AgainstGit(PlanTestCase):
     """PT-6's stop rule: no mismatch with git. A scratch repository's index holds a seeded sample of paths (spaces,
     a non-ASCII letter, a few literal '*' and '?' in names); for each entry, git ls-files ':(glob)<entry>' lists the
-    same paths as the reading (a trailing '/' passed to git as '/**')."""
+    same paths as the reading (a trailing '/' passed to git as '/**'). The 150 git calls only read the index, so
+    they run side by side in a few threads."""
 
     def test_the_reading_agrees_with_git_ls_files(self):
         rng = random.Random(GIT_SEED)
@@ -170,13 +172,15 @@ class AgainstGit(PlanTestCase):
         blob = git('hash-object', '-w', '--stdin', data=b'').decode().strip()
         git('update-index', '--add', '--index-info', data=''.join(f'100644 {blob}\t{p}\n' for p in paths).encode())
         self.assertEqual(sorted(git('ls-files', '-z').decode().split('\0')[:-1]), paths)
+        with ThreadPoolExecutor(8) as pool:
+            listings = list(pool.map(lambda g: git('ls-files', '-z', '--', ':(glob)' + normal(g)), entries))
         mismatches = []
-        for g in entries:
-            listed = set(git('ls-files', '-z', '--', ':(glob)' + normal(g)).decode().split('\0')[:-1])
+        for g, listing in zip(entries, listings):
+            listed = set(listing.decode().split('\0')[:-1])
             ours = {p for p in paths if PLAN.glob_match(g, p)}
             if listed != ours:
                 mismatches.append((g, sorted(listed - ours)[:3], sorted(ours - listed)[:3]))
-        self.assertEqual(mismatches, [])
+        self.assertEqual(mismatches, [], f'seed {GIT_SEED}')
         self.assertEqual(len(entries), 150)
 
 
@@ -218,7 +222,7 @@ class AgainstTranslate(PlanTestCase):
                 cases += 1
                 if PLAN.glob_match(g, path) != expected:
                     mismatches.append((g, path, expected))
-        self.assertEqual(mismatches[:5], [])
+        self.assertEqual(mismatches[:5], [], f'seed {TRANSLATE_SEED}')
         self.assertEqual(cases, TRANSLATE_CASES)
         self.assertGreater(hits, TRANSLATE_CASES // 4)          # the sample matches often enough to mean something
 

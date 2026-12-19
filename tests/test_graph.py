@@ -1,11 +1,16 @@
 """The graph on demand, with typed nodes: defect 8 (fixture d8); graph's text, --json, --mermaid and --out (PT-8).
 
 PT-8 adapted the reader of the d8 tests to v1's interface: graph.json is the JSON envelope of `graph --json`, so the
-nodes and edges are in its data. What the tests assert is unchanged."""
+nodes and edges are in its data; the reader takes the older layout too (nodes and edges at the top), so that the two
+tests of defect 8 fail on the baseline for the defect itself, not for the envelope. What the tests assert is
+unchanged."""
 import json
 import os
+import shutil
+import tempfile
+from pathlib import Path
 
-from plantest import FIXTURES, PlanTestCase, call_plan, tree_bytes
+from plantest import FIXTURES, PlanTestCase, call_plan, run_plan, tree_bytes
 
 D8_NODES = ['step:T-1', 'step:T-2', 'decision:Q1', 'external:parts-delivery', 'glob:src/lamp/**', 'glob:src/stand/**',
             'test:LampTests', 'test:StandTests']
@@ -28,7 +33,8 @@ class GraphNodes(PlanTestCase):
         res = self.plan(self.fixture('d8'), 'graph', '--out', out)
         self.assertEqual(res.code, 0, res.text)
         with open(out / 'graph.json', encoding='utf-8') as f:
-            return json.load(f)['data']
+            doc = json.load(f)
+        return doc['data'] if 'schema' in doc else doc
 
     def test_every_edge_ends_at_a_node(self):
         """Fixed in PT-8 (defect 8): no dangling edge."""
@@ -75,6 +81,19 @@ class GraphOnDemand(PlanTestCase):
         self.assertEqual(tree_bytes(root), before)
         quiet = self.plan(plan, 'graph', '--out', out, '--quiet')
         self.assertEqual((quiet.code, quiet.out, quiet.err), (0, '', ''))
+
+    def test_a_relative_out_lands_next_to_the_plan_in_process_and_as_a_process(self):
+        """call_plan runs in the plan folder's parent, as a separate process does (the run 1 review's TST-7: it ran
+        in the working folder of the test run, the checkout, and a relative path landed there)."""
+        for call in (call_plan, run_plan):
+            with self.subTest(call=call.__name__):
+                root = self.tempdir()
+                plan = self.fixture('gates', parent=root)
+                here = sorted(os.listdir(os.getcwd()))
+                res = call(plan, 'graph', '--out', 'graph-out', '--quiet')
+                self.assertEqual((res.code, res.out, res.err), (0, '', ''))
+                self.assertEqual(sorted(os.listdir(root / 'graph-out')), ['graph.json', 'graph.md'])
+                self.assertEqual(sorted(os.listdir(os.getcwd())), here)
 
     def test_mermaid_draws_one_flowchart_per_stage_with_what_still_blocks_or_waits(self):
         """gates: stage S1 (T-1 and T-4 done, T-3 waits, T-2 behind the open gate model-blue) and stage S2 (PACK
@@ -154,12 +173,19 @@ class GraphOnDemand(PlanTestCase):
         self.assertIn('  step_T_1_2["T_1 Blue lantern hook cover"]:::open\n', mermaid)
 
     def test_every_fixture_graphs_without_a_dangling_edge(self):
+        """On a copy of every fixture, which stays byte-identical."""
+        root = Path(tempfile.mkdtemp(prefix='plantest-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        for fixture in sorted(p.name for p in FIXTURES.iterdir() if p.is_dir()):
+            shutil.copytree(FIXTURES / fixture, root / fixture)
+        before = tree_bytes(root)
         for fixture in sorted(p.name for p in FIXTURES.iterdir() if p.is_dir()):
             with self.subTest(fixture=fixture):
-                res = call_plan(FIXTURES / fixture, 'graph', '--json')
+                res = call_plan(root / fixture, 'graph', '--json')
                 self.assertEqual(res.code, 0, res.text)
                 g = json.loads(res.out)['data']
                 ids = [n['id'] for n in g['nodes']]
                 self.assertEqual(len(ids), len(set(ids)))
                 self.assertTrue(all(i.startswith(n['type'] + ':') for i, n in zip(ids, g['nodes'])))
                 self.assertEqual([e for e in g['edges'] if e['from'] not in ids or e['to'] not in ids], [])
+        self.assertEqual(tree_bytes(root), before)

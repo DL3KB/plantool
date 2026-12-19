@@ -32,7 +32,7 @@ import stat  # noqa: E402
 import tomllib  # noqa: E402
 
 NOTE_RE = re.compile(r'^(\s*)- (?:\*\*)?From\s+([^:]{1,80}?)(?:\*\*)?:')
-FM_RE = re.compile(r'\A\+\+\+[ \t]*\n(.*?)\n\+\+\+[ \t]*\n?(.*)\Z', re.S)
+FM_RE = re.compile(r'\A\ufeff?\+\+\+[ \t]*\n(.*?)\n\+\+\+[ \t]*\n?(.*)\Z', re.S)   # read_text gives '\n' line ends
 DROPPED_RE = re.compile(r'^- (.+?#\d+):\s*(.+)$')
 STEP_ID = r'[A-Z][A-Za-z]*-\d+[a-z]?'
 OWNER_LINE = r'^- \*\*((?:Stage|Run) \S+ review)'
@@ -51,14 +51,15 @@ class Malformed(Exception):
 
 
 def read_text(path, rel):
-    """A file's text (UTF-8); Malformed with the place of the first byte that is not UTF-8."""
+    """A file's text (UTF-8), with its line ends read as Python's text files read them ('\\r\\n' and '\\r' become
+    '\\n', as plan.py reads them); Malformed with the place of the first byte that is not UTF-8."""
     try:
         with open(path, 'rb') as f:
             data = f.read()
     except OSError as e:
         raise Malformed(f'notes.py: {rel}: cannot read it ({e.strerror})') from None
     try:
-        return data.decode('utf-8')
+        return data.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
     except UnicodeDecodeError as e:
         start = data.rfind(b'\n', 0, e.start) + 1
         line, col = data.count(b'\n', 0, e.start) + 1, len(data[start:e.start].decode()) + 1

@@ -32,8 +32,8 @@ Python 3.11 or newer (`tomllib`); nothing to install. Under an older Python, `pl
 | `plan.toml` | the project's configuration (below); the minimal one is two lines |
 | `decisions.toml` | `[[decision]]`: `id`, `value`, `status` (names from `[decisions] status`), `meaning`, `date`; optional `aliases` (other names of the decision), `superseded_by` (required for a replaced status), `decided_by`; the register's rules are below |
 | `externals.toml` | optional: `[[external]]` entries for what the plan waits for outside itself (below) |
-| `steps/<id>.md` | one step: TOML front matter between `+++` lines (core and project fields, below), then its text |
-| `stages/*.toml` | `[[stage]]` tables (`id`, `title`; optional `needs` and `gates`, external ids that count for every step of the stage) and `[[run]]` tables (a run lists its steps in order; optional `review` lenses and a `look` note); `order = [...]` orders the stages |
+| `steps/<id>.md` | one step: TOML front matter between `+++` lines (core and project fields, below), then its text. Lines may end in `\n` or `\r\n` (a Windows checkout) and a file may start with a byte order mark; `done` keeps a file's line ends |
+| `stages/*.toml` | `[[stage]]` tables (`id`, `title`; optional `needs` and `gates`, external ids that count for every step of the stage) and `[[run]]` tables (`id`, an integer, `stage`, `title`; `steps`, the run's step ids in order; optional `review` lenses and a `look` note); `order = [...]` orders the stages. A table without an id of its type, or a field of another type, is an error (`E-STAGE-FIELD`) and is left out (of a list of step ids, the ids stay) |
 | `done.toml` | `[[step]]` entries for steps finished before the plan folder existed (the name is `[files] done`) |
 | the files of `[files] scan` and `[[sections]]` | text that `check` scans; numbered sections that steps name |
 
@@ -90,12 +90,12 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 
 | Command | Does |
 | --- | --- |
-| `check [--stage S] [--scan FILE ...] [--strict]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`). Exit 1 on an error; with `--strict` on any finding, warnings included (the launch gate) |
+| `check [--stage S] [--scan FILE ...] [--strict]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`). Exit 1 on an error; with `--strict` on any finding, warnings included (the launch gate). `--stage S` checks the steps of stage S; a stage the plan does not have is a usage error (exit 2), so a typo never passes the gate |
 | `ready [--all] [--run N]` | the open steps without a blocker (`READY`), in plan order; `--all` adds the blocked ones; `--run N` keeps the steps run N lists. The step line keeps the baseline's layout (`waits for:` names the dependencies that block, `needs:` the raw needs); indented lines below it name the other blockers (`blocked by:`), the notes and the gates, each a list joined by `; `. Exit 0, also when nothing is ready (`nothing ready`) |
 | `brief <step>` | what a build agent reads: the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr); a step without a step file is a usage error (exit 2) |
-| `done <step> <sha> [--note TEXT] [--force REASON]` | marks a step done at a commit (7 to 64 lower-case hex digits) or `none`: `status` and `commit` in its front matter (a verified edit, below) and the line `- <date>: done at <sha> (<note>)` at the end of its `## Change log`, in one write. The same commit again (or a sha that abbreviates it) changes nothing (exit 0). Refused, with nothing written (exit 3, the reasons on stderr): a step done at another commit (`E-DONE-CONFLICT`) or a dropped one (`E-DONE-DROPPED`); `--force REASON` records it anyway and adds `[forced: <reason>; <the refusals>]` to the line. An unknown step or a bad sha exits 2 |
+| `done <step> <sha> [--note TEXT] [--force REASON]` | marks a step done at a commit (7 to 64 lower-case hex digits) or `none`: `status` and `commit` in its front matter (a verified edit, below) and the line `- <date>: done at <sha> (<note>)` as the last line of its `## Change log` section (before the blank lines and the next heading of level 1 or 2; the section is added at the end of the file when there is none), in one write. The same commit again (or a sha that abbreviates it) changes nothing (exit 0). Refused, with nothing written (exit 3, the reasons on stderr): a step done at another commit (`E-DONE-CONFLICT`) or a dropped one (`E-DONE-DROPPED`); `--force REASON` records it anyway and adds `[forced: <reason>; <the refusals>]` to the line. An unknown step or a bad sha exits 2 |
 | `who <path>` | the steps whose `may_change` matches a path as git reads the entries (below), each with the first entry that matches; companions do not count here. The path is relative to the repository; an absolute path under `[project] repo` works too |
-| `affects <id>` | what uses an id: a decision (the steps that name it or mention it in any text field; an alias works too), an external (the steps whose `needs` or `gates`, or their stage's, name it), a numbered section (`<prefix><n>`: the steps whose fields refer to it) or a step (the steps that depend on it). An unknown id exits 1 (`E-ID-UNKNOWN` on stderr) |
+| `affects <id>` | what uses an id: a decision (the steps that name it or mention it in any text field; an alias works too), an external (the steps whose `needs` or `gates`, or their stage's, name it), a numbered section (`<prefix><n>`: the steps whose fields refer to it) or a step (the steps that depend on it). An unknown id, or a section number the section file does not have, exits 1 (`E-ID-UNKNOWN` on stderr) |
 | `deps <step>` | the steps it depends on, directly or not (upstream), and the steps that depend on it (downstream). An unknown step exits 1 |
 | `run <n>` | the run's steps in its order with status, kind, hours, title and the `run = true` fields; below each step that is not done or dropped its blockers (all of them), notes and gates; the hours, review lenses and look note. An unknown run is a usage error (exit 2) |
 | `graph [--mermaid] [--out DIR]` | the typed graph, derived on every call and never stored (below): each node with the edges that start at it, then the counts; `--mermaid`: one Mermaid flowchart per stage; `--out DIR` writes `DIR/graph.json` (what `--json` prints) and `DIR/graph.md` (what `--mermaid` prints) instead and says so. Without `--out` it writes nothing |
@@ -104,9 +104,13 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 **Exit codes:** 0 ok (also `ready` with nothing ready); 1 findings (`check` found an error, or with `--strict` any
 finding; `brief` or `affects` met an ambiguous alias; `affects` or `deps` of an unknown id); 2 usage or configuration
 error (argparse's errors among them; `brief` of a step without a step file, `run` or `ready --run` of an unknown run;
-`--json` on a command that changes state), and a malformed file (below); 3 refused state change (`done` refused, or a
-front-matter edit that would change more than it should); 4 environment (Python below 3.11; a write that fails, such
-as a full disk or a folder without write permission).
+`--json` on a command that changes state; `check --stage` of a stage the plan does not have; a `--plan` or `PLAN_DIR`
+folder that does not exist), and a malformed file (below); 3 refused state change (`done` refused, or a front-matter
+edit that would change more than it should); 4 environment (Python below 3.11; a write that fails, such as a full disk
+or a folder without write permission), and a defect of plan.py itself: an exception no command expects prints one line,
+`plan.py: internal error: <type>: <message> (plan.py line N, in <function>); please report it`, and never exits 1,
+which means findings. A plan file of the wrong shape (valid TOML, a value of another type) is `check`'s finding; the
+other commands answer with what they can read and show such a value as it is.
 
 **Global options**, before the command or after it: `--json` (below) and `--quiet`, which leaves out the lines that
 only sum up or confirm (`check`'s summary line, `done`'s and `graph --out`'s confirmation); results and findings stay,
@@ -126,8 +130,9 @@ whenever the command exits 0 or 1:
 The keys come in this order; `ok` is true exactly when the exit code is 0; `errors` and `warnings` hold the command's
 findings as `{"code", "where", "step", "msg"}` (for every command but `check` that is the configuration's warnings,
 and the errors that made it exit 1, with `data` null then). On exit 2, 3 or 4 stdout stays empty and stderr says why;
-`done` and `snapshot` have no JSON (exit 2). The text is UTF-8, indented by two spaces, with a list of plain values on
-one line. Values the plan holds as TOML dates become ISO text; `nan` and `inf` become text.
+`done` and `snapshot` have no JSON (exit 2). The text is UTF-8, whatever the locale says (text output too), indented by
+two spaces, with a list of plain values on one line. Values the plan holds as TOML dates become ISO text; `nan` and
+`inf` become text.
 
 **The order rule.** Lists of steps keep plan order (the runs in order, by stage order and run number, each run's
 steps as it lists them, then the steps in no run); a field's list keeps the field's order (`depends_on`, `needs`,
@@ -221,8 +226,9 @@ dropped external blocks for good (`E-NEED-DROPPED`). A name counts once, where i
 
 **Schedule checks** (`check`), for a step that is not done or dropped: a dependency that is not done may not come later
 in the plan, in a later run or later in the same run (`E-DEP-ORDER`; a dropped dependency counts by its replacement).
-`depends_on` may not form a cycle (`E-DEP-CYCLE`, found with `graphlib`; one error per cycle, with its path, such as
-`T-1 → T-2 → T-1`).
+`depends_on` may not form a cycle (`E-DEP-CYCLE`: one error per group of steps that depend on each other in a circle,
+found in one pass, with a path that reads "depends on" and passes every step of the group, such as `T-1 → T-2 → T-1`,
+or `T-1 → T-2 → T-3 → T-2 → T-1` for two cycles that share `T-2`).
 
 ## File scope: may_change
 
@@ -269,7 +275,9 @@ a loop (`E-DECISION-CHAIN`).
 
 **Mentions.** `check` reads every step's text, every field the schema marks `text = true` (the core `stop_rules`, and
 project fields such as a free-text field), the files of `[files] scan` and `--scan` files. A mention is a decision id
-or alias as a whole word, then a space or separators, then the answer, then a boundary (no letter, digit, `_` or `-`):
+or alias as a whole word, then a space or separators, then the answer, then a boundary (no letter, digit, `_` or `-`).
+A separator that starts with `-`, such as `->`, may follow the id without a space (`D2->b`). The names are found
+through a tree of their characters, so thousands of decisions cost about what a few cost:
 
 - a choice value (`D2 = "b+c"`): answer letters joined by connectors, such as `D2 b`, `D2 = b+c`, `D2 (c)`,
   `D2: „b and c“`; every letter must be in the value, else `E-MENTION-VALUE`;
@@ -287,7 +295,9 @@ labelled decision (`L1 a`), a label for a choice decision (`D2 Q1 b`). The summa
 decision or step ids, then a colon) skips only those ids on its line: their mentions, and step-id warnings; the other
 checks still read the text before the marker, and forbidden-line patterns the whole line. The reason after the colon
 is not read. Any other form, such as v0's `plan-check: ignore` or `plan-check: ignore: <reason>`, skips the whole
-line. The summary counts every directive (`N suppressions`).
+line. A directive whose id list names something that is no decision, alias or step id (a typo, a removed id) skips the
+whole line too, and `check` warns (`W-MENTION-IGNORE`), since it hides every check on that line. The summary counts
+every directive (`N suppressions`).
 
 **Findings.** Every check reports a record `(code, severity, where, step, msg)`: `code` is `E-<AREA>-<WHAT>` for an
 error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `where` is a plan-relative file with
@@ -299,12 +309,12 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | configuration | `W-CONFIG-KEY` |
 | loading | `E-DECISION-ID`, `E-DECISION-DUP`, `E-DONE-DUP`, `E-DONE-FIELD` (the done file is no array of `[[step]]` tables, or an entry's id is no string), `E-STAGE-DUP`, `E-RUN-DUP`, `E-FRONT-MATTER`, `E-STEP-ID`, `E-STEP-DUP`, `E-SECTION-DUP` (malformed TOML is no finding: exit 2, above) |
 | decisions and done entries | `E-DECISION-ALIAS`, `E-DECISION-FIELD` (also `aliases`, `decided_by`, and a decisions.toml that is no array of `[[decision]]` tables), `E-DECISION-STATUS`, `E-DECISION-SUPERSEDED-BY`, `E-DECISION-CHAIN`, `E-DONE-STATUS`, `E-DONE-TWICE` |
-| stages and runs | `W-ORDER-MISSING`, `E-RUN-STAGE`, `E-RUN-STEP`, `E-RUN-TWICE`, `W-DONE-NO-RUN`, `E-RUN-MISMATCH`, `E-STAGE-MISMATCH`, `E-STAGE-FIELD` (a stage's `needs` or `gates` is not a list of strings; `order` is no list of strings; `stage` or `run` is no array of tables) |
+| stages and runs | `W-ORDER-MISSING`, `E-RUN-STAGE`, `E-RUN-STEP`, `E-RUN-TWICE`, `W-DONE-NO-RUN`, `E-RUN-MISMATCH`, `E-STAGE-MISMATCH`, `E-STAGE-FIELD` (a stage's `needs` or `gates` is not a list of strings; `order` is no list of strings; `stage` or `run` is no array of tables; a `[[stage]]` without a text id or a `[[run]]` without an integer id, left out; a run's `stage`, `title` or `look` that is no text, or `steps` or `review` that is no list of texts) |
 | step fields (the schema) | `E-STEP-ID-PATTERN`, `E-FIELD-MISSING`, `E-FIELD-TYPE`, `E-FIELD-ENUM`, `E-FIELD-REF`, `W-FIELD-UNKNOWN`, `E-KIND`, `E-STATUS`, `E-HOURS`, `E-DONE-NO-COMMIT`, `W-SCOPE-MISSING`, `E-DEP-UNKNOWN`, `E-DECISION-UNKNOWN`, `E-DECISION-REPLACED`, `E-DECISION-ALIAS` |
 | externals.toml | `E-EXTERNAL-ID` (no id, or one with spaces), `E-EXTERNAL-DUP`, `E-EXTERNAL-FIELD` (title, kind, mode, since, met_on, note; or not an array of tables), `E-EXTERNAL-STATUS`, `W-EXTERNAL-KEY` |
 | readiness and schedule | `E-DEP-DROPPED`, `E-DEP-ORDER`, `E-DEP-CYCLE`, `W-NEED-TEXT`, `W-GATE-TEXT`, `E-EXTERNAL-MODE`, `E-NEED-DROPPED` |
-| texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
-| queries (exit 1, on stderr or in the JSON) | `E-ID-UNKNOWN` (`affects` or `deps` of an id the plan does not have) |
+| texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-MENTION-IGNORE` (an ignore directive names an unknown id), `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
+| queries (exit 1, on stderr or in the JSON) | `E-ID-UNKNOWN` (`affects` or `deps` of an id the plan does not have, or `affects` of a section number its file does not have) |
 | file scope (`may_change`) | `E-GLOB-SYNTAX`, `E-GLOB-SEGMENT`, `E-GLOB-BAREDIR` |
 | `done` refuses (exit 3, on stderr) | `E-DONE-CONFLICT` (done at another commit), `E-DONE-DROPPED` |
 
@@ -327,24 +337,31 @@ directory. A malformed `notes.json`, step front matter or `dropped*.md` stops it
 Run from the repository root; `unittest` only; the suite stays under 60 s.
 
 - `tests/plantest.py`: shared helpers. `PlanTestCase.fixture(name)` copies a fixture into a temporary folder,
-  `plan(dir, ...)` runs `python -I plan.py --plan dir ...`, `call_plan(dir, ...)` makes the same call inside the
-  test process (a fresh load each time; for bulk comparisons), `plan_args(...)` gives the Namespace plan.py's parser
-  makes of a command line (to call a `cmd_*` function directly), `assertGolden(rel, text)` compares with
-  `tests/golden/<rel>`; also readers for check, ready and who output and scratch git repositories.
+  `plan(dir, ...)` runs `plan.py --plan dir ...` inside the test process (`call_plan`: `main(argv)`, a fresh load each
+  time, in the working folder and with the clean environment a separate process would get; about 3 ms against 55 ms
+  for a process start), `cli(dir, ...)` as a separate `python -I` process for the tests of the command line itself,
+  `run_many(calls)` runs several calls in one separate process (a string hash seed of its own), `plan_args(...)`
+  gives the Namespace plan.py's parser makes of a command line (to call a `cmd_*` function directly),
+  `assertGolden(rel, text)` compares with `tests/golden/<rel>`; also readers for check, ready and who output and
+  scratch git repositories.
 - `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_mentions.py` (the decision
   register, the mention grammar, ignore directives, text fields), `test_blockers.py` (readiness, externals, gates,
   notes, the schedule checks, cycles, and `ready` against a brute-force definition on 200 seeded random plans),
   `test_globs.py` (the reading of `may_change` against `git ls-files ':(glob)…'` in a scratch repository and
   against `glob.translate` on 40,000 seeded cases when Python has it, companions, the lint of the entries, `who`),
   `test_python.py` (the version gate under
-  the Command Line Tools' Python 3.9 when present, no API newer than 3.11, no project words in `plan.py`),
+  the Command Line Tools' Python 3.9 when present and older than 3.11, no API newer than 3.11 outside a feature check,
+  every module name the tools use looked up by that Python 3.9, no project words in `plan.py`),
   `test_output.py` (the output contract: every read command's goldens in text and JSON, the JSON shape by the
   module's own validator, exit codes, `--strict`, `--quiet`, identical bytes across processes and across shuffled
   files and entries, natural id order), `test_graph.py` (the typed graph: defect 8, `--mermaid`, `--out`),
   `test_writes.py` (atomic writes and a crash between write and replace, read commands that write nothing, `done`'s
   rules, verified front-matter edits in every TOML form, the TOML string encoder, malformed files, and seeded property
   tests: random front matter edited to the exact expected bytes, random `done` and `snapshot` sequences that keep
-  every file parseable), `test_convert_notes.py`; the other modules hold the defect tests by area.
+  every file parseable; `\r\n` line ends and a byte order mark), `test_shapes.py` (every key of a stage, a run, a
+  decision, an external, a done entry and a step set to a value of each TOML type, every read command run on each, as
+  text and JSON: no exception, a documented exit code, the JSON envelope), `test_convert_notes.py`; the other modules
+  hold the defect tests by area.
 - `tests/golden/`: expected outputs. `PLAN_UPDATE_GOLDEN=1 python3 -I -m unittest discover -s tests` rewrites them;
   a commit that changes goldens lists them in its message.
 - Known defects of the baseline are tests marked `@unittest.expectedFailure`, each naming the step that fixes it;

@@ -1,9 +1,13 @@
 """Decision mentions, aliases and step mentions: defects 2 and 3 and the minor ones (fixtures d2, d3, minor-ids,
 minor-look), and the decision register and mention grammar of PT-4 (supersession chains, who decided, ignore
 directives and their count, value-like tokens that do not read, every text field scanned)."""
+import random
 import re
+import time
 
 from plantest import PLAN_PY, PlanTestCase, counts, findings, load_module, naming
+
+PLAN = load_module(PLAN_PY)
 
 D2_DECISIONS = '''\
 [[decision]]
@@ -130,10 +134,12 @@ class Grammar(GrammarCase):
     tokens that do not read (a warning, never silence)."""
 
     def test_every_configured_separator_and_a_pair_of_them(self):
+        """'D8->a' too: a separator that starts with '-' may follow the id without a space (the run 1 review's
+        BEH-6: the id's boundary did not let it, so the mention went unchecked)."""
         wrong = ['D8 = a', 'D8: a', 'D8 (a)', 'D8 „a“', 'D8 "a"', 'D8 → a', 'D8 -> a', 'D8: „a“', 'D8=a',
-                 'W8 = a', 'D8 b and a', 'D8 (b/a)']
+                 'W8 = a', 'D8 b and a', 'D8 (b/a)', 'D8->a', 'D8-> a', 'W8->a']
         right = ['D8 = b', 'D8: c', 'D8 (b+c)', 'D8 „b and c“', 'D8 "c"', 'D8 → b', 'D8 -> c', 'D8: „b“', 'D8=c',
-                 'W8 = b', 'D8 b and c', 'D8 (c/b)']
+                 'W8 = b', 'D8 b and c', 'D8 (c/b)', 'D8->b', 'D8->c']
         bodies = {f'T_{i}': f'The lamp: {form} here.' for i, form in enumerate(wrong + right, 1)}
         errors, warnings, res = self.check(self.write(**bodies))
         self.assertEqual(warnings, [], res.text)
@@ -186,10 +192,54 @@ class Grammar(GrammarCase):
 
     def test_words_and_ids_without_an_answer_are_no_mention(self):
         body = ('D8: about half. D8 (stunned). D8, then LC2. D8s and D8-like. D8\'s look. LC2: the grip. '
-                'X1 (a listed one). D8 f here.')
+                'X1 (a listed one). D8 f here. D8-a and D8-b-c. D8->.')
         errors, warnings, res = self.check(self.write(T_1=body))
         self.assertEqual((errors, warnings), ([], []), res.text)
         self.assertIn('; 0 mentions checked, ', res.out)
+
+
+class NameScan(PlanTestCase):
+    """Grammar.names finds decision ids and aliases as whole words through a tree of their characters (word_trie),
+    so that the cost per place in a text barely grows with the number of names (the run 1 review's SAF-3: one
+    alternative per name made check grow with text times names)."""
+    SEED = 20261219
+
+    def grammar(self, separators=('=', '->')):
+        return PLAN.Config({'ids': {'step': ['T-\\d+']}, 'decisions': {'separators': list(separators)}}).grammar
+
+    def test_the_tree_finds_what_the_plain_alternation_finds(self):
+        """Seeded: random names that share prefixes, random texts made of them; the longest name that fits wins."""
+        rng = random.Random(self.SEED)
+        g = self.grammar()
+        for n in range(200):
+            names = sorted({''.join(rng.choice('DLCX1') for _ in range(rng.randint(1, 4))) for _ in range(12)})
+            plain = re.compile(r'(?<![\w/.-])(' + PLAN.alternation(names) + r')' + g.boundary)
+            text = ' '.join(rng.choice(names + ['D', '1', 'x', '->', '-', '/', '.', 'and']) +
+                            rng.choice(['', ' ', '->', '-', '.', '=b']) for _ in range(30))
+            with self.subTest(seed=self.SEED, case=n, names=names, text=text):
+                self.assertEqual([(m.start(1), m.group(1)) for m in g.names(names).finditer(text)],
+                                 [(m.start(1), m.group(1)) for m in plain.finditer(text)])
+
+    def test_ten_thousand_names_cost_about_what_a_hundred_cost(self):
+        """Best of five: a 10 KB text scanned with 10,000 mixed-prefix names takes less than three times what it
+        takes with 100 (one alternative per name took about 75 times as long; the tree about 1.1 times)."""
+        rng = random.Random(self.SEED)
+        g = self.grammar()
+        prefixes = ['A', 'B', 'C', 'D', 'F', 'G', 'H', 'K', 'LC', 'X']
+        many = [f'{rng.choice(prefixes)}{n}' for n in range(10000)]
+        text = ' '.join(rng.choice(['the', 'lamp', 'D12 b', 'LC7 Q1 a', 'K40:', 'X9 (c)', 'and', 'pier']) for _ in
+                        range(1900))
+        self.assertGreater(len(text), 10000)
+        times = []
+        for names in (many[:100], many):
+            rx = g.names(names)
+            best = float('inf')
+            for _ in range(5):
+                t = time.perf_counter()
+                rx.findall(text)
+                best = min(best, time.perf_counter() - t)
+            times.append(best)
+        self.assertLess(times[1], 3 * times[0], times)
 
 
 class IgnoreDirectives(GrammarCase):
@@ -233,10 +283,16 @@ class IgnoreDirectives(GrammarCase):
         self.assertEqual(errors, ['steps/T-1.md:1: an open TODO'], res.text)
         self.assertIn('; 0 mentions checked, 1 suppressions', res.out)
 
-    def test_an_unknown_id_makes_it_v0s_line_wide_form(self):
-        errors, warnings, res = self.check(self.write(T_1='D8 a and LC2 Q1 b. plan-check: ignore D9: a typo'))
-        self.assertEqual((errors, warnings), ([], []), res.text)
+    def test_an_unknown_id_makes_it_v0s_line_wide_form_and_warns(self):
+        """The directive still skips the whole line (v0's form), but no longer silently: a typo in its id list would
+        hide every check on the line, so check warns (W-MENTION-IGNORE; the run 1 review's BEH-8)."""
+        errors, warnings, res = self.check(self.write(T_1='D8 a and LC2 Q1 b. plan-check: ignore D9, W8: a typo'))
+        self.assertEqual((errors, warnings), ([], [
+            'steps/T-1.md:1: the ignore directive names D9, which is no decision, alias or step id, so it skips the '
+            'whole line: fix the id, or write „plan-check: ignore: <reason>“ to skip the line']), res.text)
         self.assertIn('; 0 mentions checked, 1 suppressions', res.out)
+        errors, warnings, res = self.check(self.write(T_1='D8 b here. plan-check: ignore: a quote with a colon: x'))
+        self.assertEqual((errors, warnings), ([], []), res.text)       # v0's own form draws no warning
 
     def test_the_marker_comes_from_the_config(self):
         plan = self.write(config=(STATUS, 'ignore = "skip-check"'), T_1=self.ARTICLE + ' skip-check D8: an article',
@@ -371,12 +427,14 @@ class Register(GrammarCase):
                      self.decision('D4', status='superseded', superseded_by='D3') +
                      self.decision('D6', status='superseded', superseded_by='D7') +
                      self.decision('D7', 'not answered yet', 'open') +
-                     self.decision('D9', status='superseded', superseded_by='D99'))
+                     self.decision('D9', status='superseded', superseded_by='D99') +
+                     self.decision('D10', status='superseded'))
         errors, warnings, res = self.check(self.write(decisions, T_1='Nothing here.'))
         self.assertEqual(errors, [
             'decisions.toml: D3: the supersession chain loops: D3 → D4 → D3',
             'decisions.toml: D6: the supersession chain D6 → D7 ends in D7, which is open, not in force',
-            "decisions.toml: D9: superseded_by 'D99' is not a decision"], res.text)
+            "decisions.toml: D9: superseded_by 'D99' is not a decision",
+            'decisions.toml: D10: superseded_by is missing'], res.text)      # not "superseded_by None"
 
     def test_who_decided_is_derived_from_the_status_and_checked(self):
         decisions = (self.BASE + self.decision('D3', decided_by='orchestrator') +
