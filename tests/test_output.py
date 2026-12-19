@@ -51,6 +51,7 @@ READINESS = {'blockers': [BLOCKER], 'notes': [BLOCKER], 'gates': [BLOCKER]}
 QUEUE = {'id': str, 'since': TEXT, 'age': Maybe(int), 'steps': [str], 'topic': TEXT}
 REMAINING = {'id': Maybe(int), 'steps': [str], 'hours': [NUM], 'remaining': {'median': NUM, 'low': NUM, 'high': NUM},
              'no_reference': [{'kind': TEXT, 'steps': [str], 'hours': [NUM]}], 'no_estimate': [str]}
+SNAPSHOT = {'sha': str, 'time': TEXT, 'label': str}
 DATA = {
     'check': {'counts': {'step_files': int, 'done_entries': int, 'decisions': int, 'externals': int, 'runs': int,
                          'sections': Mapping(int)},
@@ -106,6 +107,9 @@ DATA = {
         {'id': str, 'value': ANY, 'status': ANY, 'means': Maybe(OneOf(('in_force', 'open', 'replaced', 'not_ours'))),
          'date': ANY, 'decided_by': str, 'superseded_by': ANY, 'aliases': ANY, 'topic': ANY, 'meaning': ANY}],
         'queue': [QUEUE]},
+    'diff': {'run': Maybe(int), 'span': Maybe({'start': str, 'end': TEXT}), 'from': Maybe(SNAPSHOT),
+             'to': Maybe(SNAPSHOT), 'snapshots': [SNAPSHOT], 'steps': [str],
+             'files': [{'path': str, 'change': str, 'step': TEXT}], 'diff': TEXT, 'note': TEXT},
 }
 TARGETS = {     # affects: the target's shape by data.type
     'decision': {'id': str, 'value': ANY, 'status': TEXT, 'meaning': TEXT},

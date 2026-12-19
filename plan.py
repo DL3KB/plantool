@@ -30,7 +30,9 @@ Commands (python3 -I plan.py <command> -h for details):
                                         age; the last recorded verify; the remaining time
   decisions [--open]                    the decision register and the question queue (open decisions, oldest first,
                                         with their age and the steps they block)
-  snapshot <label>                      copy the plan into .history/ before edits (a unique name)
+  snapshot <label> [--init-repo]        the plan history: a commit of the plan's files in the plan's own git
+                                        repository (vcs nested-git), or a copy in .history/ (vcs none)
+  diff [A] [B] | --run N [--stat|--full]   what changed between snapshots, since one, or during run N
 Output: results on stdout, diagnostics on stderr. --json (before or after the command) gives the read commands' result
 as one JSON document, {"schema": "plan/1", "command", "ok", "errors", "warnings", "data"}; --quiet leaves out
 summary and confirmation lines. The plan folder: --plan DIR, else $PLAN_DIR, else the nearest folder upwards from the
@@ -55,6 +57,7 @@ import bisect  # noqa: E402
 import copy  # noqa: E402
 import datetime  # noqa: E402
 import errno  # noqa: E402
+import fnmatch  # noqa: E402
 import glob  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
@@ -330,7 +333,7 @@ STEP_STATUS = ('open', 'in_progress', 'waits', 'done', 'dropped')     # fixed
 CLOSED = ('done', 'dropped')                                          # step statuses that need no more work
 DONE_STATUS = ('done', 'in_progress', 'dropped')                      # entries of the done file
 DECISION_MEANINGS = ('in_force', 'open', 'replaced', 'not_ours')      # what a decision status means to the tool
-HISTORY_VCS = ('nested-git', 'project-git', 'none')
+HISTORY_VCS = ('nested-git', 'none')      # PF3 picked nested-git; project-git is not built
 TRAILER_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*')                  # [git] trailer: a git trailer key
 CONFIG_KEYS = {                    # [table] key: (type, default)
     'tool': {'version': ('str', ''), 'sha256': ('str', '')},
@@ -492,7 +495,8 @@ class Config:
                            f'after it, such as "{{path}}.sidecar"')
             self.companions.append(Companion(t, m.group(2), m.group(1), m.group(3)))
         if self.history['vcs'] not in HISTORY_VCS:
-            self._fail(f'[history] vcs must be one of {", ".join(HISTORY_VCS)}')
+            self._fail(f'[history] vcs must be one of {", ".join(HISTORY_VCS)} (the plan history as a git repository '
+                       f'of its own in the plan folder, or folder copies in .history/; project-git is not built)')
         if not TRAILER_KEY.fullmatch(self.git['trailer']):
             self._fail(f'[git] trailer {self.git["trailer"]!r} must be a trailer key: letters, digits and -, such as '
                        f'"Plan-Step"')
@@ -2107,13 +2111,15 @@ class Git:
         self.env = {k: v for k, v in (os.environ if environ is None else environ).items() if k not in GIT_REDIRECTS}
         self.env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1')
 
-    def run(self, args, stdin=None, cwd=None, ok=(0,)):
-        """git <args> in cwd (default: top) as a CompletedProcess with bytes. Fatal (exit 4, one line) when git
-        cannot start, runs longer than GIT_TIMEOUT seconds, or exits with a code not in ok."""
+    def run(self, args, stdin=None, cwd=None, ok=(0,), env=None):
+        """git <args> in cwd (default: top) as a CompletedProcess with bytes (env: more variables for this call).
+        Fatal (exit 4, one line) when git cannot start, runs longer than GIT_TIMEOUT seconds, or exits with a code
+        not in ok."""
         where, name = cwd or self.top, next((a for a in args if not a.startswith('-') and '=' not in a), '')
         try:
             p = subprocess.run([self.exe, '--no-optional-locks', '-c', 'core.quotepath=false', *args],
-                               input=b'' if stdin is None else stdin, cwd=where, env=self.env, capture_output=True,
+                               input=b'' if stdin is None else stdin, cwd=where,
+                               env=dict(self.env, **env) if env else self.env, capture_output=True,
                                timeout=GIT_TIMEOUT)
         except subprocess.TimeoutExpired:
             raise Fatal(EXIT_ENV, f'git {name} took longer than {GIT_TIMEOUT:g} s in {where}; stopped') from None
@@ -4369,24 +4375,33 @@ def cmd_start(plan, args):
     return EXIT_OK
 
 
-def cmd_snapshot(plan, args):
-    """Copy the plan folder into .history/<stamp>-<label> (.history, graph and archive left out). The copy is made
-    under a hidden temporary name in .history, then renamed to the first free name: <stamp>-<label>, else
-    <stamp>-<label>-2, -3 and so on. So snapshots in the same second all succeed, none replaces another, and a crash
-    leaves no half copy under a snapshot's name."""
-    stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-    base = f'{stamp}-{re.sub(r"[^A-Za-z0-9_.-]", "_", args.label)}'
+def snapshot_copy(plan, label):
+    """[history] vcs = "none": copy the plan folder into .history/<stamp>-<label> (.history, graph and archive left
+    out). The copy is made under a hidden temporary name in .history, then renamed to the first free name:
+    <stamp>-<label>, else <stamp>-<label>-2, -3 and so on. So snapshots in the same second all succeed, none replaces
+    another, and a crash leaves no half copy under a snapshot's name. A link is copied as a link: the copy never
+    follows one out of the plan folder (a link loop is no loop), and a .history that is a link, or that leads out of
+    the plan folder, is refused (exit 3): a snapshot is never written outside the plan folder."""
+    stamp = now().strftime('%Y%m%d-%H%M%S')
+    base = f'{stamp}-{re.sub(r"[^A-Za-z0-9_.-]", "_", label)}'
     history = plan.path('.history')
+    root = os.path.realpath(plan.root)
+    if os.path.islink(history) or (os.path.lexists(history) and not os.path.isdir(history)):
+        raise Fatal(EXIT_REFUSED, f'snapshot {label}: .history in {plan.root} is a link or no folder; a snapshot is '
+                                  f'never written outside the plan folder (make .history a folder of its own)')
     os.makedirs(history, exist_ok=True)
+    if os.path.dirname(os.path.realpath(history)) != root:
+        raise Fatal(EXIT_REFUSED, f'snapshot {label}: .history leads out of the plan folder {plan.root}; nothing '
+                                  f'was written')
     tmp = tempfile.mkdtemp(prefix='.snapshot-', suffix='.tmp', dir=history)
     try:
         try:
-            shutil.copytree(plan.root, tmp, dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns('.history', 'graph', 'archive'))
+            shutil.copytree(plan.root, tmp, symlinks=True, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns('.history', 'graph', 'archive', '.git'))
         except shutil.Error as e:      # its message is the list of every file that failed: one line instead
             failed = [x for x in (e.args[0] if e.args and isinstance(e.args[0], list) else []) if len(x) == 3]
             first = f'; the first: {failed[0][0]} ({failed[0][2]})' if failed else f' ({e})'
-            raise Fatal(EXIT_ENV, f'snapshot {args.label}: {len(failed) or "some"} files could not be copied{first}; '
+            raise Fatal(EXIT_ENV, f'snapshot {label}: {len(failed) or "some"} files could not be copied{first}; '
                                   f'nothing was kept') from None
         n = 1
         while True:
@@ -4408,14 +4423,309 @@ def cmd_snapshot(plan, args):
     return EXIT_OK
 
 
+# ---------------------------------------------------------------- history: the plan's own repository (PF3)
+#
+# [history] vcs = "nested-git" keeps the plan's history in a git repository of its own in the plan folder
+# (<plan>/.git, the plan folder its work tree). snapshot <label> stages the plan's files by explicit path (plan.toml,
+# .gitignore, decisions.toml, externals.toml, the done file, events.jsonl, the files of [files] scan and
+# [[sections]], steps/*.md, stages/*.toml and what [history] track names, as may_change entries read) and commits
+# them; nothing changed: no commit. diff shows what changed between two snapshots, since one, or during a run. Every
+# call passes --git-dir=<plan>/.git --work-tree=<plan>, so git never looks for a repository around the plan folder,
+# and an outer repository (the project's) is never read or written. No hook of the plan repository runs
+# (core.hooksPath points at nothing, core.fsmonitor is off) and snapshot commits are not signed. vcs = "none" keeps
+# folder copies in .history/ (snapshot_copy). There is no restore: git restores a plan repository (README).
+
+HISTORY_IGNORE = ('.history/', '.DS_Store')       # the .gitignore snapshot --init-repo writes
+ATOMIC_TMP = re.compile(r'\..+\.[0-9a-f]{12}\.tmp')  # write_text_atomic's temporary files: never part of a snapshot
+STEP_FILE = re.compile(r'steps/([^/]+)\.md')
+STAGE_FILE = re.compile(r'stages/[^/]+\.toml')
+
+
+class PlanRepo(Git):
+    """The plan's history repository: <plan>/.git with the plan folder as its work tree. run() puts
+    --git-dir=<plan>/.git --work-tree=<plan> before every git command (never discovery), with no hooks and no
+    fsmonitor. what: the command, for messages."""
+
+    def __init__(self, plan, what):
+        super().__init__(os.path.realpath(plan.root))
+        self.dot_git, self.what, self.shown = os.path.join(self.top, '.git'), what, plan.root
+
+    def run(self, args, stdin=None, cwd=None, ok=(0,), env=None):
+        return super().run([f'--git-dir={self.dot_git}', f'--work-tree={self.top}', '-c', 'core.fsmonitor=false',
+                            '-c', f'core.hooksPath={os.devnull}', *args], stdin, cwd, ok, env)
+
+    def init(self):
+        """git init in the plan folder (refused, exit 3, when it has a .git already), then the .gitignore: its lines
+        HISTORY_IGNORE added to the plan folder's own .gitignore, if it has one."""
+        if os.path.lexists(self.dot_git):
+            raise Fatal(EXIT_REFUSED, f'{self.what}: the plan folder {self.shown} has a .git already; take snapshots '
+                                      f'without --init-repo')
+        self.run(['init', '-q'])       # with --git-dir and --work-tree its parent: no core.worktree is recorded
+        path = os.path.join(self.top, '.gitignore')
+        old = read_text(path, '.gitignore', raw=True) if os.path.isfile(path) else ''
+        lines = old.splitlines()
+        add = [x for x in HISTORY_IGNORE if x not in lines]
+        if add:
+            write_text_atomic(path, old + ('\n' if old and not old.endswith('\n') else '') + '\n'.join(add) + '\n')
+
+    def check(self):
+        """Exit 4 unless the plan folder has a .git folder of its own (not a link, not a file that points to
+        another repository) and git sees the plan folder as that repository's work tree."""
+        if not os.path.lexists(self.dot_git):
+            raise Fatal(EXIT_ENV, f'{self.what}: the plan folder {self.shown} has no .git: [history] vcs = '
+                                  f'"nested-git" keeps the plan history in a git repository of its own there; '
+                                  f'snapshot --init-repo <label> starts it')
+        if os.path.islink(self.dot_git) or not os.path.isdir(self.dot_git):
+            raise Fatal(EXIT_ENV, f'{self.what}: {self.dot_git} is a link or a file, no repository of the plan\'s '
+                                  f'own; the plan history needs a .git folder in the plan folder')
+        p = self.run(['rev-parse', '--show-toplevel', '--absolute-git-dir'], ok=(0, 128))
+        got = git_text(p.stdout).split('\n')
+        if p.returncode or len(got) < 2 or os.path.realpath(got[0]) != self.top or \
+                os.path.realpath(got[1]) != os.path.realpath(self.dot_git):
+            msg = ' '.join(git_text(p.stderr).split())
+            raise Fatal(EXIT_ENV, f'{self.what}: git does not see the plan folder {self.shown} as the work tree of '
+                                  f'{self.dot_git}' + (f' ({msg})' if msg else ''))
+
+    def head(self):
+        """The full sha of the last snapshot (HEAD), or None when the plan history has no commit yet."""
+        p = self.run(['rev-parse', '-q', '--verify', 'HEAD^{commit}'], ok=(0, 1, 128))
+        sha = git_text(p.stdout).strip()
+        return sha if not p.returncode and SHA_FULL.fullmatch(sha) else None
+
+    def listed(self):
+        """The paths git sees in the plan folder: tracked ones (also when deleted from the work tree) and untracked
+        ones that no ignore file excludes, relative to the plan folder (surrogateescape keeps any bytes)."""
+        raw = self.run(['ls-files', '-z', '--cached', '--others', '--exclude-standard']).stdout
+        return list(dict.fromkeys(x.decode('utf-8', 'surrogateescape') for x in raw.split(b'\0') if x))
+
+    def snapshots(self):
+        """[(sha, time, label)] of the snapshots on HEAD's first-parent line, oldest first (time: the commit time
+        as an aware datetime, label: the subject)."""
+        p = self.run(['log', '-z', '--first-parent', '--reverse', '--no-show-signature', '--encoding=UTF-8',
+                      '--format=%H%x00%cI%x00%s', 'HEAD', '--'], ok=(0, 128))
+        if p.returncode:               # HEAD without a commit (check() has made sure the repository is there)
+            return []
+        fields = git_text(p.stdout).split('\0')
+        return [(f[0].strip(), parse_time(f[1]), f[2]) for f in
+                (fields[i:i + 3] for i in range(0, len(fields) - 2, 3)) if SHA_FULL.fullmatch(f[0].strip())]
+
+
+def scan_match(pattern, rel):
+    """True when a [files] scan entry names the plan-relative path rel as check reads it (glob.glob in the plan
+    folder: '*', '?' and '[...]' within one segment, a hidden name only for a pattern segment that starts with '.')."""
+    if not any(c in pattern for c in '*?['):
+        return os.path.normpath(pattern) == os.path.normpath(rel)
+    ps, rs = pattern.split('/'), rel.split('/')
+    return len(ps) == len(rs) and all(fnmatch.fnmatchcase(r, p) and (p.startswith('.') or not r.startswith('.'))
+                                      for p, r in zip(ps, rs))
+
+
+def history_paths(plan, listed):
+    """Of the paths git lists in the plan folder, the ones a snapshot stages, in their order: the files the tool
+    reads (plan.toml, .gitignore, decisions.toml, externals.toml, the done file, events.jsonl, the files of [files]
+    scan and [[sections]], steps/*.md, stages/*.toml, the --config file when it is in the plan folder) and what
+    [history] track names (read as may_change entries); never .history/, .git or a temporary file of
+    write_text_atomic."""
+    cfg = plan.cfg
+    fixed = {'plan.toml', '.gitignore', 'decisions.toml', EXTERNALS_FILE, cfg.files['done'], EVENTS_FILE}
+    fixed |= {os.path.normpath(s['file']) for s in cfg.sections}
+    config = os.path.relpath(os.path.realpath(cfg.name), os.path.realpath(plan.root)) \
+        if cfg.name != 'plan.toml' else 'plan.toml'
+    if not config.startswith('..'):
+        fixed.add(config)
+    out = []
+    for rel in listed:
+        parts = rel.split('/')
+        if rel.endswith('/') or parts[0] in ('.history', '.git') or any(ATOMIC_TMP.fullmatch(x) for x in parts):
+            continue
+        if rel in fixed or STEP_FILE.fullmatch(rel) or STAGE_FILE.fullmatch(rel) or \
+                any(scan_match(x, rel) for x in cfg.files['scan']) or \
+                any(glob_match(g, rel) for g in cfg.history['track']):
+            out.append(rel)
+    return out
+
+
+def cmd_snapshot(plan, args):
+    """[history] vcs = "nested-git": stage the plan's files by explicit path (history_paths; a deleted one as
+    deleted) and commit them with the label as the message, at the tool's clock; nothing changed: no commit (exit 0).
+    --init-repo first runs git init in the plan folder and writes the .gitignore. vcs = "none": snapshot_copy."""
+    label = cli_text(args.label, 'snapshot')
+    if not label:
+        raise Fatal(EXIT_USAGE, 'snapshot needs a label (a word for the snapshot, such as before-run-3)')
+    if plan.cfg.history['vcs'] != 'nested-git':
+        if args.init_repo:
+            raise Fatal(EXIT_USAGE, f'snapshot --init-repo needs [history] vcs = "nested-git" ({plan.cfg.name} has '
+                                    f'{plan.cfg.history["vcs"]!r})')
+        return snapshot_copy(plan, label)
+    when = now()                       # before any write: a bad clock stops snapshot here
+    repo = PlanRepo(plan, f'snapshot {label}')
+    if args.init_repo:
+        repo.init()
+    repo.check()
+    paths = history_paths(plan, repo.listed())
+    if paths:
+        repo.run(['update-index', '--add', '--remove', '-z', '--stdin'],
+                 b''.join(p.encode('utf-8', 'surrogateescape') + b'\0' for p in paths))
+    stamp = when.isoformat()
+    p = repo.run(['commit', '-q', '--no-verify', '--no-gpg-sign', '--cleanup=verbatim', '-m', label],
+                 ok=(0, 1, 128), env={'GIT_AUTHOR_DATE': stamp, 'GIT_COMMITTER_DATE': stamp})
+    if p.returncode and repo.run(['diff', '--cached', '--quiet', '--no-ext-diff', '--'], ok=(0, 1)).returncode == 0:
+        head = repo.head()             # nothing staged differs from the last snapshot: no commit
+        if not args.quiet:
+            print(f'snapshot {label}: nothing changed since ' + (head[:12] if head else 'the start') + '; no commit')
+        return EXIT_OK
+    if p.returncode:
+        who = [repo.run(['var', v], ok=(0, 1, 128)).returncode for v in ('GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT')]
+        if any(who):
+            raise Fatal(EXIT_ENV, f'snapshot {label}: git has no identity for the commit; set user.name and '
+                                  f'user.email (git config) or GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, GIT_COMMITTER_NAME '
+                                  f'and GIT_COMMITTER_EMAIL; the files stay staged in {repo.dot_git}')
+        msg = ' '.join(git_text(p.stderr).split()) or f'exit code {p.returncode}'
+        raise Fatal(EXIT_ENV, f'snapshot {label}: git commit failed in {plan.root}: {msg}')
+    sha = repo.head() or ''
+    if not args.quiet:
+        print(f'snapshot {label}: {sha[:12]}, {len(paths)} files')
+    return EXIT_OK
+
+
+def run_span(plan, r):
+    """(start, end) of a run from events.jsonl: the first start event of its steps (none: its first done event) and
+    the last done event (None while there is none); None when its steps have no start or done event."""
+    ids, starts, dones = set(r.get('steps', [])), [], []
+    for e in plan.events():
+        t = parse_time(e.get('ts'))
+        if t is not None and e.get('step') in ids:
+            if e.get('event') == 'start':
+                starts.append(t)
+            elif e.get('event') == 'done':
+                dones.append(t)
+    if not starts and not dones:
+        return None
+    return min(starts or dones), (max(dones) if dones else None)
+
+
+def diff_names(raw):
+    """[(change, path)] of `git diff --name-status -z --no-renames`."""
+    toks, out, i = raw.split(b'\0'), [], 0
+    while i + 1 < len(toks):
+        kind = toks[i].decode('ascii', 'replace')
+        if DIFF_STATUS.fullmatch(kind):
+            out.append((kind[0], toks[i + 1].decode('utf-8', 'surrogateescape')))
+            i += 2
+        else:
+            i += 1
+    return out
+
+
+def snapshot_json(s):
+    return {'sha': s[0], 'time': s[1].isoformat() if s[1] else None, 'label': s[2]}
+
+
+def snapshot_text(s):
+    return f'{s[0][:12]} {s[1].isoformat() if s[1] else "?"} {s[2]}'
+
+
+def cmd_diff(plan, args):
+    """What changed in the plan history (vcs = "nested-git"): diff [A] [B] as git diff (no revision: the last
+    snapshot against the files now; A: A against the files now; A B: A against B; the files now as git sees the
+    files it tracks), or --run N: the run's span from events.jsonl, the snapshots inside it, and the change from the
+    last snapshot at or before its start to the first one at or after its end (none: the last snapshot). --stat (the
+    default) lists the changed step ids and the other files; --full adds the whole diff."""
+    if plan.cfg.history['vcs'] != 'nested-git':
+        raise Fatal(EXIT_USAGE, f'diff needs [history] vcs = "nested-git" (the plan history as a git repository of '
+                                f'its own; {plan.cfg.name} has {plan.cfg.history["vcs"]!r}, whose snapshots are '
+                                f'folder copies in .history/)')
+    what = 'diff' + (f' --run {args.run}' if args.run is not None else '')
+    if args.run is not None and args.a:
+        raise Fatal(EXIT_USAGE, 'diff: give two revisions or --run N, not both')
+    r = run_or_fail(plan, args.run, what) if args.run is not None else None
+    repo = PlanRepo(plan, what)
+    repo.check()
+    span, inside, frm, to, note = None, [], None, None, ''
+    if r is not None:
+        snaps = repo.snapshots()
+        if not snaps:
+            raise Fatal(EXIT_USAGE, f'{what}: the plan history has no snapshot yet')
+        span = run_span(plan, r)
+        if span is None:
+            note = f'run {args.run} has no start or done event in {EVENTS_FILE}'
+        else:
+            start, end = span
+            known = [s for s in snaps if s[1] is not None]
+            before = [s for s in known if s[1] <= start]
+            inside = [s for s in known if start <= s[1] and (end is None or s[1] <= end)]
+            after = [s for s in known if end is not None and s[1] >= end]
+            base = before[-1] if before else (inside[0] if inside else None)
+            last = after[0] if after else snaps[-1]
+            if base is None:
+                note = f'no snapshot before or during run {args.run}'
+            else:
+                frm, to = base, last
+    else:
+        revs = [x for x in (args.a, args.b) if x is not None]
+        got = repo.resolve(revs or ['HEAD'])
+        for x in revs or ['HEAD']:
+            if not got.get(x):
+                raise Fatal(EXIT_USAGE, f'diff: {x} names no snapshot of the plan history' if revs else
+                                        'diff: the plan history has no snapshot yet')
+        names = {s[0]: s for s in repo.snapshots()}
+        frm = names.get(got[(revs or ['HEAD'])[0]], (got[(revs or ['HEAD'])[0]], None, ''))
+        to = names.get(got[args.b], (got[args.b], None, '')) if args.b else None
+    changes, full = [], None
+    if frm is not None and (to is None or to[0] != frm[0]):
+        pair = [frm[0]] + ([to[0]] if to else [])
+        changes = diff_names(repo.run(['diff', '-z', '--name-status', '--no-renames', '--no-ext-diff', *pair,
+                                       '--']).stdout)
+        if args.full:
+            full = git_text(repo.run(['diff', '--no-ext-diff', '--no-textconv', '--no-color', *pair, '--']).stdout)
+    steps = {}
+    for kind, path in changes:
+        m = STEP_FILE.fullmatch(path)
+        if m:
+            steps.setdefault(m.group(1), []).append(path)
+    order = plan.ordered_step_ids()
+    rank = {s: i for i, s in enumerate(order)}
+    step_ids = sorted(steps, key=lambda s: (s not in rank, rank.get(s, 0), natural_key(s)))
+    files = sorted(({'path': p, 'change': k, 'step': (STEP_FILE.fullmatch(p) or [None, None])[1]}
+                    for k, p in changes), key=lambda f: natural_key(f['path']))
+    if args.json:
+        data = {'run': args.run, 'span': {'start': span[0].isoformat(), 'end': span[1].isoformat() if span[1]
+                                          else None} if span else None,
+                'from': snapshot_json(frm) if frm else None, 'to': snapshot_json(to) if to else None,
+                'snapshots': [snapshot_json(s) for s in inside], 'steps': step_ids, 'files': files, 'diff': full,
+                'note': note or None}
+        return json_out('diff', plan.cfg.findings, data, EXIT_OK)
+    if r is not None:
+        end = (span[1].isoformat() if span[1] else '(no done event yet)') if span else ''
+        print(f'run {args.run}: ' + (f'{span[0].isoformat()} → {end}' if span else note))
+        if span:
+            print('  snapshots in the run: ' + (', '.join(snapshot_text(s) for s in inside) or 'none'))
+            print(f'  from {snapshot_text(frm)}' if frm else f'  {note}')
+            if frm:
+                print(f'  to   {snapshot_text(to)}')
+    else:
+        print(f'from {snapshot_text(frm)}')
+        print(f'to   {snapshot_text(to)}' if to else 'to   the files now (the ones the plan history tracks)')
+    for sid in step_ids:
+        print(f'{sid:<12} ' + ', '.join(f'{k} {p}' for k, p in changes if p in steps[sid]))
+    others = [f for f in files if f['step'] is None]
+    if others:
+        print('other files: ' + ', '.join(f'{f["change"]} {f["path"]}' for f in others))
+    if not args.quiet:
+        print(f'{len(step_ids)} steps changed, {len(others)} other files')
+    if full:
+        print(full, end='' if full.endswith('\n') else '\n')
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------- command line
 
 COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'start': cmd_start, 'done': cmd_done,
             'who': cmd_who, 'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph,
             'log': cmd_log, 'verify': cmd_verify, 'times': cmd_times, 'status': cmd_status,
-            'decisions': cmd_decisions, 'snapshot': cmd_snapshot}
+            'decisions': cmd_decisions, 'snapshot': cmd_snapshot, 'diff': cmd_diff}
 READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'affects', 'deps', 'run', 'graph', 'log', 'verify',
-                 'times', 'status', 'decisions')                                                     # with --json
+                 'times', 'status', 'decisions', 'diff')                                             # with --json
 JSON_HELP = 'print the result as one JSON document (schema plan/1; see README.md)'
 QUIET_HELP = 'leave out summary and confirmation lines (check\'s summary, done\'s and graph --out\'s confirmation)'
 
@@ -4502,7 +4812,17 @@ def parser():
     p = sub.add_parser('decisions', parents=read)
     p.add_argument('--open', action='store_true', help='only the open decisions (the question queue)')
     p = sub.add_parser('snapshot', parents=[quiet])
-    p.add_argument('label', help='a word for the copy\'s name: .history/<date>-<time>-<label>')
+    p.add_argument('label', help='a word for the snapshot: the commit message of the plan history (vcs nested-git), '
+                                 'or the copy\'s name .history/<date>-<time>-<label> (vcs none)')
+    p.add_argument('--init-repo', action='store_true', help='first start the plan history: git init in the plan '
+                                                            'folder and a .gitignore (.history/, .DS_Store)')
+    p = sub.add_parser('diff', parents=read)
+    p.add_argument('a', nargs='?', metavar='A', help='a snapshot (sha, HEAD~1, ...); default: the last one')
+    p.add_argument('b', nargs='?', metavar='B', help='another snapshot; default: the files now')
+    p.add_argument('--run', type=int, metavar='N', help='the change during run N (its span from events.jsonl)')
+    how = p.add_mutually_exclusive_group()
+    how.add_argument('--stat', action='store_true', help='the changed step ids and other files (the default)')
+    how.add_argument('--full', action='store_true', help='also the whole diff')
     return ap
 
 
