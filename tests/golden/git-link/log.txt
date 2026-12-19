@@ -1,0 +1,9 @@
+<c0>  2026-01-02 10:00  T-0 (recorded)  The base of the replayed log
+<c1>  2026-01-02 10:05  T-1  Lamp: the round body
+<c2>  2026-01-02 11:00  T-2 (recorded)  Switch: the base becomes the switch
+<c3>  2026-01-02 12:00  T-3  Side part
+<c4>  2026-01-02 13:00  no step  Merge the side part
+<c5>  2026-01-03 09:00  T-4  Wire the switch
+<c6>  2026-01-03 10:30  REV-1, T-4, T-99 (not in the plan)  Run 2: review fixes
+<c7>  2026-01-03 11:00  no step  Tidy up
+8 commits: 4 with a trailer, 2 by a recorded commit, 2 naming no step

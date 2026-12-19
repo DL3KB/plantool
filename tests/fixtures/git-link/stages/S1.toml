@@ -1,0 +1,16 @@
+[[stage]]
+id = "S1"
+title = "Lamps"
+
+[[run]]
+id = 1
+stage = "S1"
+title = "The lamp"
+steps = ["T-0", "T-1", "T-2", "T-3"]
+
+[[run]]
+id = 2
+stage = "S1"
+title = "The switch and its review"
+steps = ["T-4", "REV-1"]
+review = ["behaviour (steps/REV-1.md)"]

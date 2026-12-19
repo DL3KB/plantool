@@ -1,0 +1,123 @@
+{
+  "schema": "plan/1",
+  "command": "log",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "run": null,
+    "range": null,
+    "commits": [
+      {
+        "sha": "<c0>",
+        "parents": [],
+        "author_date": "2026-01-02T10:00:00+01:00",
+        "commit_date": "2026-01-02T10:00:00+01:00",
+        "subject": "The base of the replayed log",
+        "steps": [
+          {
+            "id": "T-0",
+            "via": "recorded",
+            "known": true
+          }
+        ]
+      },
+      {
+        "sha": "<c1>",
+        "parents": ["<c0>"],
+        "author_date": "2026-01-02T10:00:00+01:00",
+        "commit_date": "2026-01-02T10:05:00+01:00",
+        "subject": "Lamp: the round body",
+        "steps": [
+          {
+            "id": "T-1",
+            "via": "trailer",
+            "known": true
+          }
+        ]
+      },
+      {
+        "sha": "<c2>",
+        "parents": ["<c1>"],
+        "author_date": "2026-01-02T11:00:00+01:00",
+        "commit_date": "2026-01-02T11:00:00+01:00",
+        "subject": "Switch: the base becomes the switch",
+        "steps": [
+          {
+            "id": "T-2",
+            "via": "recorded",
+            "known": true
+          }
+        ]
+      },
+      {
+        "sha": "<c3>",
+        "parents": ["<c1>"],
+        "author_date": "2026-01-02T12:00:00+01:00",
+        "commit_date": "2026-01-02T12:00:00+01:00",
+        "subject": "Side part",
+        "steps": [
+          {
+            "id": "T-3",
+            "via": "trailer",
+            "known": true
+          }
+        ]
+      },
+      {
+        "sha": "<c4>",
+        "parents": ["<c2>", "<c3>"],
+        "author_date": "2026-01-02T13:00:00+01:00",
+        "commit_date": "2026-01-02T13:00:00+01:00",
+        "subject": "Merge the side part",
+        "steps": []
+      },
+      {
+        "sha": "<c5>",
+        "parents": ["<c4>"],
+        "author_date": "2026-01-03T09:00:00+01:00",
+        "commit_date": "2026-01-03T09:00:00+01:00",
+        "subject": "Wire the switch",
+        "steps": [
+          {
+            "id": "T-4",
+            "via": "trailer",
+            "known": true
+          }
+        ]
+      },
+      {
+        "sha": "<c6>",
+        "parents": ["<c5>"],
+        "author_date": "2026-01-03T10:00:00+01:00",
+        "commit_date": "2026-01-03T10:30:00+01:00",
+        "subject": "Run 2: review fixes",
+        "steps": [
+          {
+            "id": "REV-1",
+            "via": "trailer",
+            "known": true
+          },
+          {
+            "id": "T-4",
+            "via": "trailer",
+            "known": true
+          },
+          {
+            "id": "T-99",
+            "via": "trailer",
+            "known": false
+          }
+        ]
+      },
+      {
+        "sha": "<c7>",
+        "parents": ["<c6>"],
+        "author_date": "2026-01-03T11:00:00+01:00",
+        "commit_date": "2026-01-03T11:00:00+01:00",
+        "subject": "Tidy up",
+        "steps": []
+      }
+    ]
+  }
+}

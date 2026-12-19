@@ -1,0 +1,13 @@
+# plantool configuration of this fixture: the git link (log, the commits of a run). The tests put this plan at
+# <temporary folder>/plan, replay an invented commit log into <temporary folder>/repo (tests/replay.py) and turn the
+# invented shas the plan records into the replayed ones (replay.remap_recorded).
+[ids]
+step = ['T-\d+', 'REV-\d+']
+
+[steps]
+kinds = ["build", "review"]
+proceed_past_waits = ["review"]
+
+[project]
+repo = "../repo"
+branch = "main"

@@ -1,0 +1,8 @@
+# Steps finished before the plan folder existed: T-0 at the base of the invented log.
+[[step]]
+id = "T-0"
+title = "Base of the lamp"
+stage = "S1"
+run = 1
+status = "done"
+commit = "0000000"

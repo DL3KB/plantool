@@ -17,6 +17,7 @@ Commands (python3 -I plan.py <command> -h for details):
   run <n>                               the steps of a run in order
   graph [--mermaid] [--out DIR]         the typed graph on stdout (--mermaid: one flowchart per stage); files only
                                         with --out (graph.json and graph.md)
+  log [--run N | --range A..B]          commits with the steps they name (trailer) or that record them; read only
   snapshot <label>                      copy the plan into .history/ before edits (a unique name)
 Output: results on stdout, diagnostics on stderr. --json (before or after the command) gives the read commands' result
 as one JSON document, {"schema": "plan/1", "command", "ok", "errors", "warnings", "data"}; --quiet leaves out
@@ -24,8 +25,9 @@ summary and confirmation lines. The plan folder: --plan DIR, else $PLAN_DIR, els
 working directory that holds a plan.toml, else ../plan next to this file. The configuration: --config FILE, else
 $PLAN_CONFIG, else <plan folder>/plan.toml.
 Exit codes: 0 ok; 1 findings; 2 usage or configuration error, or a malformed file ('<file>:<line>:<col>: <message>'
-on stderr); 3 refused state change; 4 environment, or a defect of plan.py ('plan.py: internal error: ...'). Every write
-is atomic; read commands write nothing. Output is UTF-8.
+on stderr); 3 refused state change; 4 environment (git or the repository missing, a git call failing), or a defect
+of plan.py ('plan.py: internal error: ...'). Every write is atomic; read commands write nothing; git runs read only
+on a project repository. Output is UTF-8.
 """
 import sys
 
@@ -37,6 +39,7 @@ if sys.version_info < (3, 11):
     sys.exit(4)
 
 import argparse  # noqa: E402  (after the version gate on purpose)
+import bisect  # noqa: E402
 import copy  # noqa: E402
 import datetime  # noqa: E402
 import errno  # noqa: E402
@@ -47,6 +50,7 @@ import os  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
 import stat  # noqa: E402
+import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import tomllib  # noqa: E402
 import traceback  # noqa: E402
@@ -310,6 +314,7 @@ CLOSED = ('done', 'dropped')                                          # step sta
 DONE_STATUS = ('done', 'in_progress', 'dropped')                      # entries of the done file
 DECISION_MEANINGS = ('in_force', 'open', 'replaced', 'not_ours')      # what a decision status means to the tool
 HISTORY_VCS = ('nested-git', 'project-git', 'none')
+TRAILER_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*')                  # [git] trailer: a git trailer key
 CONFIG_KEYS = {                    # [table] key: (type, default)
     'tool': {'version': ('str', ''), 'sha256': ('str', '')},
     'project': {'name': ('str', ''), 'repo': ('str', ''), 'branch': ('str', '')},
@@ -471,6 +476,12 @@ class Config:
             self.companions.append(Companion(t, m.group(2), m.group(1), m.group(3)))
         if self.history['vcs'] not in HISTORY_VCS:
             self._fail(f'[history] vcs must be one of {", ".join(HISTORY_VCS)}')
+        if not TRAILER_KEY.fullmatch(self.git['trailer']):
+            self._fail(f'[git] trailer {self.git["trailer"]!r} must be a trailer key: letters, digits and -, such as '
+                       f'"Plan-Step"')
+        branch = self.project['branch']
+        if branch and (branch.startswith('-') or re.search(r'[\s\x00-\x1f\x7f]', branch)):
+            self._fail(f'[project] branch {branch!r} is no branch name (no spaces, no leading -)')
         for k in self.brief['empty']:
             if k not in BRIEF_EMPTY:
                 self._unknown(f'[brief] empty {k}')
@@ -1098,6 +1109,7 @@ class Plan:
         self.suppressions = 0          # ignore directives in the texts check read
         self._values, self._names_rx = {}, None
         self._ids, self._readiness, self._order, self._ranks = None, {}, None, None
+        self._git = None               # the project repository (Plan.repo), opened on first use
         self._malformed = []           # the Malformed lines of the files that do not parse
         self._load()
         if self._malformed:
@@ -1295,6 +1307,12 @@ class Plan:
                 texts[n] = text[h.start():end].strip()
 
     # ------------------------------------------------------------ helpers
+
+    def repo(self):
+        """The project repository as a Git (open_repo), opened once per loaded plan."""
+        if self._git is None:
+            self._git = open_repo(self)
+        return self._git
 
     def all_ids(self):
         """Every step id: the step files and the done file's entries (the plan does not change once loaded)."""
@@ -2003,6 +2021,274 @@ def cmd_check(plan, args):
     return code
 
 
+# ---------------------------------------------------------------- git: the project repository, read only
+#
+# Git.run is the only place that runs git. It calls the git that PATH finds (none: exit 4) with an argument list,
+# never a shell, in an environment without the variables that would send git to another repository (GIT_REDIRECTS)
+# and with GIT_OPTIONAL_LOCKS=0 (plus --no-optional-locks), so that no call rewrites the project's index (a plain
+# `git status` refreshes it), and GIT_TERMINAL_PROMPT=0; paths come raw (-c core.quotepath=false, and -z where git
+# prints paths), dates as strict ISO 8601 (%aI, %cI). A call that runs longer than GIT_TIMEOUT seconds, or that fails,
+# stops the command with one line and exit 4. Calls are batched: one `log` for all commits of a range with their
+# trailers, one `diff-tree --stdin` for the changes of many commits, one `cat-file --batch-check` for many revisions.
+# The tool never writes into a project repository; only the plan's own history repository (PT-13) gets commits.
+
+GIT_TIMEOUT = 30.0                 # seconds for one git call
+GIT_REDIRECTS = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+                 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE')
+SHA_FULL = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
+DIFF_STATUS = re.compile(r'[A-Z][0-9]*')
+REVISION = re.compile(r'[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]*')       # a revision as a command line may name it
+
+
+class Commit(NamedTuple):
+    """A commit as Git.log reads it: full sha, parents (full shas), author and committer dates (strict ISO 8601),
+    subject, and the step ids its trailers name ([git] trailer; in their order, each once)."""
+    sha: str
+    parents: tuple
+    author_date: str
+    commit_date: str
+    subject: str
+    trailers: tuple
+
+
+class Change(NamedTuple):
+    """A changed path of a commit (git diff-tree --name-status): kind A, M, D, R, C, T, U or X (the score of a rename
+    or copy left out), the path (the new one of a rename), old (a rename's or copy's source, else ''). Paths are
+    decoded from UTF-8 with surrogateescape, so the bytes git printed are kept."""
+    kind: str
+    path: str
+    old: str
+
+
+def git_text(b):
+    return b.decode('utf-8', 'replace')
+
+
+class Git:
+    """One project repository (top: its work tree's top folder), and the git that runs on it. environ: the
+    environment to start from (default os.environ); GIT_REDIRECTS are left out of it, GIT_OPTIONAL_LOCKS=0,
+    GIT_TERMINAL_PROMPT=0 and GIT_NO_REPLACE_OBJECTS=1 (the history as committed, without `git replace`) added."""
+
+    def __init__(self, top, trailer='Plan-Step', environ=None):
+        self.exe = shutil.which('git', path=(os.environ if environ is None else environ).get('PATH'))
+        if not self.exe:
+            raise Fatal(EXIT_ENV, 'git not found on PATH (the git link needs git 2.22 or newer)')
+        self.top, self.trailer = top, trailer
+        self.env = {k: v for k, v in (os.environ if environ is None else environ).items() if k not in GIT_REDIRECTS}
+        self.env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1')
+
+    def run(self, args, stdin=None, cwd=None, ok=(0,)):
+        """git <args> in cwd (default: top) as a CompletedProcess with bytes. Fatal (exit 4, one line) when git
+        cannot start, runs longer than GIT_TIMEOUT seconds, or exits with a code not in ok."""
+        where, name = cwd or self.top, next((a for a in args if not a.startswith('-') and '=' not in a), '')
+        try:
+            p = subprocess.run([self.exe, '--no-optional-locks', '-c', 'core.quotepath=false', *args],
+                               input=b'' if stdin is None else stdin, cwd=where, env=self.env, capture_output=True,
+                               timeout=GIT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise Fatal(EXIT_ENV, f'git {name} took longer than {GIT_TIMEOUT:g} s in {where}; stopped') from None
+        except OSError as e:
+            raise Fatal(EXIT_ENV, f'git {name} cannot run in {where} ({e.strerror})') from None
+        if p.returncode not in ok:
+            msg = ' '.join(git_text(p.stderr).split()) or f'exit code {p.returncode}'
+            raise Fatal(EXIT_ENV, f'git {name} failed in {where}: {msg}')
+        return p
+
+    def resolve(self, revs):
+        """{rev: the full sha of the commit it names, or None} for each revision (a sha, an abbreviation, a branch,
+        HEAD~2, ...), in one `git cat-file --batch-check` (the revisions go in on stdin, never as arguments)."""
+        out = dict.fromkeys(revs)
+        asked = [r for r in out if isinstance(r, str) and REVISION.fullmatch(r)]
+        if asked:
+            text = git_text(self.run(['cat-file', '--batch-check'],
+                                     ''.join(f'{r}^{{commit}}\n' for r in asked).encode('utf-8')).stdout)
+            for r, line in zip(asked, text.split('\n')):
+                parts = line.split()
+                if len(parts) == 3 and parts[1] == 'commit' and SHA_FULL.fullmatch(parts[0]):
+                    out[r] = parts[0]
+        return out
+
+    def tip(self, branch):
+        """The full sha of the integration branch's tip: [project] branch (a branch name, refs/heads/<branch> first,
+        or any revision), or HEAD when it is empty. Fatal: exit 2 for a branch the repository does not have, exit 4
+        when HEAD has no commit."""
+        revs = ([branch] if branch.startswith('refs/') else [f'refs/heads/{branch}', branch]) if branch else ['HEAD']
+        got = self.resolve(revs)
+        sha = next((got[r] for r in revs if got[r]), None)
+        if sha:
+            return sha
+        if branch:
+            raise Fatal(EXIT_USAGE, f'[project] branch = {branch!r}: no such branch or commit in {self.top}')
+        raise Fatal(EXIT_ENV, f'HEAD has no commit in {self.top}')
+
+    def log(self, include, exclude=()):
+        """The commits that the include shas reach (themselves included) and the exclude shas do not (git log's
+        range), parents before children (--topo-order --reverse), as Commit records, in one `git log`. Shas only:
+        what a command line names goes through resolve first."""
+        if not all(SHA_ARG.fullmatch(x) for x in (*include, *exclude)):
+            raise ValueError(f'Git.log takes shas: {include!r}, {exclude!r}')
+        fmt = f'%H%x00%P%x00%aI%x00%cI%x00%s%x00%(trailers:key={self.trailer},valueonly,separator=%x2C,unfold)'
+        return [Commit(f[0], tuple(f[1].split()), f[2], f[3], f[4], trailer_values(f[5]))
+                for f in self._records(['log', '-z', '--topo-order', '--reverse', '--no-show-signature',
+                                        '--encoding=UTF-8', f'--format={fmt}', *include, *(f'^{x}' for x in exclude),
+                                        '--'], 6)]
+
+    def scan(self, tip):
+        """(sha, parents, step ids of its trailers) of every commit the tip reaches, parents before children: the
+        one walk over the branch that finds commits by trailer."""
+        fmt = f'%H%x00%P%x00%(trailers:key={self.trailer},valueonly,separator=%x2C,unfold)'
+        return [(f[0], tuple(f[1].split()), trailer_values(f[2]))
+                for f in self._records(['log', '-z', '--topo-order', '--reverse', '--no-show-signature',
+                                        f'--format={fmt}', tip, '--'], 3)]
+
+    def _records(self, args, n):
+        fields = git_text(self.run(args).stdout).split('\0')
+        return [fields[i:i + n] for i in range(0, len(fields) - n + 1, n)]
+
+    def changes(self, shas):
+        """{sha: [Change, ...]} of each commit against its parent (a root commit: every path added), in one `git
+        diff-tree --stdin -r -M --name-status -z`. A merge commit has no changes of its own here, as in git log."""
+        out = {s: [] for s in shas}
+        if not out:
+            return out
+        raw = self.run(['diff-tree', '--stdin', '--root', '-r', '-M', '--name-status', '-z'],
+                       ''.join(f'{s}\n' for s in out).encode('ascii')).stdout
+        toks, cur, i = raw.split(b'\0'), None, 0
+        while i < len(toks):
+            t = toks[i].decode('ascii', 'replace')
+            if not t:
+                i += 1
+            elif SHA_FULL.fullmatch(t):
+                cur, i = t, i + 1
+            elif DIFF_STATUS.fullmatch(t) and cur is not None and i + (3 if t[0] in 'RC' else 2) <= len(toks):
+                paths = [x.decode('utf-8', 'surrogateescape') for x in toks[i + 1:i + (3 if t[0] in 'RC' else 2)]]
+                out.setdefault(cur, []).append(Change(t[0], paths[-1], paths[0] if len(paths) == 2 else ''))
+                i += 1 + len(paths)
+            else:
+                raise Fatal(EXIT_ENV, f'git diff-tree printed {t[:40]!r}, which plan.py does not read')
+        return out
+
+    def is_ancestor(self, a, b):
+        """True when commit a is b or an ancestor of b (git merge-base --is-ancestor)."""
+        if not (SHA_ARG.fullmatch(a) and SHA_ARG.fullmatch(b)):
+            raise ValueError(f'is_ancestor takes shas: {a!r}, {b!r}')
+        return self.run(['merge-base', '--is-ancestor', a, b], ok=(0, 1)).returncode == 0
+
+    def leftovers(self):
+        """The work tree's uncommitted changes, untracked files included, as (XY, path, old) from `git status
+        --porcelain -z --untracked-files=all` (old: a rename's source, else ''). With GIT_OPTIONAL_LOCKS=0 and
+        --no-optional-locks: the index stays untouched, even when its stat data is stale."""
+        toks = self.run(['-c', 'core.fsmonitor=false', 'status', '--porcelain', '-z', '--untracked-files=all']
+                        ).stdout.split(b'\0')
+        out, i = [], 0
+        while i < len(toks):
+            t = toks[i].decode('utf-8', 'surrogateescape')
+            if len(t) < 4:
+                i += 1
+                continue
+            xy, path = t[:2], t[3:]
+            old = toks[i + 1].decode('utf-8', 'surrogateescape') if 'R' in xy or 'C' in xy else ''
+            out.append((xy, path, old))
+            i += 2 if old or 'R' in xy or 'C' in xy else 1
+        return out
+
+
+def trailer_values(text):
+    """The step ids of a commit's trailers as git prints them with separator=%x2C (one trailer may list several,
+    separated by commas): stripped, in their order, each once."""
+    return tuple(dict.fromkeys(v.strip() for v in text.split(',') if v.strip()))
+
+
+def open_repo(plan):
+    """The project repository of a plan as a Git: [project] repo (relative to the plan folder), which must be a
+    repository's top folder (else exit 2), else the repository that holds the plan folder (git rev-parse
+    --show-toplevel). A plan folder with a .git of its own (the plan history, PF3) needs [project] repo, since
+    git would find the plan's own repository (exit 2, naming the key). Exit 4 when git or the repository is missing."""
+    cfg, root = plan.cfg, os.path.abspath(plan.root)
+    repo = cfg.project['repo']
+    if repo:
+        start = os.path.normpath(os.path.join(root, repo))
+        what = f'[project] repo = {repo!r} ({start})'
+        if not os.path.isdir(start):
+            raise Fatal(EXIT_ENV, f'{what}: no such folder')
+    elif os.path.lexists(os.path.join(root, '.git')):
+        raise Fatal(EXIT_USAGE, f'{cfg.name}: [project] repo is required: the plan folder {plan.root} has a .git of '
+                                f'its own (the plan history), so git would find that repository instead of the '
+                                f'project\'s; set repo to the project repository\'s top folder, relative to the plan '
+                                f'folder ("." when it is the plan folder itself)')
+    else:
+        start, what = root, f'the plan folder {plan.root}'
+    g = Git(start, cfg.git['trailer'])
+    p = g.run(['rev-parse', '--show-toplevel'], ok=(0, 128))
+    top = git_text(p.stdout).rstrip('\n')
+    if p.returncode or not top:
+        msg = ' '.join(git_text(p.stderr).split())
+        raise Fatal(EXIT_ENV, f'no git work tree at {what}' + (f': {msg}' if msg else ''))
+    if repo and os.path.realpath(top) != os.path.realpath(start):
+        raise Fatal(EXIT_USAGE, f'{cfg.name}: [project] repo = {repo!r} is a folder inside the repository {top}, '
+                                f'not its top folder; name the top folder (may_change paths are relative to it)')
+    g.top = top
+    return g
+
+
+def recorded_commit(plan, sid):
+    """The commit a step records: its step file's commit, else its done-file entry's, when that is a sha (7 to 64
+    hex digits; 'none' and '' are no commit); else ''."""
+    for e in (plan.steps.get(sid), plan.done.get(sid)):
+        c = e.get('commit') if e else None
+        if isinstance(c, str) and SHA_ARG.fullmatch(c):
+            return c
+    return ''
+
+
+def recorded_steps(plan, shas):
+    """{sha: [step ids in plan order]} for the commits among shas (full shas) that a step records; an abbreviation
+    names the one commit among shas that it starts (none when it starts several)."""
+    ordered, out = sorted(set(shas)), {}
+    for sid in plan.ordered_step_ids():
+        c = recorded_commit(plan, sid)
+        if not c:
+            continue
+        i = bisect.bisect_left(ordered, c)
+        hits = [s for s in ordered[i:i + 2] if s.startswith(c)]      # sorted: a third one changes nothing
+        if len(hits) == 1:
+            out.setdefault(hits[0], []).append(sid)
+    return out
+
+
+def commit_steps(plan, commits):
+    """[(Commit, [(step id, via), ...])]: each commit's steps are its trailer's values (via 'trailer'), else the
+    steps that record it (via 'recorded', plan order), else none."""
+    rec = recorded_steps(plan, [c.sha for c in commits])
+    return [(c, [(s, 'trailer') for s in c.trailers] or [(s, 'recorded') for s in rec.get(c.sha, [])])
+            for c in commits]
+
+
+def step_commit_range(plan, git, ids=None, to_tip=False):
+    """The commits of the steps ids (None: every step of the plan) on the integration branch, and every commit between
+    them: (commits, found) with commits as git.log gives them, parents before children, and found the step commits
+    (full shas, by trailer and by recorded commit, in the branch's topological order). The range is every commit
+    that one of the step commits (with to_tip: or the branch's tip) reaches, itself included, and the parents of the
+    earliest step commit do not: in a linear history <first>^..<last> (<first>^..<tip>). No step commit on the
+    branch: ([], [])."""
+    tip = git.tip(plan.cfg.project['branch'])
+    scan = git.scan(tip)
+    known = plan.all_ids() if ids is None else set(ids)
+    rank = {sha: i for i, (sha, _, _) in enumerate(scan)}
+    found = {sha for sha, _, trailers in scan if known.intersection(trailers)}
+    found |= {sha for sha, sids in recorded_steps(plan, list(rank)).items() if known.intersection(sids)}
+    if not found:
+        return [], []
+    found = sorted(found, key=rank.get)
+    return git.log(found + [tip] if to_tip else found, scan[rank[found[0]]][1]), found
+
+
+def run_commits(plan, git, n):
+    """The commits of run n: step_commit_range of the steps its [[run]] table lists (README: the commits of a run).
+    Fatal (exit 2) for a run the plan does not have."""
+    return step_commit_range(plan, git, run_or_fail(plan, n, f'run {n}').get('steps', []))
+
+
 # ---------------------------------------------------------------- queries
 #
 # Each read command computes its result once and prints it as text or, with --json, as the envelope (json_out).
@@ -2312,6 +2598,47 @@ def cmd_deps(plan, args):
     print('downstream (depend on it):')
     for s in down:
         print(f'  {s:12} {plan.status(s):11} {plan.title(s)}')
+    return EXIT_OK
+
+
+def cmd_log(plan, args):
+    """The commits of run N (--run N: README, the commits of a run), of a range (--range A..B: what B reaches and A
+    does not, as git log A..B) or of the plan (every commit from the earliest one a step names to the integration
+    branch's tip), parents before children, each with its steps: its trailer's values, else the steps that record
+    it, else none."""
+    if args.run is not None:
+        run_or_fail(plan, args.run, f'log --run {args.run}')
+    elif args.range is not None:
+        a, sep, b = args.range.partition('..')
+        if not sep or b.startswith('.') or not REVISION.fullmatch(a) or not REVISION.fullmatch(b):
+            raise Fatal(EXIT_USAGE, f'log --range {args.range}: give two revisions as A..B, such as main~5..main')
+    git = plan.repo()
+    if args.run is not None:
+        commits = run_commits(plan, git, args.run)[0]
+    elif args.range is not None:
+        got = git.resolve([a, b])
+        missing = [r for r in (a, b) if not got[r]]
+        if missing:
+            raise Fatal(EXIT_USAGE, f'log --range {args.range}: {and_list(missing)} names no commit in {git.top}')
+        commits = git.log([got[b]], [got[a]])
+    else:
+        commits = step_commit_range(plan, git, to_tip=True)[0]
+    rows, known = commit_steps(plan, commits), plan.all_ids()
+    if args.json:
+        return json_out('log', plan.cfg.findings, {'run': args.run, 'range': args.range, 'commits': [
+            {'sha': c.sha, 'parents': list(c.parents), 'author_date': c.author_date, 'commit_date': c.commit_date,
+             'subject': c.subject, 'steps': [{'id': s, 'via': via, 'known': s in known} for s, via in steps]}
+            for c, steps in rows]}, EXIT_OK)
+    vias = {'trailer': 0, 'recorded': 0, '': 0}
+    for c, steps in rows:
+        names = ', '.join(s if s in known else f'{s} (not in the plan)' for s, _ in steps)
+        via = steps[0][1] if steps else ''
+        vias[via] += 1
+        print(f'{c.sha[:7]}  {c.commit_date[:10]} {c.commit_date[11:16]}  '
+              f'{names + (" (recorded)" if via == "recorded" else "") if steps else "no step"}  {c.subject}')
+    if not args.quiet:
+        print(f'{len(rows)} commits: {vias["trailer"]} with a trailer, {vias["recorded"]} by a recorded commit, '
+              f'{vias[""]} naming no step')
     return EXIT_OK
 
 
@@ -2899,8 +3226,9 @@ def cmd_snapshot(plan, args):
 # ---------------------------------------------------------------- command line
 
 COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'done': cmd_done, 'who': cmd_who,
-            'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph, 'snapshot': cmd_snapshot}
-READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'affects', 'deps', 'run', 'graph')     # they have --json
+            'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph, 'log': cmd_log,
+            'snapshot': cmd_snapshot}
+READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'affects', 'deps', 'run', 'graph', 'log')     # they have --json
 JSON_HELP = 'print the result as one JSON document (schema plan/1; see README.md)'
 QUIET_HELP = 'leave out summary and confirmation lines (check\'s summary, done\'s and graph --out\'s confirmation)'
 
@@ -2946,6 +3274,11 @@ def parser():
     p.add_argument('--mermaid', action='store_true', help='one Mermaid flowchart per stage instead of the node list')
     p.add_argument('--out', metavar='DIR', help='write DIR/graph.json (what --json prints) and DIR/graph.md (what '
                                                 '--mermaid prints) instead of printing the graph')
+    p = sub.add_parser('log', parents=read)
+    which = p.add_mutually_exclusive_group()
+    which.add_argument('--run', type=int, metavar='N', help='the commits of run N: from the earliest commit of its '
+                                                            'steps to the latest (README)')
+    which.add_argument('--range', metavar='A..B', help='the commits B reaches and A does not, as git log A..B')
     p = sub.add_parser('snapshot', parents=[quiet])
     p.add_argument('label', help='a word for the copy\'s name: .history/<date>-<time>-<label>')
     return ap

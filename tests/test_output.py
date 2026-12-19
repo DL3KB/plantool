@@ -68,6 +68,9 @@ DATA = {
     'affects': {'id': str, 'type': OneOf(('decision', 'external', 'section', 'step')), 'target': ANY,
                 'steps': [STEP]},
     'graph': {'nodes': [ANY], 'edges': [{'from': str, 'to': str, 'type': str}]},
+    'log': {'run': Maybe(int), 'range': TEXT, 'commits': [
+        {'sha': str, 'parents': [str], 'author_date': str, 'commit_date': str, 'subject': str,
+         'steps': [{'id': str, 'via': OneOf(('trailer', 'recorded')), 'known': bool}]}]},
 }
 TARGETS = {     # affects: the target's shape by data.type
     'decision': {'id': str, 'value': ANY, 'status': TEXT, 'meaning': TEXT},
