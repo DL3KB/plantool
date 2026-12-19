@@ -1,0 +1,30 @@
+# Decision references: one in force with an alias, one replaced by it, one open, one that is not ours.
+[[decision]]
+id = "D8"
+value = "b+c"
+status = "binding"
+meaning = "The lamp blinks blue (b) and cyan (c), never amber (a)."
+date = "2026-12-10"
+aliases = ["W8"]
+
+[[decision]]
+id = "D4"
+value = "a"
+status = "superseded"
+superseded_by = "D8"
+meaning = "The lamp blinks amber (a)."
+date = "2026-11-02"
+
+[[decision]]
+id = "D7"
+value = "a, b or c"
+status = "open"
+meaning = "How long the lamp blinks: a) one second, b) two, c) until reset."
+date = "2026-12-12"
+
+[[decision]]
+id = "X3"
+value = "one table for the tides"
+status = "info"
+meaning = "The harbor team keeps the tide table; a text value."
+date = "2026-12-01"

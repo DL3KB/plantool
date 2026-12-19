@@ -1,0 +1,51 @@
+{
+  "schema": "plan/1",
+  "command": "check",
+  "ok": false,
+  "errors": [
+    {
+      "code": "E-REF-UNKNOWN",
+      "where": "rules.md:4",
+      "step": "",
+      "msg": "refers to {D9}, but D9 is no decision id or alias in decisions.toml (write \\{D9} for a literal {D9})"
+    },
+    {
+      "code": "E-REF-REPLACED",
+      "where": "steps/T-1.md:5",
+      "step": "T-1",
+      "msg": "refers to {D4} but D4 is superseded (by D8): refer to {D8} instead"
+    },
+    {
+      "code": "E-REF-UNKNOWN",
+      "where": "steps/T-1.md:8",
+      "step": "T-1",
+      "msg": "refers to {D9}, but D9 is no decision id or alias in decisions.toml (write \\{D9} for a literal {D9})"
+    }
+  ],
+  "warnings": [
+    {
+      "code": "W-REF-OPEN",
+      "where": "steps/T-1.md:6",
+      "step": "T-1",
+      "msg": "refers to {D7} but D7 is open, not decided yet: brief shows the value it holds now (a, b or c)"
+    },
+    {
+      "code": "W-DECISION-UNNAMED",
+      "where": "steps/T-2.md",
+      "step": "T-2",
+      "msg": "the text names X3; add to front matter decisions"
+    }
+  ],
+  "data": {
+    "counts": {
+      "step_files": 2,
+      "done_entries": 0,
+      "decisions": 4,
+      "externals": 0,
+      "runs": 1,
+      "sections": {}
+    },
+    "mentions": 0,
+    "suppressions": 2
+  }
+}

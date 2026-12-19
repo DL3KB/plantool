@@ -1,0 +1,11 @@
+order = ["S1"]
+
+[[stage]]
+id = "S1"
+title = "The lamp"
+
+[[run]]
+id = 1
+stage = "S1"
+title = "References"
+steps = ["T-1", "T-2"]

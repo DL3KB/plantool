@@ -1,0 +1,37 @@
+# Brief for T-1: Blink the lamp  (stage S1, run 1, build, status open)
+
+Hours: [0.5, 1.0]
+Blocked by: decision D7 is open (since 2026-12-12)
+
+## Depends on
+- nothing
+
+## Decisions this step relies on (binding values)
+- D8 = b+c (binding, 2026-12-10): The lamp blinks blue (b) and cyan (c), never amber (a).
+- D7 = a, b or c (open, 2026-12-12): How long the lamp blinks: a) one second, b) two, c) until reset.
+- X3 = one table for the tides (info, 2026-12-01): The harbor team keeps the tide table; a text value.
+
+## May change
+- src/lamp.py
+
+## Tests
+- tests/test_lamp.py
+
+## Stop rules
+- the lamp no longer follows D8 = b+c (binding, 2026-12-10): stop and report
+
+## The step
+# T-1 Blink the lamp
+
+The lamp follows D8 = b+c (binding, 2026-12-10), and the alias reads the same: D8 = b+c (binding, 2026-12-10).
+The colours are D8 = b+c (binding, 2026-12-10) a short blink each, not a mention.
+An old answer: D4 = a (superseded, 2026-11-02).
+Still open: D7 = a, b or c (open, 2026-12-12).
+Not ours: X3 = one table for the tides (info, 2026-12-01).
+No such decision: {D9}.
+Template literals stay: ${D8} and ${name}.
+Placeholders stay: {path}, {dir}.md, { on = "D8" } and {"D8": 1}.
+Doubled braces stay: {{D8}}; so does the escape \{D8}.
+
+## Later steps that depend on this one (edit their text directly if your work changes what they need)
+T-2

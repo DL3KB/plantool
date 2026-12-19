@@ -1,0 +1,70 @@
+{
+  "schema": "plan/1",
+  "command": "brief",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "step": {
+      "id": "T-1",
+      "title": "Blink the lamp",
+      "stage": "S1",
+      "run": 1,
+      "kind": "build",
+      "status": "open",
+      "hours": [0.5, 1.0],
+      "commit": null
+    },
+    "wait": null,
+    "resumed": null,
+    "preamble": null,
+    "fields": {},
+    "needs": [],
+    "blockers": [
+      {
+        "kind": "decision",
+        "id": "D7",
+        "reason": "decision D7 is open (since 2026-12-12)"
+      }
+    ],
+    "notes": [],
+    "gates": [],
+    "depends_on": [],
+    "decisions": [
+      {
+        "name": "D8",
+        "id": "D8",
+        "value": "b+c",
+        "status": "binding",
+        "date": "2026-12-10",
+        "decided_by": "developer",
+        "meaning": "The lamp blinks blue (b) and cyan (c), never amber (a)."
+      },
+      {
+        "name": "D7",
+        "id": "D7",
+        "value": "a, b or c",
+        "status": "open",
+        "date": "2026-12-12",
+        "decided_by": "developer",
+        "meaning": "How long the lamp blinks: a) one second, b) two, c) until reset."
+      },
+      {
+        "name": "X3",
+        "id": "X3",
+        "value": "one table for the tides",
+        "status": "info",
+        "date": "2026-12-01",
+        "decided_by": "developer",
+        "meaning": "The harbor team keeps the tide table; a text value."
+      }
+    ],
+    "sections": [],
+    "may_change": ["src/lamp.py"],
+    "tests": ["tests/test_lamp.py"],
+    "stop_rules": ["the lamp no longer follows {D8}: stop and report"],
+    "brief_sections": [],
+    "text": "# T-1 Blink the lamp\n\nThe lamp follows {D8}, and the alias reads the same: {W8}.\nThe colours are {D8} a short blink each, not a mention.\nAn old answer: {D4}.\nStill open: {D7}.\nNot ours: {X3}.\nNo such decision: {D9}.\nTemplate literals stay: ${D8} and ${name}.\nPlaceholders stay: {path}, {dir}.md, { on = \"D8\" } and {\"D8\": 1}.\nDoubled braces stay: {{D8}}; so does the escape \\{D8}.",
+    "dependents": ["T-2"]
+  }
+}

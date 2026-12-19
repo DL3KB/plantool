@@ -1,0 +1,6 @@
+warning: steps/T-1.md:6: refers to {D7} but D7 is open, not decided yet: brief shows the value it holds now (a, b or c)
+warning: steps/T-2.md: the text names X3; add to front matter decisions
+ERROR: steps/T-1.md:5: refers to {D4} but D4 is superseded (by D8): refer to {D8} instead
+ERROR: steps/T-1.md:8: refers to {D9}, but D9 is no decision id or alias in decisions.toml (write \{D9} for a literal {D9})
+ERROR: rules.md:4: refers to {D9}, but D9 is no decision id or alias in decisions.toml (write \{D9} for a literal {D9})
+2 step files, 0 done entries, 4 decisions, 1 runs; 3 errors, 2 warnings; 0 mentions checked, 2 suppressions

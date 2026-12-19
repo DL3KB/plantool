@@ -262,6 +262,10 @@ GOLDENS = [     # (fixture, arguments, golden file in tests/golden/<fixture>/)
     ('gates', ('graph', '--mermaid'), 'graph.md'),
     ('d8', ('graph',), 'graph.txt'),
     ('d8', ('graph', '--json'), 'graph.json'),
+    ('refs', ('brief', 'T-1'), 'brief-T-1.txt'),
+    ('refs', ('brief', 'T-1', '--raw'), 'brief-T-1-raw.txt'),
+    ('refs', ('brief', 'T-1', '--json'), 'brief-T-1.json'),
+    ('refs', ('brief', 'T-1', '--raw', '--json'), 'brief-T-1-raw.json'),
 ]
 READ_CALLS = {  # every read command, in text and as JSON, on the two richest fixtures
     'rich-sample': [('check',), ('ready', '--all'), ('ready', '--run', '2'), ('brief', 'T-3'), ('brief', 'T-4'),
@@ -275,13 +279,14 @@ READ_CALLS = {  # every read command, in text and as JSON, on the two richest fi
               ('deps', 'PACK'), ('affects', 'Q2'),
               ('affects', 'model-blue'), ('affects', 'workshop-ready'), ('affects', 'T-3'), ('graph',),
               ('agents-md',)],
+    'refs': [('brief', 'T-1'), ('brief', 'T-1', '--raw'), ('brief', 'T-2'), ('affects', 'X3'), ('graph',)],
 }
 
 
 class FixtureCopies(PlanTestCase):
     """One temporary copy of each fixture for the whole class (read commands only), checked byte-identical at the
     end."""
-    NAMES = ('rich-sample', 'gates', 'd8')
+    NAMES = ('rich-sample', 'gates', 'd8', 'refs')
 
     @classmethod
     def setUpClass(cls):
@@ -606,7 +611,7 @@ def shuffle_front_matter(text, rng):
 class SameBytes(FixtureCopies):
     """The read commands run on class-wide copies of the fixtures (FixtureCopies checks that they stay
     byte-identical); the shuffled copies are new folders."""
-    NAMES = ('rich-sample', 'gates', 'd2', 'd3', 'd5', 'd6', 'globs', 'minor-ids')
+    NAMES = ('rich-sample', 'gates', 'd2', 'd3', 'd5', 'd6', 'globs', 'minor-ids', 'refs')
 
     def shuffled_copy(self, name, seed):
         """A copy of a fixture written file by file in a shuffled order, with the [[...]] tables of its TOML files

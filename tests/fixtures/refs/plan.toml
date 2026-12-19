@@ -1,0 +1,6 @@
+# plantool configuration of this fixture: decision references ("{D8}") in step texts and a scanned file.
+[ids]
+step = ['T-\d+']
+
+[files]
+scan = ["rules.md"]

@@ -12,6 +12,8 @@ The first version as a tool of its own, built from a baseline that checked one p
   and the plan history are configuration, so `plan.py` holds nothing of one project.
 - `check`: the decision register and the mention grammar, readiness with typed blockers, externals and gates, the
   schedule checks, `may_change` read as git reads it, one clear line for a malformed file.
+- Decision references: `{D2}` in a text instead of a restated value; `check` validates it, `brief` shows the
+  decision's value in its place (`brief --raw`: the text as written).
 - The output contract: `--json` (schema `plan/1`) on every read command, fixed exit codes, the order rule; the typed
   graph on demand.
 - Progress from evidence: the git link (`log`, `verify`, the gated `done`, `check --git`), `start`, `wait` and
@@ -23,4 +25,4 @@ The first version as a tool of its own, built from a baseline that checked one p
   `skill/SKILL.md` is a portable skill with the agents' steps.
 - Safe writes: every write atomic, verified front-matter edits, an idempotent `done`; read commands write nothing.
 
-plan.py sha256: 6822cf3cc8ef74a3059a30ee8eb5fa37283736f9db73b069b7158ae3a96ffdb3
+plan.py sha256: e82393172762dab845d746cf0f15a8964ad045109a9fe92ee33aeeeab068fbd4

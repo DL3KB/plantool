@@ -837,6 +837,25 @@ class Grammar:
         return None, frozenset(), True, ()
 
 
+# A decision reference, "{D2}" in a text: check validates it, brief shows the decision's value in its place. The
+# braces hold one name without spaces, and it is a reference only when that name is a decision id or alias, or has
+# the shape of the register's names (Plan.ref_shape: the same letters with other digits, such as D9 next to D2: an
+# unknown decision). So "{path}", "{ a = 1 }" and JSON are no references. Neither are braces after "$" or "\" (a
+# template literal such as "${D2}", and "\{D2}", the escape for a literal "{D2}") or doubled braces ("{{D2}}", as
+# templates write them).
+REF_RX = re.compile(r'(?<![$\\{])\{([^\s{}]+)\}(?!\})')
+
+
+class Ref(NamedTuple):
+    """A decision reference in a text: where it starts and ends (the braces included), the name between the braces,
+    and the decision id it stands for (an alias leads to its decision; None for an ambiguous alias, bad_names, and for
+    a name of the register's shape that names no decision)."""
+    start: int
+    end: int
+    name: str
+    did: object
+
+
 # ---------------------------------------------------------------- schema: step fields
 
 CORE_FIELDS = {
@@ -1193,7 +1212,7 @@ class Plan:
         self.sections = {}             # [[sections]] id -> {number: text}
         self.mentions = []             # what check read: (where, Mention) of every decision mention it compared
         self.suppressions = 0          # ignore directives in the texts check read
-        self._values, self._names_rx = {}, None
+        self._values, self._names_rx, self._ref_shape = {}, None, None
         self._ids, self._readiness, self._order, self._ranks = None, {}, None, None
         self._git = None               # the project repository (Plan.repo), opened on first use
         self._events = None            # events.jsonl (Plan.events), read on first use
@@ -1550,6 +1569,43 @@ class Plan:
                 covered = mn.col + len(mn.text)
         return out
 
+    def ref_shape(self):
+        """The regex of the register's name shapes (REF_RX): each decision id and alias with its runs of digits read
+        as any digits (D2 and LC1 give D\\d+ and LC\\d+), or None for an empty register."""
+        if self._ref_shape is None:
+            shapes = set()
+            for name in list(self.decisions) + list(self.aliases) + list(self.bad_names):
+                parts = re.split(r'(\d+)', name)
+                shapes.add(''.join(r'\d+' if i % 2 else re.escape(p) for i, p in enumerate(parts)))
+            self._ref_shape = re.compile('|'.join(sorted(shapes))) if shapes else False
+        return self._ref_shape or None
+
+    def references_in(self, text):
+        """The decision references in a text ("{D2}": REF_RX) as Ref records, in text order: a decision id or alias,
+        an ambiguous alias, or a name of the register's shape that names no decision. Other braces are left out."""
+        if '{' not in text:
+            return []
+        out, shape = [], self.ref_shape()
+        for m in REF_RX.finditer(text):
+            name = m.group(1)
+            if name in self.decisions or name in self.aliases:
+                out.append(Ref(m.start(), m.end(), name, self.aliases.get(name, name)))
+            elif name in self.bad_names or (shape is not None and shape.fullmatch(name)):
+                out.append(Ref(m.start(), m.end(), name, None))
+        return out
+
+    def shown(self, text):
+        """A text as brief shows it: each reference to a decision replaced by "D2 = b+c (binding, 2026-01-05)", the
+        id, the value, the status and the date as decisions.toml holds them (whatever the status: check reports a
+        replaced or open one); a reference to no decision stays as written."""
+        out, at = [], 0
+        for r in self.references_in(text):
+            if r.did is not None:
+                x = self.decisions[r.did]
+                out += [text[at:r.start], f'{r.did} = {x.get("value")} ({x.get("status")}, {x.get("date")})']
+                at = r.end
+        return ''.join(out) + text[at:] if out else text
+
     def agrees(self, mn):
         """True when a compared mention's answer fits the decision's value."""
         kind, value = self.value_of(mn.did)
@@ -1569,13 +1625,15 @@ class Plan:
         return out
 
     def mentioned(self, e):
-        """The decisions a step's texts mention (ignore directives respected)."""
+        """The decisions a step's texts mention or refer to ("{D2}"), ignore directives respected."""
         out = set()
         for _, text in self.step_texts(e):
             for line in text.splitlines():
                 body, skip, _, _ = self.directive(line)
                 if body is not None:
                     out.update(mn.did for mn in self.mentions_in(body) if mn.name not in skip and mn.did not in skip)
+                    out.update(r.did for r in self.references_in(body)
+                               if r.did is not None and r.name not in skip and r.did not in skip)
         return out
 
     def bad_names_in(self, sid):
@@ -1731,11 +1789,13 @@ class Plan:
 # ---------------------------------------------------------------- check
 
 def scan_text(plan, where, text, used=None, step=''):
-    """Forbidden lines, decision mentions against their binding values, section numbers and step ids in a text.
+    """Forbidden lines, decision mentions against their binding values, decision references ("{D2}":
+    check_reference), section numbers and step ids in a text.
 
     A line's ignore directive comes first (Grammar.directive): v0's form skips the line; "<marker> <id>: <reason>"
-    skips that id's mentions and leaves the text before the marker to the other checks (forbidden lines see the
-    whole line). Every directive counts in plan.suppressions; every compared mention goes to plan.mentions."""
+    skips that id's mentions and references and leaves the text before the marker to the other checks (forbidden
+    lines see the whole line). Every directive counts in plan.suppressions; every compared mention goes to
+    plan.mentions."""
     cfg = plan.cfg
     for ln, line in enumerate(text.splitlines(), 1):
         body, skip, directive, unknown = plan.directive(line)
@@ -1770,6 +1830,11 @@ def scan_text(plan, where, text, used=None, step=''):
                              step)
             if used is not None:
                 used.add(mn.did)
+        for ref in plan.references_in(body):
+            if ref.name in skip or ref.did in skip:
+                continue
+            if check_reference(plan, at, ref, step) and used is not None:
+                used.add(ref.did)
         for sec in cfg.sections:
             known = plan.sections.get(sec['id'])
             if sec['mention_rx'] is None or not known:
@@ -1783,6 +1848,34 @@ def scan_text(plan, where, text, used=None, step=''):
                 if m.group(1) not in plan.all_ids() and m.group(1) not in skip:
                     plan.warn('W-STEP-MENTION', at, f'mentions {m.group(1)}, which is neither a step file nor in '
                                                     f'{cfg.files["done"]}', step)
+
+
+def check_reference(plan, at, ref, step=''):
+    """A decision reference ("{D2}") in a text: a name that is no decision, or an ambiguous alias, is an error, and so
+    is a replaced decision (naming the one in force); an open decision is a warning (brief shows the value it holds
+    now); a decision in force, or one that is not ours to decide, is fine. True when the reference names a decision
+    that the step's front matter should list (W-DECISION-UNNAMED): any but an unknown, ambiguous or replaced one."""
+    shown = '{' + ref.name + '}'
+    if ref.name in plan.bad_names:
+        plan.err('E-DECISION-ALIAS', at, f'refers to {shown}, which is ambiguous ({plan.bad_names[ref.name]})', step)
+        return False
+    if ref.did is None:
+        plan.err('E-REF-UNKNOWN', at, f'refers to {shown}, but {ref.name} is no decision id or alias in '
+                                      f'decisions.toml (write \\{shown} for a literal {shown})', step)
+        return False
+    st = plan.decisions[ref.did].get('status')
+    meaning = plan.cfg.meaning(st)
+    if meaning == 'replaced':
+        end = plan.chain(ref.did)[-1]
+        now = f': refer to {{{end}}} instead' if plan.cfg.meaning(plan.decisions[end].get('status')) == 'in_force' \
+            else ''
+        plan.err('E-REF-REPLACED', at, f'refers to {shown} but {ref.did} is {st} (by '
+                                       f'{plan.replaced_by_text(ref.did)}){now}', step)
+        return False
+    if meaning == 'open':
+        plan.warn('W-REF-OPEN', at, f'refers to {shown} but {ref.did} is {st}, not decided yet: brief shows the value '
+                                    f'it holds now ({plan.decisions[ref.did].get("value")})', step)
+    return True
 
 
 def check_decisions(plan):
@@ -3042,11 +3135,27 @@ def wait_lines(w, r):
     return []
 
 
-def brief_json(plan, sid):
+def brief_texts(plan, e, raw=False):
+    """A function that gives a step field's value as brief shows it: the texts of the fields the schema marks text
+    = true (a string, or each string of a list) with their decision references shown (Plan.shown), unless raw."""
+    spec = plan.cfg.all_fields()
+
+    def show(f, v):
+        if raw or not spec.get(f, {}).get('text'):
+            return v
+        if isinstance(v, list):
+            return [plan.shown(x) if isinstance(x, str) else x for x in v]
+        return plan.shown(v) if isinstance(v, str) else v
+    return show
+
+
+def brief_json(plan, sid, raw=False):
     """The data of brief --json: the step, its wait or the resume that ended it, its project fields, needs, blockers,
     notes and gates, its dependencies, its decisions with their binding values, its sections, may_change, tests,
-    stop rules, brief sections, its text and the later steps that depend on it (in plan order)."""
+    stop rules, brief sections, its text and the later steps that depend on it (in plan order). The texts show
+    their decision references as the text output does (raw: as written)."""
     cfg, e = plan.cfg, plan.steps[sid]
+    show = brief_texts(plan, e, raw)
     decisions = []
     for d in as_list(e.get('decisions')):
         did, x = plan.decision_named(d)
@@ -3065,17 +3174,18 @@ def brief_json(plan, sid):
         step=dict(step_json(plan, sid), commit=e.get('commit') or None),
         wait=wait_json(plan, sid), resumed=resumed_json(plan, sid),
         preamble=cfg.brief['preamble'] or None,
-        fields={f: e[f] for f in cfg.fields if f in e},
+        fields={f: show(f, e[f]) for f in cfg.fields if f in e},
         needs=e.get('needs', []),
         **readiness_json(plan, sid, e.get('status') in CLOSED),
         depends_on=[{'id': d, 'title': plan.entry(d).get('title'), 'status': plan.status(d),
                      'commit': plan.entry(d).get('commit') or None} for d in as_list(e.get('depends_on'))],
         decisions=decisions,
         sections=sections,
-        may_change=e.get('may_change', []), tests=e.get('tests', []), stop_rules=e.get('stop_rules', []),
-        brief_sections=[{'field': f, 'heading': spec['brief_section'], 'value': e[f]}
+        may_change=e.get('may_change', []), tests=e.get('tests', []),
+        stop_rules=show('stop_rules', e.get('stop_rules', [])),
+        brief_sections=[{'field': f, 'heading': spec['brief_section'], 'value': show(f, e[f])}
                         for f, spec in cfg.fields.items() if spec['brief_section'] and e.get(f)],
-        text=e.get('_body', '').strip(),
+        text=e.get('_body', '').strip() if raw else plan.shown(e.get('_body', '').strip()),
         dependents=plan.plan_order(plan.downstream(sid)))
 
 
@@ -3090,7 +3200,8 @@ def cmd_brief(plan, args):
         return refuse(plan, args, [error('E-DECISION-ALIAS', 'decisions.toml', plan.bad_names[name]) for name in bad],
                       f'brief {args.step}: the step names {and_list(bad)}; fix decisions.toml first')
     if args.json:
-        return json_out('brief', cfg.findings, brief_json(plan, args.step), EXIT_OK)
+        return json_out('brief', cfg.findings, brief_json(plan, args.step, args.raw), EXIT_OK)
+    show = brief_texts(plan, e, args.raw)
     first = wait_lines(wait_json(plan, args.step), resumed_json(plan, args.step))     # the resume note comes first
     if first:
         print('\n'.join(first) + '\n')
@@ -3099,7 +3210,7 @@ def cmd_brief(plan, args):
     print()
     if cfg.brief['preamble']:
         print(cfg.brief['preamble'].rstrip('\n'))
-    print(f'Hours: {e.get("hours")}' + ''.join(f'   {spec["brief"]}: {e.get(f)}'
+    print(f'Hours: {e.get("hours")}' + ''.join(f'   {spec["brief"]}: {show(f, e.get(f))}'
                                                for f, spec in cfg.fields.items() if spec['brief']))
     if e.get('needs'):
         print('Outside prerequisites: ' + '; '.join(str(x) for x in as_list(e['needs'])))
@@ -3139,14 +3250,15 @@ def cmd_brief(plan, args):
     for g in as_list(e.get('may_change')) or [empty['may_change']]:
         print(f'- {g}')
     print('\n## Tests\n' + ('\n'.join(f'- {t}' for t in as_list(e.get('tests'))) or f'- {empty["tests"]}'))
-    print('\n## Stop rules\n' + ('\n'.join(f'- {s}' for s in as_list(e.get('stop_rules'))) or
+    print('\n## Stop rules\n' + ('\n'.join(f'- {s}' for s in as_list(show('stop_rules', e.get('stop_rules')))) or
                                   f'- {empty["stop_rules"]}'))
     for f, spec in cfg.fields.items():
-        v = e.get(f)
+        v = show(f, e.get(f))
         if spec['brief_section'] and v:
             body = '\n'.join(f'- {x}' for x in v) if isinstance(v, list) else str(v)
             print(f'\n## {spec["brief_section"]}\n' + body)
-    print('\n## The step\n' + e.get('_body', '').strip())
+    body = e.get('_body', '').strip()
+    print('\n## The step\n' + (body if args.raw else plan.shown(body)))
     down = plan.downstream(args.step)
     if down:
         print('\n## Later steps that depend on this one (edit their text directly if your work changes what they need)')
@@ -5886,6 +5998,9 @@ def parser():
     p.add_argument('--run', type=int, metavar='N', help='only the steps of run N')
     p = sub.add_parser('brief', parents=read)
     p.add_argument('step')
+    p.add_argument('--raw', action='store_true', help='show the step\'s texts as written: a decision reference such '
+                                                      'as {D2} stays as it is instead of showing the decision\'s '
+                                                      'value')
     p = sub.add_parser('start', parents=[quiet])
     p.add_argument('step')
     p.add_argument('--force', metavar='REASON', help='start the step even when start refuses (a blocker; a step that '

@@ -250,7 +250,7 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | --- | --- |
 | `check [--stage S] [--scan FILE ...] [--strict] [--git]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`). Exit 1 on an error; with `--strict` on any finding, warnings included (the launch gate). `--stage S` checks the steps of stage S; a stage the plan does not have is a usage error (exit 2), so a typo never passes the gate. `--git` also compares the steps' statuses with the integration branch (below: the git checks): a done step whose recorded commit names no commit (`V-SHA`, an error) or one the branch does not reach (`V-ANCESTOR`, an error); a step that is open, in progress or waits while commits on the branch carry its trailer (`V-ORPHAN`, a warning). Without `--git`, `check` never starts git |
 | `ready [--all] [--run N]` | the open steps without a blocker (`READY`), in plan order; `--all` adds the blocked ones; `--run N` keeps the steps run N lists. The step line keeps the baseline's layout (`waits for:` names the dependencies that block, `needs:` the raw needs); indented lines below it name the other blockers (`blocked by:`), the notes and the gates, each a list joined by `; `. Exit 0, also when nothing is ready (`nothing ready`) |
-| `brief <step>` | what a build agent reads: first, before the baseline's layout, the resume note, as one line and a blank line: for a step that waits, `Waits on Q1 (decision, open): <note>` (what it waits on, its kind and status as the plan holds it; `(no decision or external of that name)` when its `wait.on` names none); for a step that is open or in progress again after `resume`, while its round of work is open (no `done` event since), `Resumed <date> <time> after a wait on Q1: <note>` (the resume event in `events.jsonl`, which keeps the wait's note, so an agent restarted on the step reads it); then the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr); a step without a step file is a usage error (exit 2) |
+| `brief <step> [--raw]` | what a build agent reads: first, before the baseline's layout, the resume note, as one line and a blank line: for a step that waits, `Waits on Q1 (decision, open): <note>` (what it waits on, its kind and status as the plan holds it; `(no decision or external of that name)` when its `wait.on` names none); for a step that is open or in progress again after `resume`, while its round of work is open (no `done` event since), `Resumed <date> <time> after a wait on Q1: <note>` (the resume event in `events.jsonl`, which keeps the wait's note, so an agent restarted on the step reads it); then the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says, and its text. In the step's texts (its text, its stop rules and the fields `[fields]` marks `text = true`) each decision reference such as `{D2}` shows the decision instead, `D2 = b+c (binding, 2026-12-10)` (below: decision references); `--raw` prints them as written. A step that names an ambiguous alias gets no brief (exit 1, the error on stderr); a step without a step file is a usage error (exit 2) |
 | `start <step> [--force REASON] [--by WHO]` | starts a step: `status = "in_progress"` in its front matter (a verified edit, below), then a `start` event in `events.jsonl`. A step in progress already changes nothing (exit 0). Refused, with nothing written (exit 3, the reasons on stderr): a step that is done, dropped or waits (`E-START-STATUS`), and an open step with a blocker, one `E-START-BLOCKED` per blocker as `ready` and `brief` find them, its kind in brackets (`T-9 is blocked (waits): dependency T-6 waits (on glass)`: a waiting dependency means wait, not fail). `--force REASON` starts it anyway: a `force` event (the reason and the refusals) comes before the `start` event. `--by WHO` fills the events' `by`. A step without a step file, an empty reason or a bad `PLAN_TEST_NOW` exits 2. No git |
 | `wait <step> --on ID [--note TEXT] [--by WHO]` | sets a step that is open or in progress to wait on a decision (its id or an alias; the id is written) or an external: `status = "waits"` and `wait = { on = "<id>", note = "<note>", was = "<the status it had>" }` in its front matter (a verified edit, below), then a `wait` event (its note: `on <id>: <note>`). The same wait again (the same `on` and note) changes nothing (exit 0). Refused, with nothing written (exit 3, on stderr): a step that waits already on something else or with another note (resume it first), and a step that is done, dropped or of another status (`E-WAIT-STATUS`). An `--on` that names no decision or external, or an ambiguous alias, and a step without a step file exit 2. A name that is both a decision and an external is the decision, as `status` counts it. `brief` prints the note first (above). No git |
 | `resume <step> [--by WHO]` | ends a step's wait: the `wait` table out of its front matter and `status` back to the table's `was` (`open` or `in_progress`; `open` when the table names neither, such as a wait set by hand), in one verified edit, then a `resume` event with the wait's note (`on <id>: <note>`), which `brief` prints first while the step's round of work is open. It says when the decision is still open or the external not met, and resumes the step anyway. A step that is open or in progress changes nothing (exit 0); one that is done, dropped or of another status is refused (exit 3, `E-RESUME-STATUS`); a step without a step file exits 2. No git |
@@ -334,7 +334,7 @@ no value; a blocker, note or gate is `{"kind", "id", "reason"}`):
 | --- | --- |
 | `check` | `{"counts": {"step_files", "done_entries", "decisions", "externals", "runs", "sections": {<id>: n}}, "mentions", "suppressions"}` |
 | `ready` | `{"steps": [step + "ready", "blockers", "notes", "gates"]}`, in plan order |
-| `brief` | `{"step": step + "commit", "wait": {"on", "kind", "status", "note"}, "resumed": {"ts", "by", "note"}, "preamble", "fields": {<project field>: value}, "needs", "blockers", "notes", "gates", "depends_on": [{"id", "title", "status", "commit"}], "decisions": [{"name", "id", "value", "status", "date", "decided_by", "meaning"}], "sections": [{"section", "field", "number", "text"}], "may_change", "tests", "stop_rules", "brief_sections": [{"field", "heading", "value"}], "text", "dependents"}`: `wait` null unless the step waits (`kind` and `status` those of the decision or external it waits on, null when `on` names none), `resumed` null unless the text's first line names a resume (the resume event's values, null where they are no text) |
+| `brief` | `{"step": step + "commit", "wait": {"on", "kind", "status", "note"}, "resumed": {"ts", "by", "note"}, "preamble", "fields": {<project field>: value}, "needs", "blockers", "notes", "gates", "depends_on": [{"id", "title", "status", "commit"}], "decisions": [{"name", "id", "value", "status", "date", "decided_by", "meaning"}], "sections": [{"section", "field", "number", "text"}], "may_change", "tests", "stop_rules", "brief_sections": [{"field", "heading", "value"}], "text", "dependents"}`: `wait` null unless the step waits (`kind` and `status` those of the decision or external it waits on, null when `on` names none), `resumed` null unless the text's first line names a resume (the resume event's values, null where they are no text); `text`, `stop_rules` and the text fields in `fields` and `brief_sections` show decision references as the text output does (with `--raw` as written) |
 | `run` | `{"run": {"id", "stage", "title", "review", "look"}, "steps": [step + "commit", "fields", "ready", "blockers", "notes", "gates"], "hours": [low, high]}`: a run script's input (the steps in the run's order, the `run = true` fields, the review lenses; `hours` the sum of the steps' estimates, null when no step has one); `commit` is the step's `commit` as the plan holds it (null when empty), so a script that resumes a run builds on the done steps |
 | `who` | `{"path", "steps": [step + "via"]}` |
 | `tests-for` | `{"all", "paths", "tests": [{"name", "steps"}], "steps": [step + "tests", "covers": [{"path", "via", "companion"}]], "left_out", "unmatched"}`: `all` as given, `paths` as given (relative to the repository, each once, in their order), `tests` in natural order of `name`, each with the steps that list it (plan order), `steps` in plan order with their `tests` field and the paths they cover (`via` the entry, `companion` the template or null), `left_out` the steps that cover a path but are open or dropped (without `--all`; plan order), `unmatched` the paths no step covers |
@@ -361,10 +361,11 @@ decision value, status and meaning, an external title, kind, status and mode, a 
 and title.
 
 An edge `{"from", "to", "type"}` joins two nodes; its type is the field that makes it: `depends_on`, `replaced_by`,
-`decisions`, `mentions` (a decision a step's texts mention), `needs` and `gates` (a stage's count for each of its
-steps), `may_change`, `tests`, a project field with a `ref`, and `superseded_by` (from a replaced decision to its
-successor). A reference to something that is no node (an unknown id, a need that names no external, a missing section
-number) gives no edge: `check` reports it. Edges are sorted by their from node, their type, then their to node.
+`decisions`, `mentions` (a decision a step's texts mention or refer to, as in `{D2}`), `needs` and `gates` (a stage's
+count for each of its steps), `may_change`, `tests`, a project field with a `ref`, and `superseded_by` (from a replaced
+decision to its successor). A reference to something that is no node (an unknown id, a need that names no external, a
+missing section number) gives no edge: `check` reports it. Edges are sorted by their from node, their type, then their
+to node.
 
 `--mermaid` prints Markdown with one flowchart per stage that has a step that is not done or dropped: those steps and
 the steps they depend on (a class per status), an arrow from each dependency, and the externals that still block them
@@ -714,13 +715,38 @@ When the letter is a true English article, add an ignore directive. A value-like
 (`W-MENTION-PARSE`): a letter outside `[decisions] letters` after a separator (`D2 = f`), letters without a label for a
 labelled decision (`L1 a`), a label for a choice decision (`D2 Q1 b`). The summary counts the mentions compared.
 
+**Decision references.** Write `{D2}` (a decision id or alias between braces) where a text relies on a decision's
+value instead of restating it: `brief` shows the decision in its place, `D2 = b+c (binding, 2026-12-10)` (the id, the
+value, the status as `decisions.toml` holds it, the date; an alias shows its decision's id; a name that is no
+decision stays as written), and `brief --raw` the text as written. `check` reads references wherever it reads mentions
+(step texts, `[files] scan`, `--scan` files):
+
+- a name that is no decision id or alias (a typo, a removed decision) is an error (`E-REF-UNKNOWN`), and so is an
+  ambiguous alias (`E-DECISION-ALIAS`);
+- a replaced decision is an error that names the decision in force (`E-REF-REPLACED`): refer to that one;
+- an open decision is a warning (`W-REF-OPEN`): `brief` shows the value it holds now, which may still change;
+- a decision in force, or one that is not ours to decide (a status that `[decisions] status` maps to `not_ours`), is
+  fine.
+
+A reference names its decision as a mention does: a step's front matter should list it (`W-DECISION-UNNAMED`), and
+`affects` and the graph count it. It is no mention: `{D2} a` is never compared with D2's value, so one line never gets
+both findings.
+
+What counts as a reference: the braces hold one name without spaces, and the name is a decision id or alias, or has
+the shape of the register's names, the same letters with other digits (with D1 and D2 in `decisions.toml`, `{D9}`
+is a reference to an unknown decision). Everything else in braces is left alone: `{path}`, `{name}`, TOML inline
+tables (`{ on = "D2" }`), JSON (`{"D2": 1}`), braces after `$` (template literals such as `${D2}` in a script) and
+doubled braces (`{{D2}}`, as templates write them). To write a reference literally, put a backslash before it:
+`\{D2}` (Markdown shows it as `{D2}`).
+
 **Ignore directives** (the marker is `[decisions] ignore`). `plan-check: ignore D2: <reason>` (one or more known
-decision or step ids, then a colon) skips only those ids on its line: their mentions, and step-id warnings; the other
-checks still read the text before the marker, and forbidden-line patterns the whole line. The reason after the colon
-is not read. Any other form, such as v0's `plan-check: ignore` or `plan-check: ignore: <reason>`, skips the whole
-line. A directive whose id list names something that is no decision, alias or step id (a typo, a removed id) skips the
-whole line too, and `check` warns (`W-MENTION-IGNORE`), since it hides every check on that line. The summary counts
-every directive (`N suppressions`).
+decision or step ids, then a colon) skips only those ids on its line: their mentions and references, and step-id
+warnings; the other checks still read the text before the marker, and forbidden-line patterns the whole line. The
+reason after the colon is not read. Any other form, such as v0's `plan-check: ignore` or `plan-check: ignore:
+<reason>`, skips the whole line. A directive whose id list names something that is no decision, alias or step id (a
+typo, a removed id) skips the whole line too, and `check` warns (`W-MENTION-IGNORE`), since it hides every check on
+that line. The summary counts every directive (`N suppressions`). A directive concerns `check` only: `brief` still
+shows the references on its line.
 
 **Findings.** Every check reports a record `(code, severity, where, step, msg)`: `code` is `E-<AREA>-<WHAT>` for an
 error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `where` is a plan-relative file with
@@ -736,7 +762,7 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | step fields (the schema) | `E-STEP-ID-PATTERN`, `E-FIELD-MISSING`, `E-FIELD-TYPE`, `E-FIELD-ENUM`, `E-FIELD-REF`, `W-FIELD-UNKNOWN`, `E-KIND`, `E-STATUS`, `E-HOURS`, `E-DONE-NO-COMMIT`, `W-SCOPE-MISSING`, `E-DEP-UNKNOWN`, `E-DECISION-UNKNOWN`, `E-DECISION-REPLACED`, `E-DECISION-ALIAS` |
 | externals.toml | `E-EXTERNAL-ID` (no id, or one with spaces), `E-EXTERNAL-DUP`, `E-EXTERNAL-FIELD` (title, kind, mode, since, met_on, note; or not an array of tables), `E-EXTERNAL-STATUS`, `W-EXTERNAL-KEY` |
 | readiness and schedule | `E-DEP-DROPPED`, `E-DEP-ORDER`, `E-DEP-CYCLE`, `W-NEED-TEXT`, `W-GATE-TEXT`, `E-EXTERNAL-MODE`, `E-NEED-DROPPED` |
-| texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-MENTION-IGNORE` (an ignore directive names an unknown id), `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
+| texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-MENTION-IGNORE` (an ignore directive names an unknown id), `E-REF-UNKNOWN`, `E-REF-REPLACED`, `W-REF-OPEN`, `E-DECISION-ALIAS` (a reference to an ambiguous alias), `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
 | queries (exit 1, on stderr or in the JSON) | `E-ID-UNKNOWN` (`affects` or `deps` of an id the plan does not have, or `affects` of a section number its file does not have) |
 | file scope (`may_change`) | `E-GLOB-SYNTAX`, `E-GLOB-SEGMENT`, `E-GLOB-BAREDIR` |
 | `start` refuses (exit 3, on stderr) | `E-START-STATUS` (a step that is done, dropped or waits), `E-START-BLOCKED` (one per blocker, its kind in brackets) |
@@ -829,8 +855,10 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   --json`; goldens in text and JSON; identical bytes on shuffled copies; and `status` on the replayed history of
   `test_times.py`).
 - `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_mentions.py` (the decision
-  register, the mention grammar, ignore directives, text fields), `test_blockers.py` (readiness, externals, gates,
-  notes, the schedule checks, cycles, and `ready` against a brute-force definition on 200 seeded random plans),
+  register, the mention grammar, ignore directives, text fields), `test_references.py` (decision references: what
+  `check` reports, the braces that are no reference, `brief` with and without `--raw`), `test_blockers.py`
+  (readiness, externals, gates, notes, the schedule checks, cycles, and `ready` against a brute-force definition on
+  200 seeded random plans),
   `test_globs.py` (the reading of `may_change` against `git ls-files ':(glob)…'` in a scratch repository and
   against `glob.translate` on 40,000 seeded cases when Python has it, companions, the lint of the entries, `who`),
   `test_python.py` (the version gate under
@@ -884,6 +912,7 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `times` | three runs: a done entry without kind and hours on the log's root commit, done steps of four kinds with different estimates, a docs step done without a commit, an `events.jsonl` with synthetic start and done events (and a start of the step in progress), an open run with a kind no done step has; the tests replay an invented log over three days | (v1) `start`, and `times` by events, by git and both |
 | `status` | four runs in two stages: two done runs and a done step timed by events (`events.jsonl`, with two `verify` events), a next run with a ready step behind an open gate, a step named by an open decision, one in progress, one that waits on that decision, one that needs an open start external and depends on the waiting one, a review; a second stage that needs an open start external, with a step that depends on the next run and one of a kind no done step has; a register with an alias, a replaced decision and two open ones | (v1) `status` and `decisions` without git |
 | `verify` | two runs: a done entry without `may_change`, a step whose commit adds a file and a folder with their sidecars, one whose commit renames a file into its scope, one whose commit has no trailer, touches a protected path and adds a file outside its scope, an open step behind it, a waiting step, a review that proceeds past it, a docs step that may close without a commit; `[git] companions` and `protected`; the tests replay an invented log (with a commit that names no step and a side line the branch does not reach) | (v1) the git checks of `done`, `verify` and `check --git` |
+| `refs` | decision references (`{D8}`, an alias, a replaced, an open and a not-ours decision, an unknown name) in a step's text, a stop rule and a scanned file; braces that are no reference (`${D8}`, `{path}`, an inline table, JSON, `{{D8}}`, `\{D8}`); ignore directives; invented content | (v1) `check`: 3 errors and 2 warnings; the goldens of `brief` with and without `--raw` |
 
 ## Local data: tests/local/
 
