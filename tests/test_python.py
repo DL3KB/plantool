@@ -42,9 +42,12 @@ for dotted, name in json.loads(sys.argv[1]):
 print(json.dumps(lacking))
 """
 # Words of a project's own plan that belong in its plan.toml, never in plan.py.
-PROJECT_WORDS = re.compile(r'Unity|[Ss]cenes?\b|[Pp]lay[Mm]ode|playmode|rules\.md|own.calls?|OC-|merged_notes|'
+PROJECT_WORDS = re.compile(r'Unity|[Ss]cenes?\b|[Pp]lay[Mm]ode|playmode|own.calls?|OC-|merged_notes|'
                            r'notes\.json|dropped\*?\.md|data\.md|mockups\.md|checklists|[Ll]ook checkpoint\b(?! *:)|'
                            r'\bC-\\?d|\bC-\d|[Kk]ombo|[Cc]ombos')
+# rules.md is a file of every plan since PT-15 (init writes a stub; PT-18 makes it the default of [brief]), so it left
+# PROJECT_WORDS; plan.py names it in exactly one line, the constant RULES_FILE.
+RULES_LINE = "RULES_FILE = 'rules.md'"
 
 
 def dotted(node):
@@ -170,7 +173,11 @@ class VersionGate(PlanTestCase):
 
 class NoProjectWords(PlanTestCase):
     def test_plan_py_holds_no_project_words(self):
-        """Project words (step id styles, field names, file names of one plan) live in its plan.toml."""
-        hits = [f'{i}: {line.strip()}' for i, line in enumerate(PLAN_PY.read_text(encoding='utf-8').splitlines(), 1)
-                if PROJECT_WORDS.search(line)]
+        """Project words (step id styles, field names, file names of one plan) live in its plan.toml; the name of
+        the rules file every plan has stands in one line, RULES_FILE's."""
+        lines = PLAN_PY.read_text(encoding='utf-8').splitlines()
+        hits = [f'{i}: {line.strip()}' for i, line in enumerate(lines, 1) if PROJECT_WORDS.search(line)]
         self.assertEqual(hits, [])
+        rules = [line.strip() for line in lines if re.search(r'rules\.md', line)]
+        self.assertEqual(len(rules), 1, rules)
+        self.assertTrue(rules[0].startswith(RULES_LINE), rules)

@@ -1,0 +1,4 @@
+# A minimal plan: the two lines below are all a plan.toml needs (README.md of plantool: "plan.toml" lists the other
+# keys and their defaults). init writes a longer one that also pins the plan.py the plan is checked with ([tool]).
+[ids]
+step = ['T-\d+']

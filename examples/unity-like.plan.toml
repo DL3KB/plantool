@@ -1,0 +1,51 @@
+# plan.toml for a Unity-like project: a fuller example, with invented names (README.md of plantool: "plan.toml" lists
+# every key and its default). The plan folder lies inside the Unity project, as <project>/plan, with plan.py at
+# <project>/tools/plan.py; the plan keeps its history in a git repository of its own, which the project's .gitignore
+# leaves out (plan/).
+
+[project]
+name = "lantern-garden"
+repo = ".."                        # the Unity project's top folder, relative to this plan folder
+branch = "main"                    # the integration branch: done and verify check commits against it
+
+[ids]
+step = ['G-\d+[a-z]?', 'R\d+-review', 'RELEASE']   # G-12, G-12b, R3-review, RELEASE
+
+[steps]
+kinds = ["build", "art", "refresh", "review", "docs", "release"]
+proceed_past_waits = ["review", "docs"]       # a dependency that waits is a note for these, not a blocker
+need_may_change = ["build", "art"]            # an open step of these kinds names the files it may change
+close_without_commit = ["review", "docs"]     # done <step> none is fine for these
+
+[fields]                           # the project's own step fields, on top of the core fields
+scenes = { type = "str", required = true, text = true, brief = "Scenes", run = true }
+playmode = { type = "bool", required = true, brief = "Play mode tests needed" }
+prefabs = { type = "list[str]", brief_section = "Prefabs to touch" }
+look = { type = "str", text = true, brief_section = "Look check" }
+
+[decisions]
+letters = "abcde"
+separators = ["=", ":", "(", "->"] # D4 = b, D4: b, D4 (b), D4->b
+sub_answers = 'Q\d+'               # a value such as "Q1 a, Q2 b" is checked per label (L2 Q1 a)
+
+[files]
+scan = ["rules.md", "art-style.md", "checks/*.md"]
+
+[[forbid]]
+pattern = '\bTODO\b'
+message = "an open TODO: finish the text before the step runs"
+
+[git]
+trailer = "Plan-Step"
+companions = ["{path}.meta", "{dir}.meta"]    # Unity's .meta files go with the file or folder they describe
+protected = ["ProjectSettings/**", "Packages/**"]   # always reported by the scope check
+
+[history]
+vcs = "nested-git"
+track = ["*.md", "checks/**"]      # more plan files the snapshots keep
+
+[brief]
+preamble = "Binding for every step: rules.md and the decisions below."
+empty = { stop_rules = "none beyond rules.md" }
+
+# [tool] version and sha256: init writes them for the plan.py that ran it; doctor compares the running copy.

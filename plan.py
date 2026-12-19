@@ -38,6 +38,12 @@ Commands (python3 -I plan.py <command> -h for details):
   snapshot <label> [--init-repo]        the plan history: a commit of the plan's files in the plan's own git
                                         repository (vcs nested-git), or a copy in .history/ (vcs none)
   diff [A] [B] | --run N [--stat|--full]   what changed between snapshots, since one, or during run N
+  init [DIR]                            a new plan folder (default ./plan; refused unless new or empty) that pins this
+                                        plan.py's version and sha256
+  doctor                                Python, git, the plan folder and plan.toml, this plan.py against the pinned
+                                        version and sha256, the project repository and the plan history; exit 1 on a
+                                        problem
+  --version                             this plan.py's version
 Output: results on stdout, diagnostics on stderr. --json (before or after the command) gives the read commands' result
 as one JSON document, {"schema": "plan/1", "command", "ok", "errors", "warnings", "data"}; --quiet leaves out
 summary and confirmation lines. The plan folder: --plan DIR, else $PLAN_DIR, else the nearest folder upwards from the
@@ -65,10 +71,12 @@ import datetime  # noqa: E402
 import errno  # noqa: E402
 import fnmatch  # noqa: E402
 import glob  # noqa: E402
+import hashlib  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
+import shlex  # noqa: E402
 import shutil  # noqa: E402
 import stat  # noqa: E402
 import statistics  # noqa: E402
@@ -79,6 +87,7 @@ import traceback  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 from typing import NamedTuple  # noqa: E402
 
+VERSION = '1.0.0'                  # this plan.py's version: --version, init's [tool] pin, doctor; CHANGELOG.md
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PLAN = os.path.normpath(os.path.join(HERE, '..', 'plan'))
 
@@ -578,34 +587,43 @@ class Config:
 def find_plan_dir(flag):
     """--plan DIR, else $PLAN_DIR, else the nearest folder upwards from the working directory with a plan.toml, else
     ../plan next to plan.py when that holds one."""
+    return locate_plan_dir(flag)[0]
+
+
+def locate_plan_dir(flag):
+    """(the plan folder, how it was found) by find_plan_dir's rules; Fatal (exit 2) when there is none."""
     for given, what in ((flag, '--plan'), (os.environ.get('PLAN_DIR'), 'PLAN_DIR')):
         if given:
             if not os.path.isdir(given):
                 raise Fatal(EXIT_USAGE, f'{what} {given}: no such folder')
-            return given
+            return given, what
     d = os.getcwd()
     while True:
         if os.path.isfile(os.path.join(d, 'plan.toml')):
-            return d
+            return d, 'the nearest folder upwards from the working folder that holds a plan.toml'
         parent = os.path.dirname(d)
         if parent == d:
             break
         d = parent
     if os.path.isfile(os.path.join(DEFAULT_PLAN, 'plan.toml')):
-        return DEFAULT_PLAN
+        return DEFAULT_PLAN, '../plan next to the folder that holds plan.py'
     raise Fatal(EXIT_USAGE, 'no plan folder found: pass --plan DIR, set PLAN_DIR, or work inside a folder that holds '
                             'a plan.toml')
 
 
+def config_path(flag, plan_dir):
+    """(the configuration's path, its name in messages): --config FILE, else $PLAN_CONFIG (both named as given), else
+    <plan folder>/plan.toml (named plan.toml)."""
+    path = flag or os.environ.get('PLAN_CONFIG') or ''
+    return (path, path) if path else (os.path.join(plan_dir, 'plan.toml'), 'plan.toml')
+
+
 def load_config(flag, plan_dir):
     """--config FILE, else $PLAN_CONFIG, else <plan folder>/plan.toml."""
-    path = flag or os.environ.get('PLAN_CONFIG') or ''
-    name = path
-    if not path:
-        path, name = os.path.join(plan_dir, 'plan.toml'), 'plan.toml'
-        if not os.path.isfile(path):
-            raise Fatal(EXIT_USAGE, f'{plan_dir}: no plan.toml (the minimal one is two lines: [ids] and '
-                                    f"step = ['<id pattern>']; see README.md)")
+    path, name = config_path(flag, plan_dir)
+    if not (flag or os.environ.get('PLAN_CONFIG')) and not os.path.isfile(path):
+        raise Fatal(EXIT_USAGE, f'{plan_dir}: no plan.toml (the minimal one is two lines: [ids] and '
+                                f"step = ['<id pattern>']; see README.md)")
     return Config(parse_toml(read_text(path, name), name), name)
 
 
@@ -2394,7 +2412,7 @@ def repo_is_plan_folder(plan):
                                 f'relative to the plan folder), or set vcs = "none"')
 
 
-def open_repo(plan):
+def open_repo(plan, notes=None):
     """The project repository of a plan as a Git: [project] repo (relative to the plan folder), which must be a
     repository's top folder (else exit 2), else the repository that holds the plan folder (git rev-parse
     --show-toplevel). A plan folder with a .git of its own (the plan history, PF3) needs [project] repo, since
@@ -2402,7 +2420,8 @@ def open_repo(plan):
     folder itself (exit 2). Exit 4 when git or the repository is missing, or when it is a shallow clone: commits
     beyond its boundary would look missing and the boundary commit would look as if it added every file. With
     [project] branch empty and HEAD detached, one warning on stderr says that the integration branch is that
-    commit."""
+    commit (notes: a list that takes the warning instead, for doctor). plan: a Plan, or anything with its root and
+    cfg."""
     cfg, root = plan.cfg, os.path.abspath(plan.root)
     repo = cfg.project['repo']
     nested = cfg.history['vcs'] == 'nested-git'
@@ -2438,8 +2457,12 @@ def open_repo(plan):
     g.top, g.git_dir = top, lines[2]
     head = g.head_ref() if not cfg.project['branch'] else None
     if head and head[0] == 'sha':
-        print(f'plan.py: HEAD is detached at {head[1][:7]} in {top}: the integration branch is that commit; set '
-              f'[project] branch to check against a branch', file=sys.stderr)
+        msg = (f'HEAD is detached at {head[1][:7]} in {top}: the integration branch is that commit; set [project] '
+               f'branch to check against a branch')
+        if notes is None:
+            print(f'plan.py: {msg}', file=sys.stderr)
+        else:
+            notes.append(msg)
     return g
 
 
@@ -5322,6 +5345,388 @@ def cmd_diff(plan, args):
     return EXIT_OK
 
 
+# ---------------------------------------------------------------- standalone use: the version, init, doctor
+#
+# A project vendors this one file. VERSION names it, and the tool's CHANGELOG.md lists each release with the sha256 of
+# its plan.py. A plan pins the plan.py it is checked with in plan.toml ([tool] version and sha256): init writes both
+# for the plan.py that runs, and doctor compares the running copy with them. init [DIR] writes a new plan folder from
+# the templates of init_files, each file through write_text_atomic, plan.toml last. doctor checks the environment and
+# the plan's setup, one line per check (ok, warning, problem, or skipped when an earlier check failed), and writes
+# nothing; what it finds missing (git, a repository) is its finding (exit 1), never exit 4.
+
+GIT_MIN = (2, 22)                  # the oldest git the git link works with (%(trailers:key=...,valueonly,separator))
+RULES_FILE = 'rules.md'            # the plan's standing rules, a stub that init writes (the one place that names it)
+INIT_DIR = 'plan'                  # init's folder when none is given: ./plan
+INIT_EMPTY = ('.DS_Store',)        # files a folder may hold and still count as empty for init (macOS Finder's file)
+SHA256_TEXT = re.compile(r'[0-9a-fA-F]{64}')
+DOCTOR_STATUS = ('ok', 'warning', 'problem', 'skipped')
+DOCTOR_CHECKS = ('python', 'git', 'plan folder', 'plan.toml', 'plan files', 'plan.py version', 'plan.py sha256',
+                 'project repository', 'plan history', 'plan folder ignored')
+
+
+def tool_sha256():
+    """The sha256 of the running plan.py (this file), as 64 lowercase hex digits."""
+    with open(os.path.abspath(__file__), 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def init_files(sha256):
+    """{path: text} of a new plan folder, in the order init writes them (plan.toml last, so that a folder left half
+    written is no plan folder yet): the stage order with one stage and an empty first run, the decision register and
+    the externals (each with a commented example), the rules stub, and a minimal plan.toml that pins this plan.py."""
+    return {
+        'stages/order.toml': (
+            '# The stages in their order, then each stage and its runs (README.md of plantool: "A plan folder").\n'
+            '# A run lists its steps in the order it builds them; each step file names its stage and run too.\n'
+            'order = ["S1"]\n'
+            '\n'
+            '[[stage]]\n'
+            'id = "S1"\n'
+            'title = "The first stage"\n'
+            '\n'
+            '[[run]]\n'
+            'id = 1\n'
+            'stage = "S1"\n'
+            'title = "The first run"\n'
+            'steps = []                         # the run\'s step ids in their order, such as ["T-1", "T-2"]\n'),
+        'decisions.toml': (
+            '# The plan\'s decisions, one [[decision]] table each (README.md of plantool: "A plan folder" and\n'
+            '# "Decisions and their mentions"). A step names the decisions it follows in its front matter,\n'
+            '# decisions = ["D1"]; check compares each mention in the texts, such as "D1 b", with the value.\n'
+            '# An example, to copy without the leading "# ":\n'
+            '#\n'
+            '# [[decision]]\n'
+            '# id = "D1"\n'
+            '# value = "b"                      # answer letters (a choice, such as "a+c"), or a text\n'
+            '# status = "binding"               # binding, open, superseded (then superseded_by) or info\n'
+            '# meaning = "what the answer means for the steps"\n'
+            '# date = "2026-01-31"\n'),
+        EXTERNALS_FILE: (
+            '# What the plan waits for outside itself, one [[external]] table each (README.md of plantool: "A plan\n'
+            '# folder", externals.toml). A step names the ones it waits for in needs = [...] (mode "start": not ready\n'
+            '# until met) and the approvals it only shows in gates = [...] (mode "gate": listed, never blocking). An\n'
+            '# example, to copy without the leading "# ":\n'
+            '#\n'
+            '# [[external]]\n'
+            '# id = "parts-delivery"\n'
+            '# title = "The parts arrive"\n'
+            '# kind = "resource"                # plan, approval, resource or other\n'
+            '# status = "open"                  # open, met or dropped\n'
+            '# mode = "start"                   # start or gate\n'),
+        RULES_FILE: (
+            '# Rules\n'
+            '\n'
+            'The standing rules of this plan: every step follows them. decisions.toml wins over this file,\n'
+            'and this file over a step\'s text. check reads this file too: a decision named here with an\n'
+            'answer must carry its binding value.\n'
+            '\n'
+            '## Before a step\n'
+            '- Read the step\'s brief first (`plan.py brief <step>`), then start it (`plan.py start <step>`).\n'
+            '\n'
+            '## During a step\n'
+            '- Change only the files the step\'s `may_change` names; run the tests its brief lists.\n'
+            '\n'
+            '## After a step\n'
+            '- Commit with the trailer `Plan-Step: <step>`, close the step with `plan.py done <step> <sha>`, and\n'
+            '  `plan.py check` passes.\n'
+            '\n'
+            '## This project\n'
+            '- (The project\'s own rules: conventions, tools, what a step must never do.)\n'),
+        'plan.toml': (
+            '# This plan\'s configuration. README.md of plantool ("plan.toml") lists every key and its default; the\n'
+            '# minimal file is [ids] step alone.\n'
+            '\n'
+            '[ids]\n'
+            'step = [\'T-\\d+\']                   # the step ids: T-1, T-2, ... (regexes, one per id style)\n'
+            '\n'
+            '[files]\n'
+            f'scan = ["{RULES_FILE}"]                # plan files check reads, as it reads the steps\' texts\n'
+            '\n'
+            '[history]\n'
+            'vcs = "none"                       # snapshots as folder copies in .history/; "nested-git": a git\n'
+            '                                   # repository of the plan\'s own (README.md: "The plan history")\n'
+            '\n'
+            '# [project]\n'
+            '# repo = ".."                      # the project repository\'s top folder, relative to this folder\n'
+            '#                                  # (default: the repository that holds this folder)\n'
+            '# branch = "main"                  # the integration branch (default: the current branch)\n'
+            '\n'
+            '[tool]                             # the plan.py this plan is checked with: doctor compares it\n'
+            f'version = "{VERSION}"\n'
+            f'sha256 = "{sha256}"\n'),
+    }
+
+
+def cmd_init(args):
+    """init [DIR]: a new plan folder (DIR, else --plan, else ./plan), created when missing, with the files of
+    init_files and an empty steps/ folder, each file written through write_text_atomic. A path that is a file, or a
+    folder that holds anything but INIT_EMPTY, is refused (exit 3) and nothing is written."""
+    given = args.dir or args.plan or INIT_DIR
+    path = os.path.abspath(given)
+    if os.path.lexists(path) and not os.path.isdir(path):
+        raise Fatal(EXIT_REFUSED, f'init {given}: that is a file, not a folder; nothing was written')
+    held = sorted((x for x in os.listdir(path) if x not in INIT_EMPTY), key=natural_key) \
+        if os.path.isdir(path) else []
+    if held:
+        more = f' and {len(held) - 3} more' if len(held) > 3 else ''
+        raise Fatal(EXIT_REFUSED, f'init {given}: the folder is not empty ({", ".join(held[:3])}{more}); init '
+                                  f'writes only into a new or empty folder: name another one; nothing was written')
+    files = init_files(tool_sha256())
+    for folder in ('steps', 'stages'):
+        os.makedirs(os.path.join(path, folder), exist_ok=True)
+    for rel, text in files.items():
+        write_text_atomic(os.path.join(path, rel), text)
+    if not args.quiet:
+        try:
+            found = locate_plan_dir(None)[0]
+        except Fatal:
+            found = ''
+        tool = shlex.quote(min(os.path.relpath(os.path.abspath(__file__)), os.path.abspath(__file__), key=len))
+        where = '' if found and same_folder(found, path) else f' --plan {shlex.quote(given)}'
+        print(f'init: a new plan in {given.rstrip(os.sep) or given}{os.sep}: plan.toml (version {VERSION}, its '
+              f'sha256 pinned), decisions.toml, {EXTERNALS_FILE}, stages/order.toml, steps/, {RULES_FILE}')
+        print(f'next: write the first step, steps/T-1.md, list it in run 1 of stages/order.toml, then run python3 -I '
+              f'{tool}{where} check (README.md: "Use in a new project")')
+    return EXIT_OK
+
+
+class Check(NamedTuple):
+    """One line of doctor: name (DOCTOR_CHECKS), status (DOCTOR_STATUS), value (the main fact as text, or None), msg
+    (what it found and, for a warning or a problem, what to do); code and where: the finding of a warning or a
+    problem."""
+    name: str
+    status: str
+    value: object
+    msg: str
+    code: str = ''
+    where: str = ''
+
+
+class Place(NamedTuple):
+    """A plan folder and its configuration: what open_repo and PlanRepo read of a Plan, for doctor when the plan's
+    files do not load."""
+    root: str
+    cfg: object
+
+
+def doctor_git():
+    """The git check: (Check, found) where found tells whether git runs at all."""
+    try:
+        g = Git(tempfile.gettempdir())             # a neutral folder: git --version reads no repository
+        out = git_text(g.run(['--version']).stdout).strip()
+    except Fatal as e:
+        return Check('git', 'problem', None, f'{e.msg}; the git link (done with a commit, verify, log, check --git) '
+                                             f'and a nested-git plan history need it: install git '
+                                             f'{GIT_MIN[0]}.{GIT_MIN[1]} or newer', 'E-DOCTOR-GIT'), False
+    m = re.match(r'git version ((\d+)\.(\d+)\S*)', out)
+    need = f'{GIT_MIN[0]}.{GIT_MIN[1]}'
+    if not m:
+        return Check('git', 'warning', None, f'{g.exe} says {out!r}, a version plan.py cannot read (it needs {need} '
+                                             f'or newer)', 'W-DOCTOR-GIT'), True
+    if (int(m.group(2)), int(m.group(3))) < GIT_MIN:
+        return Check('git', 'problem', m.group(1), f'{m.group(1)} at {g.exe} is older than {need}, which the git '
+                                                   f'link needs (its trailer format): install a newer git',
+                     'E-DOCTOR-GIT'), True
+    return Check('git', 'ok', m.group(1), f'{m.group(1)} at {g.exe} (plan.py needs {need} or newer)'), True
+
+
+def doctor_pins(cfg):
+    """The two checks of the running plan.py against [tool] version and sha256."""
+    name, path, running = cfg.name, os.path.abspath(__file__), tool_sha256()
+    pinned_v, pinned_s = cfg.tool['version'], cfg.tool['sha256']
+    pin_this = f'version = "{VERSION}" and sha256 = "{running}" under [tool]'
+    if not pinned_v:
+        version = Check('plan.py version', 'warning', None, f'{name} pins no version: this plan.py is {VERSION}; add '
+                                                           f'version = "{VERSION}" under [tool] (README.md: "Versions '
+                                                           f'and releases")', 'W-DOCTOR-VERSION', name)
+    elif pinned_v == VERSION:
+        version = Check('plan.py version', 'ok', pinned_v, f'{VERSION}, as {name} pins it')
+    else:
+        version = Check('plan.py version', 'problem', pinned_v, f'{name} pins version {pinned_v}, but this plan.py '
+                                                               f'({path}) is {VERSION}: use the plan.py of version '
+                                                               f'{pinned_v}, or pin this one ({pin_this})',
+                        'E-DOCTOR-VERSION', name)
+    if not pinned_s:
+        sha = Check('plan.py sha256', 'warning', None, f'{name} pins no sha256: add sha256 = "{running}" under [tool], '
+                                                      f'so that doctor tells a changed copy of plan.py ({path})',
+                    'W-DOCTOR-SHA256', name)
+    elif not SHA256_TEXT.fullmatch(pinned_s):
+        sha = Check('plan.py sha256', 'problem', pinned_s, f'{name}: [tool] sha256 = {pinned_s!r} is no sha256 (64 '
+                                                          f'hex digits); this plan.py ({path}) has {running}',
+                    'E-DOCTOR-SHA256', name)
+    elif pinned_s.lower() == running:
+        sha = Check('plan.py sha256', 'ok', pinned_s, f'{running} of {path}, as {name} pins it')
+    else:
+        sha = Check('plan.py sha256', 'problem', pinned_s, f'this plan.py ({path}) has sha256 {running}, but {name} '
+                                                          f'pins {pinned_s}: local edits or another version; put back '
+                                                          f'the plan.py the plan pins (the CHANGELOG.md of plantool '
+                                                          f'lists the sha256 of each release), or pin this one '
+                                                          f'({pin_this})', 'E-DOCTOR-SHA256', name)
+    return [version, sha]
+
+
+def doctor_project(place):
+    """The project repository check: (Check, the repository as a Git, or None when none opens)."""
+    cfg, notes = place.cfg, []
+    try:
+        g = open_repo(place, notes)
+    except Fatal as e:
+        hint = ('; the git link (done with a commit, verify, log, check --git) needs the project\'s repository: '
+                'run git init in the project, or set [project] repo to its top folder, relative to the plan '
+                'folder') if e.msg.startswith('no git work tree') else ''
+        return Check('project repository', 'problem', None, f'none: {e.msg}{hint}', 'E-DOCTOR-REPO', cfg.name), None
+    try:
+        tip = g.tip(cfg.project['branch'])
+    except Fatal as e:                 # no such branch (exit 2 elsewhere), or no commit yet (exit 4)
+        return Check('project repository', 'problem', g.top, f'{g.top}: {e.msg}', 'E-DOCTOR-REPO', cfg.name), g
+    head, repo = g.head_ref(), cfg.project['repo']
+    branch = cfg.project['branch'] or (head[1].removeprefix('refs/heads/') if head and head[0] == 'ref' else
+                                       'HEAD (detached)')
+    how = f'[project] repo = {json.dumps(repo, ensure_ascii=False)}' if repo else \
+        '[project] repo is empty: the repository that holds the plan folder'
+    msg = f'{g.top} ({how}); integration branch {branch} at {tip[:7]}'
+    if notes:
+        return Check('project repository', 'warning', g.top, f'{msg}; {"; ".join(notes)}', 'W-DOCTOR-REPO',
+                     cfg.name), g
+    return Check('project repository', 'ok', g.top, msg), g
+
+
+def doctor_repos(place):
+    """The checks of the project repository, the plan history and, under nested-git, whether the project repository
+    keeps out of the plan folder ('plan folder ignored'). Reads only: git runs through the git layer."""
+    cfg = place.cfg
+    nested = cfg.history['vcs'] == 'nested-git'
+    project, g = doctor_project(place)
+    out = [project]
+    if not nested:
+        out.append(Check('plan history', 'ok', None, f'none of its own: [history] vcs = "{cfg.history["vcs"]}" keeps '
+                                                     f'snapshots as folder copies in .history/ (vcs = "nested-git": '
+                                                     f'a git repository of the plan\'s own; README.md: "The plan '
+                                                     f'history")'))
+        out.append(Check('plan folder ignored', 'ok', None, 'nothing to check: without a repository of its own, the '
+                                                            'plan folder may be part of the project\'s'))
+        return out
+    try:
+        history = PlanRepo(place, 'doctor')
+        history.check()
+        snaps = history.snapshots()
+        if snaps:
+            out.append(Check('plan history', 'ok', history.dot_git, f'{history.dot_git} (nested-git): {len(snaps)} '
+                                                                    f'snapshot{"s"[:len(snaps) != 1]}, the last '
+                                                                    f'{snaps[-1][0][:7]} {path_text(snaps[-1][2])}'))
+        else:
+            out.append(Check('plan history', 'warning', history.dot_git, f'{history.dot_git} (nested-git) holds no '
+                                                                         f'snapshot yet: take one (snapshot <label>)',
+                             'W-DOCTOR-HISTORY'))
+    except Fatal as e:
+        out.append(Check('plan history', 'problem', None, 'none: ' + e.msg.removeprefix('doctor: '),
+                         'E-DOCTOR-HISTORY', cfg.name))
+    if g is None:
+        out.append(Check('plan folder ignored', 'skipped', None, 'not checked: no project repository'))
+        return out
+    rel = os.path.relpath(os.path.realpath(place.root), os.path.realpath(g.top)).replace(os.sep, '/')
+    if rel == '.':
+        out.append(Check('plan folder ignored', 'skipped', None, 'not checked: the plan folder is the project '
+                                                                 'repository\'s top folder'))
+    elif rel == '..' or rel.startswith('../'):
+        out.append(Check('plan folder ignored', 'ok', None, f'nothing to ignore: the plan folder lies outside the '
+                                                            f'project repository {g.top}'))
+    else:
+        out.append(doctor_ignored(g, rel))
+    return out
+
+
+def doctor_ignored(g, rel):
+    """Whether the project repository g keeps out of the plan folder rel (relative to its top): it tracks no file of
+    it (git ls-files) and ignores it (git check-ignore); two reads."""
+    try:
+        tracked = [x for x in g.run(['--literal-pathspecs', 'ls-files', '-z', '--', rel + '/']).stdout.split(b'\0')
+                   if x]
+        ignored = not tracked and g.run(['check-ignore', '-q', '--', rel + '/'], ok=(0, 1)).returncode == 0
+    except Fatal as e:
+        return Check('plan folder ignored', 'skipped', None, f'not checked: {e.msg}')
+    if tracked:
+        return Check('plan folder ignored', 'warning', rel, f'the project repository {g.top} tracks files of the plan '
+                                                            f'folder {rel}/: run git rm -r --cached {rel} there, then '
+                                                            f'add {rel}/ to its .gitignore (README.md: "The plan '
+                                                            f'history")', 'W-DOCTOR-IGNORE')
+    if not ignored:
+        return Check('plan folder ignored', 'warning', rel, f'the project repository {g.top} does not ignore the plan '
+                                                            f'folder {rel}/: its git status lists the plan history as '
+                                                            f'an embedded repository, and git add there would record '
+                                                            f'a gitlink; add {rel}/ to its .gitignore (or to '
+                                                            f'.git/info/exclude)', 'W-DOCTOR-IGNORE')
+    return Check('plan folder ignored', 'ok', rel, f'the project repository {g.top} ignores {rel}/')
+
+
+def cmd_doctor(args):
+    """doctor: the environment and the plan's setup, one Check per name of DOCTOR_CHECKS, in that order, then a
+    summary line; a check that cannot run after an earlier one failed is skipped, with the reason. Exit 1 when a check
+    found a problem, else 0. Reads only."""
+    py = '%d.%d.%d' % tuple(sys.version_info[:3])
+    checks = [Check('python', 'ok', py, f'{py} at {sys.executable} (plan.py needs 3.11 or newer)')]
+    git, has_git = doctor_git()
+    checks.append(git)
+    try:
+        root, how = locate_plan_dir(args.plan)
+    except Fatal as e:
+        checks.append(Check('plan folder', 'problem', None, e.msg, 'E-DOCTOR-PLAN'))
+        return doctor_out(args, checks, 'no plan folder')
+    checks.append(Check('plan folder', 'ok', os.path.abspath(root), f'{os.path.abspath(root)} ({how})'))
+    path, name = config_path(args.config, root)
+    path = os.path.abspath(path)
+    try:
+        cfg = load_config(args.config, root)
+    except Fatal as e:
+        checks.append(Check('plan.toml', 'problem', path, e.msg, 'E-DOCTOR-CONFIG', name))
+        return doctor_out(args, checks, f'{name} does not load')
+    unknown = [f.msg.removeprefix('unknown key ') for f in cfg.findings]
+    checks.append(Check('plan.toml', 'warning', path, f'{path} loads, with unknown keys: {", ".join(unknown)} (a typo? '
+                                                      f'README.md: "plan.toml")', 'W-DOCTOR-CONFIG', name) if unknown
+                  else Check('plan.toml', 'ok', path, f'{path} loads'))
+    try:
+        plan = Plan(root, cfg)
+        n = ((len(plan.steps), 'step file', 'step files'), (len(plan.done), 'done entry', 'done entries'),
+             (len(plan.decisions), 'decision', 'decisions'), (len(plan.externals), 'external', 'externals'),
+             (len(plan.runs), 'run', 'runs'))
+        checks.append(Check('plan files', 'ok', None, ', '.join(f'{k} {one if k == 1 else many}' for k, one, many in n)
+                            + ' load (check validates them)'))
+    except Fatal as e:
+        bad = e.msg.split('\n')
+        more = f' (and {len(bad) - 1} more such file{"s"[:len(bad) != 2]})' if len(bad) > 1 else ''
+        checks.append(Check('plan files', 'problem', None, f'{bad[0]}{more}: every command that reads it stops; fix '
+                                                           f'it', 'E-DOCTOR-FILES'))
+        plan = Place(root, cfg)
+    checks += doctor_pins(cfg)
+    if has_git:
+        checks += doctor_repos(plan)
+    return doctor_out(args, checks, 'git is missing')
+
+
+def doctor_out(args, checks, why):
+    """doctor's output, after the checks named in DOCTOR_CHECKS that did not run are added as skipped ('not checked:
+    <why>'): one line per check, '<status> <name>: <msg>', then the summary line (text), or the JSON envelope with
+    the warnings and problems as findings. Exit 1 on a problem, else 0."""
+    done = {c.name for c in checks}
+    checks = checks + [Check(n, 'skipped', None, f'not checked: {why}') for n in DOCTOR_CHECKS if n not in done]
+    counts = {s: sum(c.status == s for c in checks) for s in DOCTOR_STATUS}
+    code = EXIT_FINDINGS if counts['problem'] else EXIT_OK
+    if args.json:
+        findings = [(error if c.status == 'problem' else warning)(c.code, c.where, f'{c.name}: {c.msg}')
+                    for c in checks if c.status in ('problem', 'warning')]
+        return json_out('doctor', findings, {
+            'tool': {'version': VERSION, 'sha256': tool_sha256(), 'path': os.path.abspath(__file__)},
+            'checks': [{'name': c.name, 'status': c.status, 'value': c.value, 'msg': c.msg} for c in checks],
+            'counts': counts}, code)
+    for c in checks:
+        print(f'{c.status:<8}{c.name}: {c.msg}')
+    if not args.quiet:
+        w, p = counts['warning'], counts['problem']
+        print(f'doctor: {counts["ok"]} ok, {w} warning{"s"[:w != 1]}, {p} problem{"s"[:p != 1]}, '
+              f'{counts["skipped"]} skipped')
+    return code
+
+
 # ---------------------------------------------------------------- command line
 
 COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'start': cmd_start, 'done': cmd_done,
@@ -5329,8 +5734,9 @@ COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'start':
             'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph, 'log': cmd_log,
             'verify': cmd_verify, 'times': cmd_times, 'status': cmd_status, 'decisions': cmd_decisions,
             'snapshot': cmd_snapshot, 'diff': cmd_diff}
+SETUP_COMMANDS = {'init': cmd_init, 'doctor': cmd_doctor}        # they find (or make) the plan folder themselves
 READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'tests-for', 'affects', 'deps', 'run', 'graph', 'log', 'verify',
-                 'times', 'status', 'decisions', 'diff')                                             # with --json
+                 'times', 'status', 'decisions', 'diff', 'doctor')                                   # with --json
 JSON_HELP = 'print the result as one JSON document (schema plan/1; see README.md)'
 QUIET_HELP = 'leave out summary and confirmation lines (check\'s summary, done\'s and graph --out\'s confirmation)'
 
@@ -5343,6 +5749,8 @@ def parser():
     ap.add_argument('--config', help='the configuration file (else $PLAN_CONFIG, else <plan folder>/plan.toml)')
     ap.add_argument('--json', action='store_true', help=JSON_HELP + ' (read commands)')
     ap.add_argument('--quiet', action='store_true', help=QUIET_HELP)
+    ap.add_argument('--version', action='version', version=f'plan.py {VERSION}', help='print the version of this '
+                                                                                     'plan.py and exit')
     as_json = argparse.ArgumentParser(add_help=False)      # after the command: set only when given
     as_json.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help=JSON_HELP)
     quiet = argparse.ArgumentParser(add_help=False)
@@ -5436,6 +5844,10 @@ def parser():
                                  'or the copy\'s name .history/<date>-<time>-<label> (vcs none)')
     p.add_argument('--init-repo', action='store_true', help='first start the plan history: git init in the plan '
                                                             'folder and a .gitignore (.history/, .DS_Store)')
+    p = sub.add_parser('init', parents=[quiet])
+    p.add_argument('dir', nargs='?', metavar='DIR', help='the new plan folder, created when missing; it must be empty '
+                                                         '(default: the --plan folder, else ./plan)')
+    p = sub.add_parser('doctor', parents=read)
     p = sub.add_parser('diff', parents=read)
     p.add_argument('a', nargs='?', metavar='A', help='a snapshot (sha, HEAD~1, ...); default: the last one')
     p.add_argument('b', nargs='?', metavar='B', help='another snapshot; default: the files now')
@@ -5482,6 +5894,8 @@ def main(argv=None):
         if args.json and args.cmd not in READ_COMMANDS:
             raise Fatal(EXIT_USAGE, f'{args.cmd} has no --json output (the read commands have it: '
                                     f'{", ".join(READ_COMMANDS)})')
+        if args.cmd in SETUP_COMMANDS:
+            return SETUP_COMMANDS[args.cmd](args)
         root = find_plan_dir(args.plan)
         cfg = load_config(args.config, root)
         if args.cmd != 'check' and not args.json:

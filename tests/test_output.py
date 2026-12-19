@@ -116,6 +116,10 @@ DATA = {
     'diff': {'run': Maybe(int), 'span': Maybe({'start': str, 'end': TEXT}), 'from': Maybe(SNAPSHOT),
              'to': Maybe(SNAPSHOT), 'snapshots': [SNAPSHOT], 'steps': [str],
              'files': [{'path': str, 'change': str, 'step': TEXT}], 'diff': TEXT, 'note': TEXT},
+    'doctor': {'tool': {'version': str, 'sha256': str, 'path': str},
+               'checks': [{'name': OneOf(tuple(PLAN.DOCTOR_CHECKS)), 'status': OneOf(tuple(PLAN.DOCTOR_STATUS)),
+                           'value': TEXT, 'msg': str}],
+               'counts': {'ok': int, 'warning': int, 'problem': int, 'skipped': int}},
 }
 TARGETS = {     # affects: the target's shape by data.type
     'decision': {'id': str, 'value': ANY, 'status': TEXT, 'meaning': TEXT},

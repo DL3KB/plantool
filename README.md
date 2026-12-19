@@ -14,23 +14,130 @@ repository, the commits of a run and `log` (PT-9); `verify`, the gated `done`, `
 (PT-10); `start` and actual times against the estimates with `times` (PT-11); `status`, the decision register and
 queue with `decisions`, and each step's commit in `run --json` for a run script (PT-12); the plan history in a git
 repository of the plan's own with `snapshot` and `diff` (PT-13); `tests-for`, and `wait` and `resume` with a resume
-note at the top of the brief (PT-14). This file grows with every step.
+note at the top of the brief (PT-14); `init`, `doctor`, the version with its sha256 pin, CHANGELOG.md and the examples
+(PT-15). This file grows with every step.
 
 ## Run it
 
     python3 -I plan.py [--plan DIR] [--config FILE] [--json] [--quiet] <command> ...
 
-Python 3.11 or newer (`tomllib`); nothing to install. Under an older Python, `plan.py` stops at once with exit 4 and
-`plan.py needs Python 3.11+, found 3.9.6` (the file compiles under 3.9 so that this message can appear). The commands
-that read git (`log`, `verify`, `check --git`, `done` with a commit sha, and `times` and `status` when a done step
-has no events or with `--source git`) need git 2.22 or newer on `PATH` (below: the git link), and so do `snapshot` and
-`diff` when `[history] vcs = "nested-git"` (below: the plan history); the others never start git.
+Python 3.11 or newer (`tomllib`); nothing to install. `python3 -I plan.py --version` prints the version of the copy
+(`plan.py 1.0.0`). A project starts with `init` and checks its setup with `doctor` (below: use in a new project).
+Under an older Python, `plan.py` stops at once with exit 4 and `plan.py needs Python 3.11+, found 3.9.6` (the file
+compiles under 3.9 so that this message can appear). The commands that read git (`log`, `verify`, `check --git`,
+`done` with a commit sha, and `times` and `status` when a done step has no events or with `--source git`) need git
+2.22 or newer on `PATH` (below: the git link), and so do `snapshot` and `diff` when `[history] vcs = "nested-git"`
+(below: the plan history), and `doctor` checks it; the others never start git.
 
 - **The plan folder:** `--plan DIR`, else `$PLAN_DIR`, else the nearest folder upwards from the working directory that
   holds a `plan.toml`, else `../plan` next to the folder that holds `plan.py` when that holds a `plan.toml` (a
   `tools/` + `plan/` layout); else exit 2.
 - **The configuration:** `--config FILE`, else `$PLAN_CONFIG`, else `<plan folder>/plan.toml`; a plan folder without
   one is an error (exit 2). Flags win over the environment, the environment over the file, the file over defaults.
+
+## Use in a new project
+
+The tool is one file. A project keeps its own copy, so every agent and script of the project runs the same `plan.py`,
+and nothing is installed.
+
+1. **Copy `plan.py`** into the project, for instance as `tools/plan.py`, and commit it. `python3 -I tools/plan.py
+   --version` names its version; its sha256 (`shasum -a 256 tools/plan.py`, or `sha256sum`) is the one CHANGELOG.md
+   lists for that version (below: versions and releases).
+2. **Make the plan folder**, from the project's top folder:
+
+       python3 -I tools/plan.py init plan
+
+   `init` writes `plan/plan.toml` (step ids `T-1`, `T-2`, ...; `rules.md` scanned; `[history] vcs = "none"`; `[tool]`
+   pins the version and sha256 of the `plan.py` that ran it), `decisions.toml` and `externals.toml` (each with a
+   commented example), `stages/order.toml` (one stage, `S1`, and run 1 without steps), an empty `steps/` and a
+   `rules.md` stub for the plan's standing rules. It writes only into a folder that is new or empty (a folder that
+   holds only `.DS_Store`, macOS Finder's file, counts as empty); anything else is refused with exit 3, and nothing is
+   written. With `tools/plan.py` and `plan/` side by side, every command finds the plan folder by itself (`../plan`
+   next to the folder that holds `plan.py`); elsewhere, pass `--plan plan`.
+3. **Check the setup:** `python3 -I tools/plan.py doctor` (below) and `python3 -I tools/plan.py check`, which finds 0
+   errors and 0 warnings in a new plan.
+4. **Write the first step**, `plan/steps/T-1.md`, and list it in run 1 of `plan/stages/order.toml` (`steps =
+   ["T-1"]`). Each field shown is required (below: a plan folder, step fields):
+
+       +++
+       id = "T-1"
+       title = "Count the words of a file"
+       stage = "S1"
+       run = 1
+       kind = "build"
+       status = "open"
+       commit = ""
+       hours = [0.5, 1.0]
+       depends_on = []
+       needs = []
+       decisions = []
+       may_change = ["src/count.py", "tests/test_count.py"]
+       tests = ["tests/test_count.py"]
+       stop_rules = ["a file that is not UTF-8 text: stop and report"]
+       +++
+       # T-1 Count the words of a file
+
+       Read the file named on the command line and count its words, split at white space.
+
+   `check` validates it, `ready` lists it as `READY`, and `brief T-1` shows what an agent reads before it starts.
+   `examples/minimal/` is a complete small plan: two steps, one decision.
+5. **The first run:** `start T-1`; do the work; commit it with the trailer that names the step (`git commit -m "Count
+   the words" --trailer "Plan-Step: T-1"`); `done T-1 <sha>`, which checks the commit first (below: the git checks);
+   after the run, `verify --run 1` (the gate), `times` and `status`.
+6. **A plan history of its own** (optional): set `[history] vcs = "nested-git"` and, under `[project]`, `repo = ".."`
+   in `plan.toml`; run `snapshot --init-repo start`; add `plan/` to the project's `.gitignore`. `doctor` checks all
+   three (below: the plan history).
+
+`examples/unity-like.plan.toml` is a fuller configuration, for a Unity-like project with invented names: step kinds,
+project fields shown in the brief, `.meta` companions, the protected `ProjectSettings/**` and `Packages/**`, and the
+plan history.
+
+### doctor
+
+`doctor` checks the environment and the plan's setup, one line per check: `ok`, `warning`, `problem`, or `skipped`
+(it needs what an earlier check found missing, and the line says what), then the check's name and what it found,
+and for a warning or a problem what to do; then a summary, `doctor: N ok, N warnings, N problems, N skipped`. The
+checks, in this order:
+
+- `python`: the version and the path of the Python that runs `plan.py` (3.11 or newer).
+- `git`: found on `PATH`, and 2.22 or newer; else a problem (the git link and a `nested-git` plan history need it).
+- `plan folder`: the folder the lookup found, and how (`--plan`, `PLAN_DIR`, upwards from the working folder, or
+  `../plan` next to `plan.py`); none is a problem.
+- `plan.toml`: the configuration loads; else a problem, with the line every other command would stop with. Unknown
+  keys are a warning.
+- `plan files`: the plan's files load (a malformed one is a problem); `check` validates what they say.
+- `plan.py version` and `plan.py sha256`: the running `plan.py` against `[tool] version` and `sha256` in `plan.toml`.
+  Nothing pinned is a warning; another version, or another sha256 (local edits or another version), is a problem.
+  Each line says how to pin the running copy.
+- `project repository`: the repository the git link reads, with its path, how it was found (`[project] repo`, or the
+  repository that holds the plan folder) and the integration branch's tip. None, a folder inside a repository, a
+  shallow clone or an unknown branch is a problem; a detached HEAD without `[project] branch` is a warning.
+- `plan history`: with `vcs = "none"`, none of its own (folder copies in `.history/`); with `nested-git`, the plan
+  folder's own `.git` and its snapshots, or a problem: no `.git` (`snapshot --init-repo <label>` starts it), a `.git`
+  that is a link or a file, or a repository that tracks files that are not the plan's (a project repository whose
+  top folder is the plan folder). No snapshot yet is a warning.
+- `plan folder ignored`: with `nested-git`, whether the project repository keeps out of the plan folder: a warning
+  when it does not ignore it (its `git status` then lists the plan history as an embedded repository) or tracks files
+  of it (`git rm -r --cached <plan folder>` there); fine when the plan folder lies outside it. With `vcs = "none"`
+  there is nothing to check: the plan's files may be part of the project's.
+
+`doctor` reads only, and runs git through the same layer as the git link. What it finds missing, git or a
+repository among them, is its finding: exit 1 when a check found a problem, else 0 (warnings or not), never 4 for
+what it diagnoses. With `--json` each warning and problem is also a finding of the envelope (`W-DOCTOR-...`,
+`E-DOCTOR-...`).
+
+## Versions and releases
+
+- **The version** is one constant in `plan.py` (`major.minor.patch`); `python3 -I plan.py --version` prints it.
+- **CHANGELOG.md** lists each version, newest first: `## <version> (<date>)`, what changed, and the line `plan.py
+  sha256: <64 hex digits>`, the sha256 of that version's `plan.py`. An entry marked `(unreleased)` is still being
+  built: its release sets the date and the final sha256, and tags the repository `v<version>`. A test holds the top
+  entry to the version in `plan.py` and, once it is released, to `plan.py`'s sha256, so a change to `plan.py` after a
+  release needs a new entry.
+- **A project pins its copy** in `plan.toml`, `[tool] version` and `sha256`, which `init` writes for the `plan.py`
+  that ran it. `doctor` compares the running copy with them: another sha256 means local edits or another version.
+- **To update a project's copy:** replace its `plan.py` with the release's, compare the sha256 with CHANGELOG.md, set
+  `[tool] version` and `sha256` to the new values (`doctor` prints them), then run `doctor` and `check`.
 
 ## A plan folder
 
@@ -97,7 +204,7 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `[git] protected` | list of `may_change`-style globs, `[]` | paths the scope check always reports (`V-SCOPE`), even when a `may_change` entry covers them, such as `["ProjectSettings/**", "Packages/**"]` |
 | `[history] vcs` | `"none"` | the plan history (below): `nested-git`, a git repository of the plan's own in the plan folder, or `none`, folder copies in `.history/`; any other value (`project-git` is not built) is a configuration error (exit 2) |
 | `[history] track` | list of `may_change`-style globs, `[]` | with `nested-git`: more plan files a snapshot commits besides the ones the tool reads, such as `["*.md", "notes.json", "checklists/**"]` (relative to the plan folder) |
-| `[tool] version`, `sha256` | strings, `""` | the plan.py this plan was checked with (from PT-15) |
+| `[tool] version`, `sha256` | strings, `""` | the `plan.py` this plan is checked with: its version and the sha256 of the file (64 hex digits); `init` writes both, `doctor` compares the running `plan.py` with them (above: versions and releases) |
 
 ## Commands
 
@@ -123,9 +230,12 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `decisions [--open]` | the decision register: a count by what the statuses mean, then one line per decision in natural id order (id, status, who decided, date, value; `(replaced by D4)`, `(aliases W1)`); then the question queue, `open decisions, oldest first:`, one line per open decision (`D7  since <date> (N days)  blocks T-3, T-5` or `blocks no step`; `no date` when its date does not read, `dated N days ahead` for a date after today), its `topic` below it. `--open`: only the queue. Reads only |
 | `snapshot <label> [--init-repo]` | with `[history] vcs = "nested-git"` (below: the plan history): stages the plan's files by explicit path and commits them into the plan's own repository, the label as the message, at the tool's clock; prints `snapshot <label>: <sha>, N files`, or `snapshot <label>: nothing changed since <sha>; no commit` (exit 0, no commit). `--init-repo` first runs `git init` in the plan folder and adds `.history/` and `.DS_Store` to its `.gitignore` (refused, exit 3, when the plan folder has a `.git` already). A plan folder without a `.git` of its own, or whose `.git` is a link or a file, exits 4 before any git call; so does one whose repository tracks files that are not the plan's (a project repository whose top is the plan folder), before anything is written, and `[project] repo` naming the plan folder exits 2; a commit git cannot make exits 4 (one line; for a missing identity: `git has no identity for the commit`, set `user.name` and `user.email`). With `vcs = "none"`: copies the plan folder (without `.history/`, `graph/`, `archive/`, `.git`) to `.history/<date>-<time>-<label>`, or with `-2`, `-3` ... added when that name is taken; prints the copy's path. The copy is made under a hidden temporary name and then renamed, so no snapshot replaces another and a crash leaves no half copy under a snapshot's name; a link is copied as a link (never followed out of the plan folder), and a `.history` that is a link or leads out of the plan folder is refused (exit 3). An empty label exits 2 |
 | `diff [A] [B] [--stat \| --full]`, `diff --run N [--stat \| --full]` | what changed in the plan history (`vcs = "nested-git"`; else exit 2): `diff` the last snapshot against the files now, `diff A` snapshot A against the files now, `diff A B` A against B (a snapshot's sha, `HEAD~2`, ...; the files now as git sees the files the history tracks: take a snapshot to include new files); `--run N`: the run's span from `events.jsonl` (the first `start` event of its steps, else the first `done` event, to the last `done` event; open while there is none), the snapshots taken inside it, and the change from the last snapshot at or before its start (none: the first one inside it) to the first snapshot at or after its end (none, or no end: the last snapshot). Text: the span and the snapshots (`--run`), `from <sha> <time> <label>` and `to ...`, one line per changed step (`T-3  M steps/T-3.md`; steps in plan order), `other files: M done.toml, ...`, a summary line `N steps changed, N other files`; `--full` adds the whole diff (`git diff`, without external diff tools or text conversion). `--stat` is the default. Against the files now, git works on a copy of the plan repository's index (below), so nothing in the plan folder changes. A run whose steps have no event, or with no snapshot before or during it, says so (exit 0). An unknown run, a revision that names no snapshot, a history without a snapshot, or revisions with `--run`: exit 2. Reads only |
+| `init [DIR]` | a new plan folder: DIR, else the `--plan` folder, else `./plan`, created when missing (with its parents), with `plan.toml`, `decisions.toml`, `externals.toml`, `stages/order.toml`, an empty `steps/` and `rules.md` (above: use in a new project), each file written atomically and `plan.toml` last; then a line naming them and a line saying what to do next. A folder that holds anything but `.DS_Store`, or a path that is a file, is refused (exit 3) and nothing is written. No git |
+| `doctor` | the environment and the plan's setup, one line per check, then a summary (above: doctor); exit 1 when a check found a problem, else 0. Reads only |
 
 **Exit codes:** 0 ok (also `ready` with nothing ready); 1 findings (`check` found an error, or with `--strict` any
-finding; `brief` or `affects` met an ambiguous alias; `affects` or `deps` of an unknown id); 2 usage or configuration
+finding; `brief` or `affects` met an ambiguous alias; `affects` or `deps` of an unknown id; `doctor` found a
+problem); 2 usage or configuration
 error (argparse's errors among them; `brief`, `start`, `wait` or `resume` of a step without a step file, a `wait --on`
 that names no decision or external, `run`, `ready --run`, `times --run`, `status --run` or `diff --run` of an unknown
 run; `diff` without `vcs = "nested-git"`, or of a revision that names no snapshot; `snapshot --init-repo` without `vcs =
@@ -133,20 +243,22 @@ run; `diff` without `vcs = "nested-git"`, or of a revision that names no snapsho
 or `PLAN_DIR` folder that does not exist; `log`'s usage errors and a plan folder with its own `.git` but no `[project]
 repo`, or with `nested-git` a `[project] repo` that names the plan folder), and a malformed file (below); 3 refused
 state change (`start`, `done`, `wait` or `resume` refused, or a front-matter edit that would change more than it should;
-`snapshot --init-repo` in a plan folder with a `.git`; a `.history` that is a link); 4 environment (Python below 3.11; a
+`snapshot --init-repo` in a plan folder with a `.git`; a `.history` that is a link; `init` of a folder that is not
+empty, or of a file); 4 environment (Python below 3.11; a
 write that fails, such as a full disk or a folder without write permission; git not on `PATH`, no repository where
 `[project] repo` points or around the plan folder, a shallow clone, a repository without a commit, a git call that fails
 or runs longer than 30 s; with `nested-git`, a plan folder without a `.git` folder of its own, one whose repository
 tracks files that are not the plan's, or a snapshot commit git cannot make), and a defect of plan.py itself: an
 exception no command expects prints one line, `plan.py: internal error: <type>: <message> (plan.py line N, in
 <function>); please report it`, and never exits 1, which means findings. `done` exits 3 when it refuses and 4 when it
-needs git (a commit sha) and git or the repository is missing; `verify` exits 1 on an error finding. A plan file of the
+needs git (a commit sha) and git or the repository is missing; `verify` exits 1 on an error finding; `doctor` reports
+git or a repository missing as its finding (exit 1), never with exit 4. A plan file of the
 wrong shape (valid TOML, a value of another type) is `check`'s finding; the other commands answer with what they can
 read and show such a value as it is.
 
 **Global options**, before the command or after it: `--json` (below) and `--quiet`, which leaves out the lines that
 only sum up or confirm (`check`'s, `times`' and `diff`'s summary line, `start`'s, `wait`'s, `resume`'s, `done`'s,
-`snapshot`'s (with `nested-git`) and `graph --out`'s confirmation);
+`snapshot`'s (with `nested-git`), `graph --out`'s and `init`'s confirmation, and `doctor`'s summary line);
 results and findings stay, and it changes nothing in JSON.
 
 ## Output: text, JSON and the order rule
@@ -156,16 +268,16 @@ its findings), a refused or failed command's messages. `brief`, `ready`, `run` a
 layout and only add lines.
 
 **`--json`** on `check`, `ready`, `brief`, `run`, `who`, `tests-for`, `deps`, `affects`, `graph`, `log`, `verify`,
-`times`, `status`, `decisions` and `diff` prints one JSON document
+`times`, `status`, `decisions`, `diff` and `doctor` prints one JSON document
 whenever the command exits 0 or 1:
 
     {"schema": "plan/1", "command": "ready", "ok": true, "errors": [], "warnings": [], "data": {...}}
 
 The keys come in this order; `ok` is true exactly when the exit code is 0; `errors` and `warnings` hold the command's
-findings as `{"code", "where", "step", "msg"}` (for every command but `check` and `verify` that is the configuration's
-warnings, and the errors that made it exit 1, with `data` null then); a git check's `V-` code may stand in either
+findings as `{"code", "where", "step", "msg"}` (for every command but `check`, `verify` and `doctor` that is the
+configuration's warnings, and the errors that made it exit 1, with `data` null then); a git check's `V-` code may stand in either
 list, since the command sets its severity. On exit 2, 3 or 4 stdout stays empty and stderr says why;
-`start`, `wait`, `resume`, `done` and `snapshot` have no JSON (exit 2). The text is UTF-8, whatever the locale says (text output too), indented by
+`start`, `wait`, `resume`, `done`, `snapshot` and `init` have no JSON (exit 2). The text is UTF-8, whatever the locale says (text output too), indented by
 two spaces, with a list of plain values on one line. Values the plan holds as TOML dates become ISO text; `nan` and
 `inf` become text.
 
@@ -195,6 +307,7 @@ no value; a blocker, note or gate is `{"kind", "id", "reason"}`):
 | `status` | `{"today", "source", "run", "runs": [{"id", "stage", "title", "steps": [ids], "counts": {"open", "in_progress", "waits", "done", "dropped", "other"}, "hours": [low, high], "actual": {"steps", "minutes", "estimate", "ratio", "includes_waiting"}}], "next": N, "then": N, "decisions": [Q], "last_verify": {"ts", "event", "step", "sha", "by", "note"}, "remaining": {"runs": [R], "total": R}}` with N = `{"id", "stage", "title", "ready": [ids], "in_progress": [{"id", "since"}], "decisions": [{"id", "since", "age", "steps"}], "externals": [{"id", "title", "status", "steps"}], "waiting": [{"id", "on", "note", "steps"}], "dependencies": [{"id", "status", "run", "steps"}], "gates": [{"id", "title", "status", "steps"}]}`, Q as in `decisions` and R as in `times`: `today` the clock's date, `source` and `run` as given (else null); a run's `counts` by status (`other`: no step file or entry, or a status that is not one of the five), `hours` the sum of its steps' estimates (null without one), `actual` null when no done step of it has a time and an estimate; `next` null when no run is next; `then` the run after it, null unless the next run has no step ready or in progress (and with `--run N`); each list of `next` in natural id order, its `steps` the run's steps it holds back, in plan order; `last_verify` the last `verify` event (null without one), its values as the file holds them |
 | `decisions` | `{"open", "decisions": [{"id", "value", "status", "means", "date", "decided_by", "superseded_by", "aliases", "topic", "meaning"}], "queue": [Q]}` with Q = `{"id", "since", "age", "steps", "topic"}`: `open` as given; the register in natural id order (with `--open` the open decisions only), its fields as decisions.toml holds them, `means` what the status means (`in_force`, `open`, `replaced`, `not_ours`; null for a status `[decisions] status` does not name) and `decided_by` who decided (below); the queue oldest first (`since` the date as ISO text, null when it does not read, and then last; `age` whole days from it to today; `steps` the steps it blocks, in plan order) |
 | `diff` | `{"run", "span": {"start", "end"}, "from": S, "to": S, "snapshots": [S], "steps": [ids], "files": [{"path", "change", "step"}], "diff", "note"}` with S = `{"sha", "time", "label"}`: `run` as given (else null), `span` null without `--run` or without events (`end` null while the run has no `done` event), `from` and `to` the snapshots compared (`to` null: the files now; both null when no snapshot covers the run), `snapshots` the ones inside the run's span, `steps` the changed step ids in plan order, `files` every changed path (natural order; `change` git's `A`, `M`, `D`, `T`; `step` the step id of a step file, else null), `diff` the whole diff with `--full` (else null), `note` why there is nothing to compare (else null) |
+| `doctor` | `{"tool": {"version", "sha256", "path"}, "checks": [{"name", "status", "value", "msg"}], "counts": {"ok", "warning", "problem", "skipped"}}`: `tool` the running `plan.py`; `checks` always the ten checks in their order (`status` one of `ok`, `warning`, `problem`, `skipped`; `value` the main fact as text: a version, a path, the pinned value, or null); each warning and problem is also a finding of the envelope (`W-DOCTOR-...` or `E-DOCTOR-...`, its `msg` the check's name and message) |
 | `times` | `{"source", "run", "steps": [{"id", "run", "kind", "status", "hours", "start", "end", "minutes", "source", "includes_waiting", "between_runs", "ratio", "note"}], "runs": [{"id", "start", "end", "minutes", "includes_waiting", "steps"}], "gaps": [{"from", "to", "minutes"}], "kinds": [{"kind", "steps", "median", "low", "high"}], "remaining": {"runs": [R], "total": R}}` with R = `{"id", "steps", "hours", "remaining": {"median", "low", "high"}, "no_reference": [{"kind", "steps", "hours"}], "no_estimate"}`: every section whatever the flags (they choose the text's sections); `source` and `run` as given (else null); the done steps in plan order (`hours` null without an estimate; `minutes`, `start`, `end`, `source` and `ratio` null without a time, `note` saying why, or what a time leaves out; `between_runs` true for a git time that includes the wait between runs); a gap's `minutes` null when it is unknown (by git), negative when the runs overlap; a run's `steps` is how many of its steps have a time; times in ISO 8601 with their offset; minutes whole, ratios and hours rounded to 2 decimals, the same numbers the text shows |
 
 ## The graph
@@ -398,7 +511,10 @@ rounded to 2 decimals as Python's `round` does it: half to even (31.625 h shows 
 ## The plan history
 
 `[history] vcs = "nested-git"` keeps the plan's history in a git repository of its own in the plan folder
-(`<plan>/.git`, the plan folder its work tree); `vcs = "none"` (the default) keeps folder copies in `.history/`.
+(`<plan>/.git`, the plan folder its work tree); `vcs = "none"` (the default) keeps folder copies in `.history/`. There
+is no third way, such as the plan's history in the project's own repository (`project-git`): it is not built, so
+`doctor` has no check for it. `doctor` checks the plan history and whether the project repository keeps out of the
+plan folder (above: doctor).
 
 - **Every git call** on the plan repository passes `--git-dir=<plan>/.git --work-tree=<plan>`, so git never looks for
   a repository around the plan folder: the project's repository (or any outer one) is never read or written by
@@ -587,6 +703,7 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | `wait` and `resume` refuse (exit 3, on stderr) | `E-WAIT-STATUS` (a step that waits already on something else, or is done, dropped or of another status), `E-RESUME-STATUS` (a step that is done, dropped or of another status) |
 | `done` refuses (exit 3, on stderr) | `E-DONE-CONFLICT` (done at another commit), `E-DONE-DROPPED`, `E-DONE-NONE` (`none` for a kind that must close with a commit); and the git checks `V-SHA`, `V-ANCESTOR`, `V-DEPS` |
 | the git checks (`done`, `verify`, `check --git`; the command sets the severity) | `V-SHA`, `V-ANCESTOR`, `V-TRAILER`, `V-DEPS`, `V-SCOPE`, `V-ORPHAN`, `V-LEFTOVER` |
+| `doctor` (a problem is an error, exit 1) | `E-DOCTOR-GIT` and `W-DOCTOR-GIT` (a version it cannot read), `E-DOCTOR-PLAN`, `E-DOCTOR-CONFIG` and `W-DOCTOR-CONFIG` (unknown keys), `E-DOCTOR-FILES`, `E-DOCTOR-VERSION` and `W-DOCTOR-VERSION` (none pinned), `E-DOCTOR-SHA256` and `W-DOCTOR-SHA256` (none pinned), `E-DOCTOR-REPO` and `W-DOCTOR-REPO` (a detached HEAD), `E-DOCTOR-HISTORY` and `W-DOCTOR-HISTORY` (no snapshot yet), `W-DOCTOR-IGNORE` |
 
 ## Converting an old single-file plan: convert/notes.py
 
@@ -688,8 +805,10 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   `test_shapes.py` (every key of a stage, a run, a decision, an external, a done entry and a step set to a value of
   each TOML type, every read command run on each, as text and JSON: no exception, a documented exit code, the JSON
   envelope; and a waiting step with its wait table of each shape, read by `brief` and `status` and resumed),
-  `test_convert_notes.py`; the other modules
-  hold the defect tests by area.
+  `test_convert_notes.py`, `test_standalone.py` (`--version` and CHANGELOG.md's top entry, `init` and `check` on the new
+  plan, the folder `init` takes and the ones it refuses, `doctor` on new plans: a project repository, the plan
+  history, a changed copy of `plan.py`, the pins, git missing, a plan that does not load; the two examples); the other
+  modules hold the defect tests by area.
 - `tests/golden/`: expected outputs. `PLAN_UPDATE_GOLDEN=1 python3 -I -m unittest discover -s tests` rewrites them;
   a commit that changes goldens lists them in its message.
 - Known defects of the baseline are tests marked `@unittest.expectedFailure`, each naming the step that fixes it;

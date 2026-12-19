@@ -1,0 +1,7 @@
+# One decision, which T-2 follows: check compares every mention such as "D1 b" in the texts with its value.
+[[decision]]
+id = "D1"
+value = "b"
+status = "binding"
+meaning = "the output: a) plain text, b) JSON, c) both"
+date = "2026-01-15"
