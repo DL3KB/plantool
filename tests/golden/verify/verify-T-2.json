@@ -1,0 +1,43 @@
+{
+  "schema": "plan/1",
+  "command": "verify",
+  "ok": false,
+  "errors": [
+    {
+      "code": "V-SCOPE",
+      "where": "commit <c2>",
+      "step": "T-2",
+      "msg": "old/Switch.cs: outside the may_change of T-2"
+    }
+  ],
+  "warnings": [],
+  "data": {
+    "step": "T-2",
+    "sha": "<c2>",
+    "run": null,
+    "range": null,
+    "commits": [
+      {
+        "sha": "<c2>",
+        "parents": ["<c1>"],
+        "author_date": "2026-01-02T11:00:00+01:00",
+        "commit_date": "2026-01-02T11:00:00+01:00",
+        "subject": "Switch: into src",
+        "steps": [
+          {
+            "id": "T-2",
+            "via": "trailer",
+            "known": true
+          }
+        ],
+        "scope": "checked"
+      }
+    ],
+    "counts": {
+      "commits": 1,
+      "scope_checked": 1,
+      "scope_not_recorded": 0,
+      "no_step": 0
+    }
+  }
+}

@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import NamedTuple
 from unittest import mock
 
-from plantest import (FIXTURES, PLAN_PY, PlanTestCase, Result, call_plan, clean_env, load_module, read_front_matter,
-                      run_many, run_plan, tree_bytes)
+from plantest import (FIXTURES, PLAN_PY, PlanTestCase, Result, call_plan, clean_env, link_plan, load_module,
+                      read_front_matter, requires_git, run_many, run_plan, scratch_history, tree_bytes)
 
 PLAN = load_module(PLAN_PY)
 
@@ -71,6 +71,11 @@ DATA = {
     'log': {'run': Maybe(int), 'range': TEXT, 'commits': [
         {'sha': str, 'parents': [str], 'author_date': str, 'commit_date': str, 'subject': str,
          'steps': [{'id': str, 'via': OneOf(('trailer', 'recorded')), 'known': bool}]}]},
+    'verify': {'step': TEXT, 'sha': TEXT, 'run': Maybe(int), 'range': TEXT, 'commits': [
+        {'sha': str, 'parents': [str], 'author_date': str, 'commit_date': str, 'subject': str,
+         'steps': [{'id': str, 'via': OneOf(('trailer', 'recorded', 'given')), 'known': bool}],
+         'scope': OneOf(('checked', 'not recorded', 'no step', 'merge'))}],
+        'counts': {'commits': int, 'scope_checked': int, 'scope_not_recorded': int, 'no_step': int}},
 }
 TARGETS = {     # affects: the target's shape by data.type
     'decision': {'id': str, 'value': ANY, 'status': TEXT, 'meaning': TEXT},
@@ -148,8 +153,8 @@ def envelope(res, command):
         raise AssertionError(f'the envelope keys are {list(doc)}')
     validate(doc, {'schema': OneOf(('plan/1',)), 'command': OneOf((command,)), 'ok': OneOf((res.code == 0,)),
                    'errors': [FINDING], 'warnings': [FINDING], 'data': ANY})
-    for key, letter in (('errors', 'E'), ('warnings', 'W')):
-        if not all(f['code'].startswith(letter + '-') for f in doc[key]):
+    for key, letter in (('errors', 'E'), ('warnings', 'W')):       # a git check (V-...) is either
+        if not all(f['code'].startswith((letter + '-', 'V-')) for f in doc[key]):
             raise AssertionError(f'{key}: {doc[key]}')
         if doc[key] != sorted(doc[key], key=finding_order):
             raise AssertionError(f'{key} are not in natural order: {doc[key]}')
@@ -507,16 +512,20 @@ class ExitCodes(PlanTestCase):
                 self.assertIn('„'.encode('utf-8'), utf8.stdout)
                 self.assertEqual((latin.returncode, latin.stdout, latin.stderr), (1, utf8.stdout, b''))
 
+    @requires_git
     def test_quiet_leaves_out_summary_and_confirmation_lines(self):
-        plan = self.fixture('two-step')
+        """(PT-10: done verifies the commit, so the plan points at a scratch history; its c2, a commit of T-2, stands
+        where the invented abc1234 stood.)"""
+        history = scratch_history(self.tempdir())
+        plan, a = link_plan(self.fixture('two-step'), history.repo, {'a1b2c3d': history.one}), history.two[:7]
         self.assertEqual(tuple(call_plan(plan, 'check', '--quiet')), (0, '', ''))
         self.assertEqual(tuple(call_plan(plan, '--quiet', 'check')), (0, '', ''))
         self.assertEqual(call_plan(plan, 'check', '--quiet', '--json'), call_plan(plan, 'check', '--json'))
         self.assertEqual(call_plan(plan, 'ready', '--quiet'), call_plan(plan, 'ready'))
-        res = self.plan(plan, 'done', 'T-2', 'abc1234', '--quiet')
+        res = self.plan(plan, 'done', 'T-2', a, '--quiet')
         self.assertEqual((res.code, res.out, res.err), (0, '', ''))
-        self.assertEqual(read_front_matter(plan / 'steps' / 'T-2.md')['commit'], 'abc1234')
-        res = self.plan(plan, '--quiet', 'done', 'T-2', 'abc1234')
+        self.assertEqual(read_front_matter(plan / 'steps' / 'T-2.md')['commit'], a)
+        res = self.plan(plan, '--quiet', 'done', 'T-2', a)
         self.assertEqual((res.code, res.out, res.err), (0, '', ''))
         step = plan / 'steps' / 'T-2.md'
         step.write_text(step.read_text(encoding='utf-8').replace('tests = []', 'tests = []\nshade = 1'),

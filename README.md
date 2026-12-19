@@ -10,8 +10,8 @@ the mention grammar (PT-4); readiness with typed blockers, the externals registr
 (PT-5); `may_change` read as git reads it, companions and the lint of the entries (PT-6); safe writes, an idempotent
 `done`, unique snapshot names and clean errors for malformed files (PT-7); the output contract (`--json` on every read
 command, the exit codes, `--strict`, `--quiet`) and the typed graph on demand (PT-8); the git layer, the project
-repository, the commits of a run and `log` (PT-9). `verify`, times, status and history come with the next steps; this
-file grows with every step.
+repository, the commits of a run and `log` (PT-9); `verify`, the gated `done`, `check --git` and `events.jsonl`
+(PT-10). Times, status and history come with the next steps; this file grows with every step.
 
 ## Run it
 
@@ -19,7 +19,8 @@ file grows with every step.
 
 Python 3.11 or newer (`tomllib`); nothing to install. Under an older Python, `plan.py` stops at once with exit 4 and
 `plan.py needs Python 3.11+, found 3.9.6` (the file compiles under 3.9 so that this message can appear). The commands
-that read git (`log`) need git 2.22 or newer on `PATH` (below: the git link); the others never start git.
+that read git (`log`, `verify`, `check --git`, and `done` with a commit sha) need git 2.22 or newer on `PATH` (below:
+the git link); the others never start git.
 
 - **The plan folder:** `--plan DIR`, else `$PLAN_DIR`, else the nearest folder upwards from the working directory that
   holds a `plan.toml`, else `../plan` next to the folder that holds `plan.py` when that holds a `plan.toml` (a
@@ -37,6 +38,7 @@ that read git (`log`) need git 2.22 or newer on `PATH` (below: the git link); th
 | `steps/<id>.md` | one step: TOML front matter between `+++` lines (core and project fields, below), then its text. Lines may end in `\n` or `\r\n` (a Windows checkout) and a file may start with a byte order mark; `done` keeps a file's line ends |
 | `stages/*.toml` | `[[stage]]` tables (`id`, `title`; optional `needs` and `gates`, external ids that count for every step of the stage) and `[[run]]` tables (`id`, an integer, `stage`, `title`; `steps`, the run's step ids in order; optional `review` lenses and a `look` note); `order = [...]` orders the stages. A table without an id of its type, or a field of another type, is an error (`E-STAGE-FIELD`) and is left out (of a list of step ids, the ids stay) |
 | `done.toml` | `[[step]]` entries for steps finished before the plan folder existed (the name is `[files] done`) |
+| `events.jsonl` | the tool's own log of state changes, written by `done` and `verify --record` only (below: events) |
 | the files of `[files] scan` and `[[sections]]` | text that `check` scans; numbered sections that steps name |
 
 **Step fields.** Core: `id`, `title`, `stage`, `run` (int), `kind`, `status` (`open`, `in_progress`, `waits`, `done`,
@@ -67,7 +69,7 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `[steps] kinds` | list, `[]` | the allowed step kinds; empty: any kind |
 | `[steps] need_may_change` | list of kinds, `[]` | an open step of these kinds without `may_change` is a warning |
 | `[steps] proceed_past_waits` | list of kinds, `[]` | kinds that proceed past a waiting dependency: for them it is a note, not a blocker (such as `["review", "docs"]`) |
-| `[steps] close_without_commit` | list of kinds, `[]` | kinds that may close without a commit (from PT-10) |
+| `[steps] close_without_commit` | list of kinds, `[]` | kinds that may close without a commit: `done <step> none` for any other kind is refused (`E-DONE-NONE`) unless `--force` |
 | `[fields] <name>` | inline table | a project field: `type` (`str`, `int`, `float`, `bool`, `list[str]`, `list[int]`, `list[float]`, `table`; required), `required` (false), `enum` (allowed values), `ref` (`step`, `decision` or a `[[sections]]` id: every value must exist), `text` (`check` reads it for mentions, ids and forbidden lines, like the body), `brief` (a label: shown on the brief's `Hours:` line), `brief_section` (a heading: shown as a brief section), `run` (shown in `run <n>` unless empty or `none`) |
 | `[[sections]]` | `id`, `file`, `heading` required | numbered sections of a plan file: `heading` is a regex (multi-line) whose group 1 is the number; `name` (messages and the check summary; default: the id), `title` (the brief's heading), `prefix` (how `affects` and the graph name one, such as `S-3`), `mention` (a regex whose groups are numbers named in texts; each must exist) |
 | `[decisions] letters` | string, `"abcde"` | answer letters; a choice value is letters joined by `+` |
@@ -85,7 +87,7 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `[project] name`, `repo`, `branch` | strings, `""` | the name (graph title); the project repository's top folder, relative to the plan folder (an absolute path works too; `who` takes paths under it; empty: the repository that holds the plan folder, which a plan folder with a `.git` of its own may not use, below); the integration branch (a branch name, or any revision; empty: `HEAD`, the current branch). A branch with spaces or a leading `-` is a configuration error |
 | `[git] companions` | list, `[]` | files that go with a covered file or folder, such as `["{path}.meta", "{dir}.meta"]` for Unity's `.meta` files (below); a template holds `{path}` or `{dir}` once, with plain text around it (else exit 2) |
 | `[git] trailer` | string, `"Plan-Step"` | the commit trailer that names a step (`Plan-Step: T-3`; letters, digits and `-`, else exit 2) |
-| `[git] protected` | list, `[]` | paths every scope check reports (from PT-10) |
+| `[git] protected` | list of `may_change`-style globs, `[]` | paths the scope check always reports (`V-SCOPE`), even when a `may_change` entry covers them, such as `["ProjectSettings/**", "Packages/**"]` |
 | `[history] vcs`, `track` | `"none"` (`nested-git`, `project-git`, `none`), `[]` | plan history (from PT-13) |
 | `[tool] version`, `sha256` | strings, `""` | the plan.py this plan was checked with (from PT-15) |
 
@@ -93,10 +95,11 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 
 | Command | Does |
 | --- | --- |
-| `check [--stage S] [--scan FILE ...] [--strict]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`). Exit 1 on an error; with `--strict` on any finding, warnings included (the launch gate). `--stage S` checks the steps of stage S; a stage the plan does not have is a usage error (exit 2), so a typo never passes the gate |
+| `check [--stage S] [--scan FILE ...] [--strict] [--git]` | validates everything; prints `warning:` and `ERROR:` lines, then a summary line (`N step files, N done entries, N decisions, N runs[, N <section name>s]; N errors, N warnings; N mentions checked, N suppressions`). Exit 1 on an error; with `--strict` on any finding, warnings included (the launch gate). `--stage S` checks the steps of stage S; a stage the plan does not have is a usage error (exit 2), so a typo never passes the gate. `--git` also compares the steps' statuses with the integration branch (below: the git checks): a done step whose recorded commit names no commit (`V-SHA`, an error) or one the branch does not reach (`V-ANCESTOR`, an error); a step that is open, in progress or waits while commits on the branch carry its trailer (`V-ORPHAN`, a warning). Without `--git`, `check` never starts git |
 | `ready [--all] [--run N]` | the open steps without a blocker (`READY`), in plan order; `--all` adds the blocked ones; `--run N` keeps the steps run N lists. The step line keeps the baseline's layout (`waits for:` names the dependencies that block, `needs:` the raw needs); indented lines below it name the other blockers (`blocked by:`), the notes and the gates, each a list joined by `; `. Exit 0, also when nothing is ready (`nothing ready`) |
 | `brief <step>` | what a build agent reads: the step; for a step that is not done or dropped one line per blocker (`Blocked by: ...`), note (`Note: ...`) and gate (`Gate: ...`, with the external's title); its dependencies, its decisions' binding values, its sections, its project fields as `[fields]` says; a step that names an ambiguous alias gets no brief (exit 1, the error on stderr); a step without a step file is a usage error (exit 2) |
-| `done <step> <sha> [--note TEXT] [--force REASON]` | marks a step done at a commit (7 to 64 lower-case hex digits) or `none`: `status` and `commit` in its front matter (a verified edit, below) and the line `- <date>: done at <sha> (<note>)` as the last line of its `## Change log` section (before the blank lines and the next heading of level 1 or 2; the section is added at the end of the file when there is none), in one write. The same commit again (or a sha that abbreviates it) changes nothing (exit 0). Refused, with nothing written (exit 3, the reasons on stderr): a step done at another commit (`E-DONE-CONFLICT`) or a dropped one (`E-DONE-DROPPED`); `--force REASON` records it anyway and adds `[forced: <reason>; <the refusals>]` to the line. An unknown step or a bad sha exits 2 |
+| `done <step> <sha> [--note TEXT] [--force REASON] [--by WHO]` | marks a step done at a commit (7 to 64 lower-case hex digits) or `none`. The same commit again (or a sha that abbreviates it) changes nothing (exit 0, no git call). Else it runs the checks first (below: the git checks; `none` needs no repository). Refused, with nothing written (exit 3, the findings on stderr, each git check with its code): a step done at another commit (`E-DONE-CONFLICT`), a dropped one (`E-DONE-DROPPED`), `none` for a kind that `[steps] close_without_commit` does not list (`E-DONE-NONE`), a commit that does not exist (`V-SHA`) or that the integration branch does not reach (`V-ANCESTOR`), a dependency that is not done or whose commit is no ancestor of this one (`V-DEPS`). Recorded, never refused (warnings, on stderr): files outside the step's `may_change` and protected paths (`V-SCOPE`), a commit without the step's trailer (`V-TRAILER`), a waiting dependency of a kind in `[steps] proceed_past_waits` (`V-DEPS`), and uncommitted changes under its `may_change` (`V-LEFTOVER`, on stderr only). Then, in one write each: `status` and `commit` in its front matter (a verified edit, below) and the line `- <date>: done at <sha> (<note>) [warnings: <code> <msg>; ...]` as the last line of its `## Change log` section (before the blank lines and the next heading of level 1 or 2; the section is added at the end of the file when there is none); then a `done` event in `events.jsonl` (its note: the note and the recorded warnings). `--force REASON` records a refused step anyway: the line gets `[forced: <reason>; <the refusals>]` and a `force` event (the reason and the refusals) comes before the `done` event. `--by WHO` fills the events' `by`. An unknown step or a bad sha exits 2; git missing or no repository (with a sha) exits 4 |
+| `verify <step> [--sha SHA] \| --run N \| --range A..B [--record] [--by WHO]` | the git checks (below) as the gate after a run: of a step's commit (its recorded commit, or `--sha`: the commit checked as that step's, as `done` would), of the commits of run N (below: the commits of a run; the run's steps checked too), or of the commits B reaches and A does not. Each commit as `log` lists it (a commit whose steps record no `may_change` adds `(scope not recorded)`), its findings below it, then the steps' findings, then a summary line: `verify <target>: N commits: N scope checked, N scope not recorded, N naming no step; N errors, N warnings`. Every finding is an error except `V-LEFTOVER` (not for `--range`: a range is history) and a waiting dependency of a kind that proceeds past waits. Exit 0, or 1 on an error. A pure read; `--record` adds one `verify` event (its note: the summary without `verify `; its sha: the step's or the last commit's) and nothing else. No step, `--run` and `--range` together, an unknown step or run, a range that is not `A..B` or names no commit: exit 2 |
 | `who <path>` | the steps whose `may_change` matches a path as git reads the entries (below), each with the first entry that matches; companions do not count here. The path is relative to the repository; an absolute path under `[project] repo` works too |
 | `affects <id>` | what uses an id: a decision (the steps that name it or mention it in any text field; an alias works too), an external (the steps whose `needs` or `gates`, or their stage's, name it), a numbered section (`<prefix><n>`: the steps whose fields refer to it) or a step (the steps that depend on it). An unknown id, or a section number the section file does not have, exits 1 (`E-ID-UNKNOWN` on stderr) |
 | `deps <step>` | the steps it depends on, directly or not (upstream), and the steps that depend on it (downstream). An unknown step exits 1 |
@@ -115,7 +118,8 @@ should); 4 environment (Python below 3.11; a write that fails, such as a full di
 permission; git not on `PATH`, no repository where `[project] repo` points or around the plan folder, a git call that
 fails or runs longer than 30 s), and a defect of plan.py itself: an exception no command expects prints one line,
 `plan.py: internal error: <type>: <message> (plan.py line N, in <function>); please report it`, and never exits 1,
-which means findings. A plan file of the wrong shape (valid TOML, a value of another type) is `check`'s finding; the
+which means findings. `done` exits 3 when it refuses and 4 when it needs git (a commit sha) and git or the repository is
+missing; `verify` exits 1 on an error finding. A plan file of the wrong shape (valid TOML, a value of another type) is `check`'s finding; the
 other commands answer with what they can read and show such a value as it is.
 
 **Global options**, before the command or after it: `--json` (below) and `--quiet`, which leaves out the lines that
@@ -128,14 +132,16 @@ Results go to stdout, diagnostics to stderr: the configuration's warnings (excep
 its findings), a refused or failed command's messages. `brief`, `ready`, `run` and `who` keep the baseline's text
 layout and only add lines.
 
-**`--json`** on `check`, `ready`, `brief`, `run`, `who`, `deps`, `affects`, `graph` and `log` prints one JSON document
+**`--json`** on `check`, `ready`, `brief`, `run`, `who`, `deps`, `affects`, `graph`, `log` and `verify` prints one JSON
+document
 whenever the command exits 0 or 1:
 
     {"schema": "plan/1", "command": "ready", "ok": true, "errors": [], "warnings": [], "data": {...}}
 
 The keys come in this order; `ok` is true exactly when the exit code is 0; `errors` and `warnings` hold the command's
-findings as `{"code", "where", "step", "msg"}` (for every command but `check` that is the configuration's warnings,
-and the errors that made it exit 1, with `data` null then). On exit 2, 3 or 4 stdout stays empty and stderr says why;
+findings as `{"code", "where", "step", "msg"}` (for every command but `check` and `verify` that is the configuration's
+warnings, and the errors that made it exit 1, with `data` null then); a git check's `V-` code may stand in either
+list, since the command sets its severity. On exit 2, 3 or 4 stdout stays empty and stderr says why;
 `done` and `snapshot` have no JSON (exit 2). The text is UTF-8, whatever the locale says (text output too), indented by
 two spaces, with a list of plain values on one line. Values the plan holds as TOML dates become ISO text; `nan` and
 `inf` become text.
@@ -161,6 +167,7 @@ no value; a blocker, note or gate is `{"kind", "id", "reason"}`):
 | `affects` | `{"id", "type": "decision", "external", "section" or "step", "target": {...}, "steps": [step]}` |
 | `graph` | `{"nodes": [...], "edges": [{"from", "to", "type"}]}` |
 | `log` | `{"run", "range", "commits": [{"sha", "parents", "author_date", "commit_date", "subject", "steps": [{"id", "via": "trailer" or "recorded", "known"}]}]}`: `run` and `range` as given (else null), commits parents before children, dates in strict ISO 8601 with their offset, a commit's steps in its trailer's order (recorded ones in plan order), `known` false for an id the plan does not have |
+| `verify` | `{"step", "sha", "run", "range", "commits": [log's commit + "scope": "checked", "not recorded", "no step" or "merge"], "counts": {"commits", "scope_checked", "scope_not_recorded", "no_step"}}`: `step`, `run` and `range` as given, `sha` the full sha a step's check used (else null); a step's commit lists the step with `via` `"given"` when `--sha` named it and the commit does not carry its trailer |
 
 ## The graph
 
@@ -189,8 +196,9 @@ the steps they depend on (a class per status), an arrow from each dependency, an
   `os.replace`; the new file keeps the old one's permissions. A reader, or a crash, sees the old file or the new one,
   never a part (a crash may leave the hidden temporary file behind; nothing reads it). `convert/notes.py` writes the
   same way.
-- **Read commands write nothing:** `check`, `ready`, `brief`, `run`, `who`, `affects`, `deps`, `log` (and git
-  runs read only, without optional locks) and `graph`, which writes its two files only where `--out` says. There is no plan-wide lock: one writer at a time.
+- **Read commands write nothing:** `check`, `ready`, `brief`, `run`, `who`, `affects`, `deps`, `log`, `verify` (and
+  git runs read only, without optional locks; `verify --record` adds one line to `events.jsonl`) and `graph`, which
+  writes its two files only where `--out` says. There is no plan-wide lock: one writer at a time.
 - **Front-matter edits are verified.** A step file is text that people edit, and `tomllib` cannot write TOML, so an
   edit replaces only the values of the keys it sets, where they stand, and keeps every other byte: a value in any of
   TOML's four string forms (`"basic"`, `'literal'`, multi-line `"""..."""` and `'''...'''`), an array over
@@ -238,16 +246,47 @@ repository, from PT-13, gets commits). One layer (`Git` in plan.py) runs every g
   commit carries one per step it touches, and one trailer may list several ids separated by commas); a commit without
   such a trailer belongs to the steps that record it (a step file's `commit`, else its done-file entry's, 7 to 64 hex
   digits; an abbreviation names the one commit it starts); else to no step.
-- **The commits of a run** (`log --run N`, and `verify --run N` from PT-10): the run's step commits are the commits on
+- **The commits of a run** (`log --run N`, `verify --run N`): the run's step commits are the commits on
   the integration branch whose trailer names a step that the run's `[[run]]` table lists, or that such a step records.
   The run's commits are those step commits and every commit between them: every commit that one of them reaches
   (itself included) and the parents of the earliest of them (in the branch's topological order) do not. In a linear
   history that is `<first>^..<last>`, from the parent of the run's earliest step commit to its latest; commits in
   between that name no step belong to the run (a review sees them). A run whose steps name no commit on the branch has
   no commits. Plain `log` takes every step of the plan and ends at the branch's tip.
-- **The leftover check** (`Git.leftovers`, for `verify`'s `V-LEFTOVER` from PT-10): `git status --porcelain -z
-  --untracked-files=all` under `GIT_OPTIONAL_LOCKS=0`: the uncommitted changes and untracked files, while
-  `.git/index` stays byte for byte as it was, its time stamp too, even when its stat data is stale.
+- **The leftover check** (`Git.leftovers`, for `V-LEFTOVER`): `git status --porcelain -z --untracked-files=all` under
+  `GIT_OPTIONAL_LOCKS=0`: the uncommitted changes and untracked files, while `.git/index` stays byte for byte as it
+  was, its time stamp too, even when its stat data is stale.
+
+### The git checks
+
+`done`, `verify` and `check --git` check commits against the plan. Each finding has a `V-` code; the command sets its
+severity, and its text line names the code (`ERROR: commit 1a2b3c4: V-SCOPE Assets/x.cs: outside the may_change of
+T-3`; `where` is `commit <short sha>` for a finding about a commit, else the step's file).
+
+| Code | Checks | In `done` | In `verify` |
+| --- | --- | --- | --- |
+| `V-SHA` | the commit exists (resolved in one `cat-file --batch-check` with the other revisions) | refuses | error |
+| `V-ANCESTOR` | the integration branch reaches it | refuses | error |
+| `V-DEPS` | every dependency is done (a dropped one counts by its `replaced_by`) and its recorded commit is in the repository and an ancestor of this one; a dependency that waits, for a step whose kind is in `[steps] proceed_past_waits` | refuses; the waiting one is recorded | error; the waiting one a warning |
+| `V-TRAILER` | the commit carries `<[git] trailer>: <step>`; a step closed before this tool (one without a `done` event in `events.jsonl`) is linked by its recorded commit instead and needs none; an id the trailer names that the plan does not have | recorded | error |
+| `V-SCOPE` | every path the commit changes, both sides of a rename, is covered by the `may_change` of its steps (all of them, for a commit that names several) or goes with a covered path as a companion; a path under `[git] protected` is always reported. A commit whose steps record no `may_change` (a done-file entry) has its scope not recorded: counted, never flagged, its protected paths still reported | recorded | error |
+| `V-ORPHAN` | run and range: a commit that names no step (no trailer, recorded by no step; a merge is none); a step that is open, in progress or waits while commits of the run or range carry its trailer | — | error (`check --git`: on the whole branch, a warning) |
+| `V-LEFTOVER` | uncommitted changes and untracked files under the `may_change` of the steps checked (companions count) | on stderr only | warning (step and run, not range) |
+
+The ancestry questions are answered from one walk over the integration branch (`git log` of its tip, with each
+commit's parents and trailers), the changes come from one `diff-tree --stdin` for all commits, the trailers of a commit
+off the branch from one `git log --no-walk`. `done` with a sha makes five git calls (three of them at the same
+time); `verify` makes about as many, whatever the number of commits.
+
+### Events and the clock
+
+`events.jsonl` in the plan folder is the tool's own log, one JSON object per line with the keys `ts` (ISO 8601 with
+the offset, to the second), `event` (`start`, `done`, `wait`, `resume`, `force`, `verify`), `step`, `sha`, `by` and
+`note`, in that order. Only state changes and `verify --record` write it, and only at its end: the old bytes and the
+new lines go through the atomic write, so the file only grows and a crash leaves the old file or the new one. `done`
+writes a `done` event (after a `force` event when it was forced); `verify --record` a `verify` event. Its clock is
+the local time with its offset; the change-log line's date comes from the same clock. A file that is not JSON Lines
+stops the commands that read it (`verify`, `check --git`, `done` with a sha) with one line and exit 2.
 
 ## Readiness: blockers, notes and gates
 
@@ -310,7 +349,7 @@ cover a path.
 with `Assets/Lamp.cs`. `{dir}<text>` is the file that goes with a folder an entry covers as a whole, such as
 `Assets/Fog` for `Assets/Fog/**`: with `{dir}.meta`, `Assets/Fog.meta`. A folder that merely holds a listed file is
 not covered as a whole. Companions go one level deep (`Lamp.cs.meta.meta` is not covered), and a direct match comes
-first. `who` lists direct matches only; the scope check of `verify` (from PT-10) counts companions.
+first. `who` lists direct matches only; the scope check (`V-SCOPE`, `V-LEFTOVER`) counts companions.
 
 ## Decisions and their mentions
 
@@ -363,7 +402,8 @@ error and `W-<AREA>-<WHAT>` for a warning (the git checks use `V-<WHAT>`); `wher
 | texts | `E-MENTION-VALUE`, `E-MENTION-REPLACED`, `W-MENTION-PARSE`, `W-MENTION-IGNORE` (an ignore directive names an unknown id), `W-DECISION-UNNAMED`, `E-FORBID`, `E-SECTION-MENTION`, `W-STEP-MENTION`, `W-FILE-MISSING` |
 | queries (exit 1, on stderr or in the JSON) | `E-ID-UNKNOWN` (`affects` or `deps` of an id the plan does not have, or `affects` of a section number its file does not have) |
 | file scope (`may_change`) | `E-GLOB-SYNTAX`, `E-GLOB-SEGMENT`, `E-GLOB-BAREDIR` |
-| `done` refuses (exit 3, on stderr) | `E-DONE-CONFLICT` (done at another commit), `E-DONE-DROPPED` |
+| `done` refuses (exit 3, on stderr) | `E-DONE-CONFLICT` (done at another commit), `E-DONE-DROPPED`, `E-DONE-NONE` (`none` for a kind that must close with a commit); and the git checks `V-SHA`, `V-ANCESTOR`, `V-DEPS` |
+| the git checks (`done`, `verify`, `check --git`; the command sets the severity) | `V-SHA`, `V-ANCESTOR`, `V-TRAILER`, `V-DEPS`, `V-SCOPE`, `V-ORPHAN`, `V-LEFTOVER` |
 
 ## Converting an old single-file plan: convert/notes.py
 
@@ -390,7 +430,16 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   `run_many(calls)` runs several calls in one separate process (a string hash seed of its own), `plan_args(...)`
   gives the Namespace plan.py's parser makes of a command line (to call a `cmd_*` function directly),
   `assertGolden(rel, text)` compares with `tests/golden/<rel>`; also readers for check, ready and who output and
-  scratch git repositories.
+  scratch git repositories. For the tests that close steps (`done` verifies the commit first): `scratch_history(root)`
+  replays a three-commit history (`HISTORY_LOG`: c1 carries the trailer of the fixtures' step T-1, c2 and c3 that of
+  T-2, every path under `src/`) into `root/repo`, its work tree checked out; `link_plan(plan, repo, {old: new})`
+  points a plan copy at it (`[project] repo`, an absolute path) and swaps recorded commits in its done file;
+  `HistoryCase` builds one such history per class (`cls.history`, and `cls.a`, `cls.b`, the short shas of c2 and
+  c3), and `self.linked(fixture, history)` gives a linked copy whose T-1 records c1.
+- **The fixed-time hook** (for tests only): when the environment variable `PLAN_TEST_NOW` holds an ISO 8601 time
+  with an offset (`2026-02-03T04:05:06+01:00`), it is the tool's clock: the events' `ts` and the change-log line's
+  date. Anything else in it is a usage error (exit 2). Tests pass it per call (`self.plan(plan, ..., env={...})`;
+  plantest's clean environment drops every `PLAN_*` variable of the test run itself); normal use never sets it.
 - `tests/replay.py`: replays a commit log in the `@@commit` format of `tests/local/real-commits.txt` (the header of
   that file and the module's docstring describe it) into a scratch repository with one `git fast-import`: the same
   parents, paths and change kinds (A, M, D, R; invented contents that let `git diff-tree -M` find each rename), the
@@ -400,7 +449,12 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 - `test_git.py` (the git layer, the repository and its exit codes, git missing, a git call that hangs, variables that
   redirect git, the commits of a run, `log` in text and JSON with goldens, the leftover check that leaves
   `.git/index` untouched, the replay helper), on one replayed invented history per class (a rename, a deletion, a
-  merge, commits with and without trailers, two trailers in one fix commit).
+  merge, commits with and without trailers, two trailers in one fix commit), and `test_verify.py` (the git checks:
+  defect 4, `done` refusing on `V-SHA`, `V-ANCESTOR` and `V-DEPS` and recording `V-SCOPE`, protected paths,
+  `V-TRAILER` and a waiting dependency in the change-log line and the event, `none` by kind or forced, git missing,
+  the events file and the fixed-time hook; `verify` per step, run and range in text and JSON with goldens, a rename
+  into scope, companions, a step without `may_change`, leftovers, `--record`, three concurrent calls that leave the
+  plan as it was; `check --git`), on one replayed invented history per class.
 - `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_mentions.py` (the decision
   register, the mention grammar, ignore directives, text fields), `test_blockers.py` (readiness, externals, gates,
   notes, the schedule checks, cycles, and `ready` against a brute-force definition on 200 seeded random plans),
@@ -434,7 +488,7 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `d1` | an open decision, an open external need, a free-text need | the blocked steps are listed as READY (v1: blocked, with typed reasons) |
 | `d2` | wrong values after `=`, `:`, `( )`, `„ “`, `→`; "D8 a short clip"; "LC2 Q1 b" against "Q1 a, Q2 a" | only the plain form is checked |
 | `d3` | an alias equal to another decision's id; an alias used twice | no error; brief prints another decision's value |
-| `d4` | done with a sha that does not exist | accepted |
+| `d4` | done with a sha that does not exist | accepted (v1: refused, `V-SHA`, exit 3) |
 | `d5` | a dependency on a dropped step (and one on a dropped step that names its replacement) | no error (v1: `E-DEP-DROPPED`; the other waits for the replacement) |
 | `d6` | dependencies in a later run and later in the same run; a done step | no error (v1: `E-DEP-ORDER` twice; the done step is exempt) |
 | `d7` | `Assets/**/Foo.cs` and `**/Bar.cs` | they match `Assets/BarFoo.cs` and `Lib/FooBar.cs` (v1: no, as in git) |
@@ -448,6 +502,7 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `globs` | `may_change` entries in every form check reports, six it accepts, and `[git] companions` | (v1) 12 errors: `E-GLOB-SEGMENT` 4, `E-GLOB-BAREDIR` 1, `E-GLOB-SYNTAX` 7 |
 | `rich-sample` | five steps, eight decisions, one stage, project fields, a numbered-sections file, scanned files, a brief preamble; invented content | a valid plan (0 errors, 0 warnings) for goldens |
 | `git-link` | two runs of five steps and a done entry, commits recorded as invented shas, `repo = "../repo"`; the tests replay an invented log next to it | (v1) `log`: trailers, recorded commits, a merge, a fix commit for two steps, the commits of each run |
+| `verify` | two runs: a done entry without `may_change`, a step whose commit adds a file and a folder with their sidecars, one whose commit renames a file into its scope, one whose commit has no trailer, touches a protected path and adds a file outside its scope, an open step behind it, a waiting step, a review that proceeds past it, a docs step that may close without a commit; `[git] companions` and `protected`; the tests replay an invented log (with a commit that names no step and a side line the branch does not reach) | (v1) the git checks of `done`, `verify` and `check --git` |
 
 ## Local data: tests/local/
 

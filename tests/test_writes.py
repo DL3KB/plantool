@@ -15,8 +15,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from plantest import (CONVERT_NOTES, PLAN_PY, PlanTestCase, call_plan, clean_env, counts, load_module, make_repo,
-                      read_front_matter, requires_git, run_plan, tree_bytes)
+from plantest import (CONVERT_NOTES, PLAN_PY, HistoryCase, PlanTestCase, call_plan, clean_env, counts, link_plan,
+                      load_module, make_repo, read_front_matter, requires_git, run_plan, scratch_history, tree_bytes)
 
 PLAN = load_module(PLAN_PY)
 SEED = 20261219
@@ -117,7 +117,8 @@ class Snapshots(PlanTestCase):
         self.assertEqual(len(os.listdir(plan / '.history')), 2)
 
 
-class SingleQuotedFrontMatter(PlanTestCase):
+@requires_git
+class SingleQuotedFrontMatter(HistoryCase):
     """d10: T-1's front matter writes its strings in single quotes (status = 'open', commit = '')."""
 
     @requires_git
@@ -137,24 +138,28 @@ class SingleQuotedFrontMatter(PlanTestCase):
         self.assertEqual((fm['status'], fm['commit']), ('done', sha))
 
     def test_done_changes_the_two_values_where_they_stand_and_adds_the_change_log(self):
-        """Every other byte stays, the single quotes too."""
-        plan = self.fixture('d10')
+        """Every other byte stays, the single quotes too. (PT-10: done verifies the commit first, so the plan points
+        at a scratch history whose c1 carries T-1's trailer; its short sha replaces the invented abc1234.)"""
+        plan, one = self.linked('d10', self.history), self.history.one[:7]
         path = plan / 'steps' / 'T-1.md'
         before = path.read_text(encoding='utf-8')
-        res = self.plan(plan, 'done', 'T-1', 'abc1234', '--note', 'first pass')
-        self.assertEqual((res.code, res.out), (0, 'T-1: done at abc1234\n'), res.text)
-        head = before.replace("status = 'open'", "status = 'done'").replace("commit = ''", "commit = 'abc1234'")
+        res = self.plan(plan, 'done', 'T-1', one, '--note', 'first pass')
+        self.assertEqual((res.code, res.out), (0, f'T-1: done at {one}\n'), res.text)
+        head = before.replace("status = 'open'", "status = 'done'").replace("commit = ''", f"commit = '{one}'")
         self.assertIn(path.read_text(encoding='utf-8'),
-                      {head.rstrip('\n') + f'\n\n## Change log\n- {day}: done at abc1234 (first pass)\n'
+                      {head.rstrip('\n') + f'\n\n## Change log\n- {day}: done at {one} (first pass)\n'
                        for day in today_set()})
 
 
-class Done(PlanTestCase):
+@requires_git
+class Done(HistoryCase):
     """done on two-step's T-2 (open): the same commit again changes nothing; another commit, or a dropped step, is
-    refused (exit 3, nothing written) unless --force REASON; usage errors exit 2."""
+    refused (exit 3, nothing written) unless --force REASON; usage errors exit 2. PT-10: done verifies the commit
+    first, so the plan points at the class's scratch history (T-1 records its c1); self.a and self.b, the short shas
+    of T-2's commits c2 and c3, stand where the invented abc1234 and def5678 stood."""
 
     def setUp(self):
-        self.plan_dir = self.fixture('two-step')
+        self.plan_dir = self.linked('two-step', self.history)
         self.step = self.plan_dir / 'steps' / 'T-2.md'
 
     def done(self, *args):
@@ -164,52 +169,52 @@ class Done(PlanTestCase):
         return self.step.read_text(encoding='utf-8').splitlines()[-1]
 
     def test_the_same_commit_again_changes_nothing(self):
-        res = self.done('abc1234')
-        self.assertEqual((res.code, res.out), (0, 'T-2: done at abc1234\n'), res.text)
+        res = self.done(self.a)
+        self.assertEqual((res.code, res.out), (0, f'T-2: done at {self.a}\n'), res.text)
         after = tree_bytes(self.plan_dir)
-        for sha in ('abc1234', 'abc1234' + '0' * 33):          # the same, and a full sha it abbreviates
+        for sha in (self.a, self.history.two):          # the same, and the full sha it abbreviates
             res = self.done(sha, '--note', 'again')
-            self.assertEqual((res.code, res.out, res.err), (0, 'T-2: done at abc1234 already; nothing changed\n', ''))
+            self.assertEqual((res.code, res.out, res.err), (0, f'T-2: done at {self.a} already; nothing changed\n', ''))
             self.assertEqual(tree_bytes(self.plan_dir), after)
 
     def test_another_commit_is_refused_unless_forced(self):
-        self.assertEqual(self.done('abc1234').code, 0)
+        self.assertEqual(self.done(self.a).code, 0)
         after = tree_bytes(self.plan_dir)
-        res = self.done('def5678')
+        res = self.done(self.b)
         self.assertEqual((res.code, res.out), (3, ''), res.text)
-        self.assertEqual(res.err, 'ERROR: steps/T-2.md: T-2 is done at abc1234 already; def5678 is another commit\n'
+        self.assertEqual(res.err, f'ERROR: steps/T-2.md: T-2 is done at {self.a} already; {self.b} is another commit\n'
                                   'plan.py: done T-2: refused, nothing was written (--force REASON records it '
                                   'anyway)\n')
         self.assertEqual(tree_bytes(self.plan_dir), after)
-        res = self.done('def5678', '--force', 'the first sha was a typo')
-        self.assertEqual((res.code, res.out), (0, 'T-2: done at def5678\n'), res.text)
+        res = self.done(self.b, '--force', 'the first sha was a typo')
+        self.assertEqual((res.code, res.out), (0, f'T-2: done at {self.b}\n'), res.text)
         fm = read_front_matter(self.step)
-        self.assertEqual((fm['status'], fm['commit']), ('done', 'def5678'))
-        self.assertRegex(self.last_line(), r'^- \d{4}-\d\d-\d\d: done at def5678 \[forced: the first sha was a typo; '
-                                           r'E-DONE-CONFLICT T-2 is done at abc1234 already; def5678 is another '
-                                           r'commit\]$')
+        self.assertEqual((fm['status'], fm['commit']), ('done', self.b))
+        self.assertRegex(self.last_line(), rf'^- \d{{4}}-\d\d-\d\d: done at {self.b} \[forced: the first sha was a '
+                                           rf'typo; E-DONE-CONFLICT T-2 is done at {self.a} already; {self.b} is '
+                                           r'another commit\]$')
         self.assertEqual(self.done('none').code, 3)            # none is another commit too
 
     def test_a_dropped_step_is_refused_unless_forced(self):
         text = self.step.read_text(encoding='utf-8')
         self.step.write_text(text.replace('status = "open"', 'status = "dropped"'), encoding='utf-8')
         before = tree_bytes(self.plan_dir)
-        res = self.done('abc1234')
+        res = self.done(self.a)
         self.assertEqual(res.code, 3, res.text)
         self.assertIn('ERROR: steps/T-2.md: T-2 is dropped\n', res.err)
         self.assertEqual(tree_bytes(self.plan_dir), before)
-        res = self.done('abc1234', '--force', 'built after all')
+        res = self.done(self.a, '--force', 'built after all')
         self.assertEqual(res.code, 0, res.text)
         self.assertEqual(read_front_matter(self.step)['status'], 'done')
         self.assertIn('[forced: built after all; E-DONE-DROPPED T-2 is dropped]', self.last_line())
 
     def test_usage_errors_exit_2_and_write_nothing(self):
         before = tree_bytes(self.plan_dir)
-        for args, msg in ((('T-9', 'abc1234'), 'no step file for T-9'),
-                          (('T-1', 'abc1234'), 'no step file for T-1'),        # T-1 is a done-file entry
+        for args, msg in ((('T-9', self.a), 'no step file for T-9'),
+                          (('T-1', self.a), 'no step file for T-1'),        # T-1 is a done-file entry
                           (('T-2', 'abc12'), 'is neither a commit sha'),
                           (('T-2', 'ABC1234'), 'is neither a commit sha'),
-                          (('T-2', 'abc1234', '--force', ' \n '), '--force needs a reason')):
+                          (('T-2', self.a, '--force', ' \n '), '--force needs a reason')):
             with self.subTest(args=args):
                 res = self.plan(self.plan_dir, 'done', *args)
                 self.assertEqual((res.code, res.out), (2, ''), res.text)
@@ -220,21 +225,25 @@ class Done(PlanTestCase):
     def test_a_note_with_quotes_and_del_round_trips(self):
         """A note goes into the change-log line as it is, on one line (line breaks become spaces)."""
         note = 'He said "go", \'left\' \\ at once\x7f\nand ran'
-        res = self.done('abc1234', '--note', note)
+        res = self.done(self.a, '--note', note)
         self.assertEqual(res.code, 0, res.text)
-        self.assertIn(self.last_line(), {f'- {day}: done at abc1234 (He said "go", \'left\' \\ at once\x7f and ran)'
+        self.assertIn(self.last_line(), {f'- {day}: done at {self.a} (He said "go", \'left\' \\ at once\x7f and ran)'
                                          for day in today_set()})
         self.assertEqual(read_front_matter(self.step)['status'], 'done')
         self.assertEqual(self.plan(self.plan_dir, 'check').code, 0)
 
 
-class LineEnds(PlanTestCase):
+@requires_git
+class LineEnds(HistoryCase):
     """A plan whose files end their lines with '\\r\\n' (a Windows checkout, git's core.autocrlf) is the same plan
     (the run 1 review's BEH-1: v1 read no step of such a plan, where v0 read them all), and done keeps a file's line
     ends; a byte order mark at the start of a file (U+FEFF) is fine too."""
 
-    def crlf_copy(self, name):
+    def crlf_copy(self, name, history=None):
+        """A copy whose files end their lines with '\\r\\n'; with history, pointed at it first (link_plan)."""
         plan = self.fixture(name, parent=self.tempdir())
+        if history is not None:
+            link_plan(plan, history.repo, {'a1b2c3d': history.one})
         for p in plan.rglob('*'):
             if p.is_file():
                 p.write_bytes(p.read_bytes().replace(b'\n', b'\r\n'))
@@ -255,17 +264,20 @@ class LineEnds(PlanTestCase):
                 self.assertEqual(self.plan(crlf, *args), want)
 
     def test_done_keeps_the_line_ends(self):
-        plan = self.crlf_copy('two-step')
+        """(PT-10: done verifies the commit, so the plan points at the class's scratch history; self.a, a commit of
+        T-2, stands where the invented abc1234 stood.)"""
+        plan, a = self.crlf_copy('two-step', self.history), self.a
         step = plan / 'steps' / 'T-2.md'
         before = step.read_bytes()
-        res = self.plan(plan, 'done', 'T-2', 'abc1234', '--note', 'on a Windows checkout')
-        self.assertEqual((res.code, res.out), (0, 'T-2: done at abc1234\n'), res.text)
-        head = before.replace(b'status = "open"', b'status = "done"').replace(b'commit = ""', b'commit = "abc1234"')
-        self.assertIn(step.read_bytes(), {head.rstrip(b'\r\n') + f'\r\n\r\n## Change log\r\n- {day}: done at abc1234 '
+        res = self.plan(plan, 'done', 'T-2', a, '--note', 'on a Windows checkout')
+        self.assertEqual((res.code, res.out), (0, f'T-2: done at {a}\n'), res.text)
+        head = before.replace(b'status = "open"', b'status = "done"').replace(b'commit = ""',
+                                                                             f'commit = "{a}"'.encode())
+        self.assertIn(step.read_bytes(), {head.rstrip(b'\r\n') + f'\r\n\r\n## Change log\r\n- {day}: done at {a} '
                                           f'(on a Windows checkout)\r\n'.encode() for day in today_set()})
         self.assertEqual(self.plan(plan, 'check').code, 0)
-        res = self.plan(plan, 'done', 'T-2', 'abc1234')
-        self.assertEqual((res.code, res.out), (0, 'T-2: done at abc1234 already; nothing changed\n'), res.text)
+        res = self.plan(plan, 'done', 'T-2', a)
+        self.assertEqual((res.code, res.out), (0, f'T-2: done at {a} already; nothing changed\n'), res.text)
 
     def test_an_added_key_ends_its_line_as_the_file_does(self):
         text = '+++\r\nid = "T-1"\r\nstatus = "open"\r\n+++\r\nBody.\r\n'
@@ -273,19 +285,20 @@ class LineEnds(PlanTestCase):
                          '+++\r\nid = "T-1"\r\nstatus = "done"\r\ncommit = "abc1234"\r\n+++\r\nBody.\r\n')
 
     def test_a_byte_order_mark_is_read_and_kept(self):
-        plan = self.fixture('two-step')
+        plan = self.linked('two-step', self.history)
         step = plan / 'steps' / 'T-2.md'
         for p in (step, plan / 'plan.toml', plan / 'decisions.toml'):
             p.write_bytes(b'\xef\xbb\xbf' + p.read_bytes())
         res = self.plan(plan, 'check')
         self.assertEqual((res.code, counts(res.out)), (0, (0, 0)), res.text)
         self.assertEqual(self.plan(plan, 'brief', 'T-2').code, 0)
-        self.assertEqual(self.plan(plan, 'done', 'T-2', 'abc1234').code, 0)
+        self.assertEqual(self.plan(plan, 'done', 'T-2', self.a).code, 0)
         self.assertTrue(step.read_bytes().startswith(b'\xef\xbb\xbf+++\nid = "T-2"\n'))
         self.assertEqual(self.plan(plan, 'check').code, 0)
 
 
-class ChangeLog(PlanTestCase):
+@requires_git
+class ChangeLog(HistoryCase):
     """done's line goes to the end of the '## Change log' section, before the next heading of level 1 or 2 (the run 1
     review's BEH-9: it went to the end of the file, under whatever section came last)."""
 
@@ -307,14 +320,14 @@ class ChangeLog(PlanTestCase):
                                  fm_file('id = "T-1"\n## Change log: a TOML comment in the front matter', want))
 
     def test_done_on_a_step_whose_change_log_is_not_last(self):
-        plan = self.fixture('two-step')
+        plan = self.linked('two-step', self.history)
         step = plan / 'steps' / 'T-2.md'
         step.write_text(step.read_text(encoding='utf-8') + '\n## Change log\n- 2026-01-01: started\n\n## Notes\nlast\n',
                         encoding='utf-8')
-        self.assertEqual(self.plan(plan, 'done', 'T-2', 'abc1234').code, 0)
+        self.assertEqual(self.plan(plan, 'done', 'T-2', self.a).code, 0)
         lines = step.read_text(encoding='utf-8').splitlines()
         i = lines.index('## Change log')
-        self.assertIn(lines[i + 1:], [['- 2026-01-01: started', f'- {day}: done at abc1234', '', '## Notes', 'last']
+        self.assertIn(lines[i + 1:], [['- 2026-01-01: started', f'- {day}: done at {self.a}', '', '## Notes', 'last']
                                       for day in today_set()])
 
 
@@ -452,14 +465,17 @@ class AtomicWrites(PlanTestCase):
             PLAN.write_text_atomic(str(p), 'bytes \udcff')
         self.assertEqual((p.read_text(encoding='utf-8'), os.listdir(d)), ('old\n', ['T-1.md']))
 
+    @requires_git
     def test_a_crash_between_write_and_replace_leaves_the_old_file(self):
         """The process dies right before os.replace (no clean-up runs): the step file is as it was; the hidden
         temporary file holds the whole new text, and nothing reads it: check gives what it gave before, and the next
-        done works."""
-        plan = self.fixture('two-step')
+        done works. (PT-10: done verifies the commit, so the plan points at a scratch history; its c2, a commit of
+        T-2, stands where the invented abc1234 stood.)"""
+        history = scratch_history(self.tempdir())
+        plan, a = link_plan(self.fixture('two-step'), history.repo, {'a1b2c3d': history.one}), history.two[:7]
         step = plan / 'steps' / 'T-2.md'
         before, checked = step.read_bytes(), self.plan(plan, 'check')
-        res = crash_run('replace', plan, 'done', 'T-2', 'abc1234')
+        res = crash_run('replace', plan, 'done', 'T-2', a)
         self.assertEqual(res.returncode, 70, res.stdout + res.stderr)
         self.assertEqual(step.read_bytes(), before)
         left = sorted(set(os.listdir(plan / 'steps')) - {'T-2.md'})
@@ -467,9 +483,9 @@ class AtomicWrites(PlanTestCase):
         self.assertRegex(left[0], r'^\.T-2\.md\.[0-9a-f]{12}\.tmp$')
         self.assertEqual(read_front_matter(plan / 'steps' / left[0])['status'], 'done')
         self.assertEqual(self.plan(plan, 'check'), checked)
-        res = self.plan(plan, 'done', 'T-2', 'abc1234')
+        res = self.plan(plan, 'done', 'T-2', a)
         self.assertEqual(res.code, 0, res.text)
-        self.assertEqual(read_front_matter(step)['commit'], 'abc1234')
+        self.assertEqual(read_front_matter(step)['commit'], a)
 
 
 class ReadCommandsNeverWrite(PlanTestCase):
@@ -704,7 +720,7 @@ def expected_edit(chunks, tables, changes):
     return text + ('\n' if added and text and not text.endswith('\n') else '') + '\n'.join(added)
 
 
-class EveryWriteLeavesThePlanParseable(PlanTestCase):
+class EveryWriteLeavesThePlanParseable(HistoryCase):
     """Property tests (seeded): the front-matter edit on random files gives exactly the expected bytes, and random
     sequences of done and snapshot on random plans keep every file parseable and follow done's rules."""
 
@@ -721,27 +737,33 @@ class EveryWriteLeavesThePlanParseable(PlanTestCase):
                 self.assertEqual(new, fm_file(expected_edit(chunks, tables, changes), body))
                 self.assertEqual(tomllib.loads(new[4:new.index('\n+++\n', 3)]), dict(old, **changes))
 
+    @requires_git
     def test_random_done_and_snapshot_sequences(self):
         """In this process (call_plan: main() with a fresh load per call), for speed. After every call each step
         file parses and check does not stop (exit 0 or 1); a refused done (exit 3) changes nothing; done follows the
-        model: the same commit is a no-op, another commit or a dropped step is refused unless --force."""
+        model: the same commit is a no-op, another commit or a dropped step is refused unless --force. PT-10: done
+        verifies the commit first, so the plans point at the class's scratch history, whose commits stand where the
+        invented ones stood (c2 short and in full, c3); and done also refuses, unless --force, none for a kind that
+        may not close without a commit (here: every kind) and a step whose dependencies are not done (the random
+        depends_on names T-0 and T-x, which the plan does not have)."""
         rng = random.Random(SEED + 1)
-        shas = ['abc1234', 'abc1234' + 'f' * 33, 'def5678', 'none']
+        shas = [self.a, self.history.two, self.b, 'none']
         notes = ['', 'He said "go"\x7f', "it's \\ done\nreally", '„ok“ # = [x]']
         for n in range(12):
-            plan = self.fixture('two-step')
+            plan = self.linked('two-step', self.history)
             (plan / 'steps' / 'T-2.md').unlink()
             ids = [f'T-{k}' for k in range(2, 2 + rng.randint(1, 4))]
             (plan / 'stages' / 'S1.toml').write_text(
                 '[[stage]]\nid = "S1"\ntitle = "One"\n\n[[run]]\nid = 1\nstage = "S1"\ntitle = "All"\nsteps = '
                 + json.dumps(['T-1'] + ids) + '\n', encoding='utf-8')
-            model = {}
+            model, deps = {}, {}
             for sid in ids:
                 chunks, tables = random_front_matter(rng, sid)
                 (plan / 'steps' / f'{sid}.md').write_text(fm_file(join(chunks, tables), f'Text of {sid}.\n'),
                                                           encoding='utf-8')
                 fm = read_front_matter(plan / 'steps' / f'{sid}.md')
                 model[sid] = (fm.get('status'), fm.get('commit'))
+                deps[sid] = bool(fm.get('depends_on'))
             for k in range(6):
                 sid = rng.choice(ids)
                 if rng.random() < 0.15:
@@ -758,7 +780,8 @@ class EveryWriteLeavesThePlanParseable(PlanTestCase):
                         same = status == 'done' and isinstance(commit, str) and commit and \
                             PLAN.same_commit(commit, args[2])
                         refused = not same and (status == 'dropped' or (status == 'done' and isinstance(commit, str)
-                                                                        and commit != ''))
+                                                                        and commit != '')
+                                                or args[2] == 'none' or deps[sid])
                         if same or (refused and '--force' not in args):
                             self.assertEqual(res.code, 0 if same else 3, res.text)
                             self.assertEqual(tree_bytes(plan), before)

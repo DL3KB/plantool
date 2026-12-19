@@ -1,0 +1,18 @@
+# plantool configuration of this fixture: the git checks (verify, done, check --git). The tests put this plan at
+# <temporary folder>/plan, replay the invented log of tests/test_verify.py into a scratch repository (tests/replay.py),
+# point repo at it and turn the invented shas the plan records into the replayed ones.
+[ids]
+step = ['T-\d+', 'REV-\d+']
+
+[steps]
+kinds = ["build", "review", "docs"]
+proceed_past_waits = ["review"]
+close_without_commit = ["docs"]
+
+[project]
+repo = "../repo"
+branch = "main"
+
+[git]
+companions = ["{path}.meta", "{dir}.meta"]
+protected = ["Settings/**"]

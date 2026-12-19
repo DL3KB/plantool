@@ -6,10 +6,13 @@ stages/*.toml, steps/<id>.md and the files its plan.toml names. README.md descri
 the commands and the exit codes.
 
 Commands (python3 -I plan.py <command> -h for details):
-  check [--stage S] [--scan FILE ...] [--strict]   validate everything; exit 1 on errors (--strict: on any finding)
+  check [--stage S] [--scan FILE ...] [--strict] [--git]   validate everything (--git: statuses against git); exit 1
+                                        on errors (--strict: on any finding)
   ready [--all] [--run N]               open steps without a blocker, in run order; --all adds the blocked ones
   brief <step>                          what a build agent reads: the step, its decisions' binding values, its sections
-  done <step> <sha> [--force REASON]    mark a step done (front matter + change log); the same sha again: no-op
+  done <step> <sha|none> [--force REASON]   verify the commit, then mark the step done (front matter, change log,
+                                        events.jsonl); refused on V-SHA, V-ANCESTOR, V-DEPS; the same sha again: no-op
+  verify <step> [--sha S] | --run N | --range A..B [--record]   the git checks; read only unless --record
   who <path>                            steps whose may_change matches a repository path (git's glob rules)
   affects <id>                          steps that use a decision, an external or a numbered section, or depend on
                                         a step
@@ -54,6 +57,7 @@ import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import tomllib  # noqa: E402
 import traceback  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 from typing import NamedTuple  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -80,8 +84,11 @@ class Finding(NamedTuple):
         return f'{self.where}: {self.msg}' if self.where else self.msg
 
     def line(self):
-        """The text-output line: 'ERROR: <where>: <msg>' or 'warning: <where>: <msg>'."""
-        return ('ERROR: ' if self.severity == 'error' else 'warning: ') + self.text()
+        """The text-output line: 'ERROR: <where>: <msg>' or 'warning: <where>: <msg>'; a git check names its code
+        before the message, since the command sets its severity ('ERROR: commit abc1234: V-SCOPE <msg>')."""
+        text = self.text() if not self.code.startswith('V-') else \
+            (f'{self.where}: ' if self.where else '') + f'{self.code} {self.msg}'
+        return ('ERROR: ' if self.severity == 'error' else 'warning: ') + text
 
     def as_dict(self):
         """The JSON form (section 5.4 of the build plan): the severity is the list the finding is in."""
@@ -1110,6 +1117,7 @@ class Plan:
         self._values, self._names_rx = {}, None
         self._ids, self._readiness, self._order, self._ranks = None, {}, None, None
         self._git = None               # the project repository (Plan.repo), opened on first use
+        self._events = None            # events.jsonl (Plan.events), read on first use
         self._malformed = []           # the Malformed lines of the files that do not parse
         self._load()
         if self._malformed:
@@ -1313,6 +1321,16 @@ class Plan:
         if self._git is None:
             self._git = open_repo(self)
         return self._git
+
+    def events(self):
+        """The entries of events.jsonl (dicts; none when the file is missing), read once. A line that is not JSON
+        stops the command (Malformed, exit 2)."""
+        if self._events is None:
+            text = self._text(EVENTS_FILE)
+            if self._malformed:
+                raise Fatal(EXIT_USAGE, '\n'.join(self._malformed), plain=True)
+            self._events = [x for x in parse_json(text or '', EVENTS_FILE, lines=True) if isinstance(x, dict)]
+        return self._events
 
     def all_ids(self):
         """Every step id: the step files and the done file's entries (the plan does not change once loaded)."""
@@ -2001,6 +2019,8 @@ def cmd_check(plan, args):
             reported.add(sec['file'])
     for f in args.scan or []:
         scan_text(plan, f, read_text(f))
+    if args.git:
+        check_git(plan, only)
     findings = cfg.findings + plan.findings
     code = exit_code(findings, args.strict)
     if args.json:
@@ -2108,12 +2128,15 @@ class Git:
                     out[r] = parts[0]
         return out
 
-    def tip(self, branch):
+    def tip(self, branch, also=None):
         """The full sha of the integration branch's tip: [project] branch (a branch name, refs/heads/<branch> first,
         or any revision), or HEAD when it is empty. Fatal: exit 2 for a branch the repository does not have, exit 4
-        when HEAD has no commit."""
+        when HEAD has no commit. also: a dict whose keys, more revisions, get their shas (or None) from the same
+        call."""
         revs = ([branch] if branch.startswith('refs/') else [f'refs/heads/{branch}', branch]) if branch else ['HEAD']
-        got = self.resolve(revs)
+        got = self.resolve(revs + [r for r in (also or {}) if r not in revs])
+        if also is not None:
+            also.update((r, got.get(r)) for r in also)
         sha = next((got[r] for r in revs if got[r]), None)
         if sha:
             return sha
@@ -2121,17 +2144,20 @@ class Git:
             raise Fatal(EXIT_USAGE, f'[project] branch = {branch!r}: no such branch or commit in {self.top}')
         raise Fatal(EXIT_ENV, f'HEAD has no commit in {self.top}')
 
-    def log(self, include, exclude=()):
+    def log(self, include, exclude=(), walk=True):
         """The commits that the include shas reach (themselves included) and the exclude shas do not (git log's
-        range), parents before children (--topo-order --reverse), as Commit records, in one `git log`. Shas only:
-        what a command line names goes through resolve first."""
+        range), parents before children (--topo-order --reverse), as Commit records, in one `git log`; with walk
+        False only the include commits themselves, in their order. Shas only: what a command line names goes through
+        resolve first."""
         if not all(SHA_ARG.fullmatch(x) for x in (*include, *exclude)):
             raise ValueError(f'Git.log takes shas: {include!r}, {exclude!r}')
+        if not include:
+            return []
         fmt = f'%H%x00%P%x00%aI%x00%cI%x00%s%x00%(trailers:key={self.trailer},valueonly,separator=%x2C,unfold)'
+        order = ['--topo-order', '--reverse'] if walk else ['--no-walk=unsorted']
         return [Commit(f[0], tuple(f[1].split()), f[2], f[3], f[4], trailer_values(f[5]))
-                for f in self._records(['log', '-z', '--topo-order', '--reverse', '--no-show-signature',
-                                        '--encoding=UTF-8', f'--format={fmt}', *include, *(f'^{x}' for x in exclude),
-                                        '--'], 6)]
+                for f in self._records(['log', '-z', *order, '--no-show-signature', '--encoding=UTF-8',
+                                        f'--format={fmt}', *include, *(f'^{x}' for x in exclude), '--'], 6)]
 
     def scan(self, tip):
         """(sha, parents, step ids of its trailers) of every commit the tip reaches, parents before children: the
@@ -2264,15 +2290,17 @@ def commit_steps(plan, commits):
             for c in commits]
 
 
-def step_commit_range(plan, git, ids=None, to_tip=False):
+def step_commit_range(plan, git, ids=None, to_tip=False, walk=None):
     """The commits of the steps ids (None: every step of the plan) on the integration branch, and every commit between
     them: (commits, found) with commits as git.log gives them, parents before children, and found the step commits
     (full shas, by trailer and by recorded commit, in the branch's topological order). The range is every commit
     that one of the step commits (with to_tip: or the branch's tip) reaches, itself included, and the parents of the
     earliest step commit do not: in a linear history <first>^..<last> (<first>^..<tip>). No step commit on the
-    branch: ([], [])."""
-    tip = git.tip(plan.cfg.project['branch'])
-    scan = git.scan(tip)
+    branch: ([], []). walk: (tip, scan) when the caller has walked the branch already."""
+    tip, scan = walk or (None, None)
+    if walk is None:
+        tip = git.tip(plan.cfg.project['branch'])
+        scan = git.scan(tip)
     known = plan.all_ids() if ids is None else set(ids)
     rank = {sha: i for i, (sha, _, _) in enumerate(scan)}
     found = {sha for sha, _, trailers in scan if known.intersection(trailers)}
@@ -2283,10 +2311,311 @@ def step_commit_range(plan, git, ids=None, to_tip=False):
     return git.log(found + [tip] if to_tip else found, scan[rank[found[0]]][1]), found
 
 
-def run_commits(plan, git, n):
+def run_commits(plan, git, n, walk=None):
     """The commits of run n: step_commit_range of the steps its [[run]] table lists (README: the commits of a run).
     Fatal (exit 2) for a run the plan does not have."""
-    return step_commit_range(plan, git, run_or_fail(plan, n, f'run {n}').get('steps', []))
+    return step_commit_range(plan, git, run_or_fail(plan, n, f'run {n}').get('steps', []), walk=walk)
+
+
+# ---------------------------------------------------------------- verify: the git checks, events and the clock
+#
+# The checks of a commit against the plan (README: verify), each a Finding with a V- code whose severity the command
+# sets: V-SHA (the commit exists), V-ANCESTOR (the integration branch reaches it), V-TRAILER (it names its step in a
+# [git] trailer; a step closed before this tool, that is without a done event in events.jsonl, is linked by its
+# recorded commit instead), V-DEPS (every dependency is done and its commit is an ancestor of this one; a waiting
+# dependency of a step whose kind is in [steps] proceed_past_waits is a warning), V-SCOPE (every path the commit
+# changes, both sides of a rename, is covered by the may_change of its steps or goes with a covered path as a
+# companion; a path under [git] protected is always reported; a step without may_change has its scope not recorded:
+# counted, never a flag), V-ORPHAN (run and range: a commit that names no step; a step that is not done while commits
+# carry its trailer) and V-LEFTOVER (uncommitted changes under the may_change of the steps checked: a warning
+# everywhere). done refuses only on V-SHA, V-ANCESTOR and V-DEPS and records the others; verify reports them as errors.
+# One walk over the integration branch (Git.scan) answers "on the branch" and the ancestry questions; the other calls
+# are batched (cat-file, diff-tree, log).
+#
+# events.jsonl is the tool's own log in the plan folder, one JSON object per line with the keys of EVENT_KEYS. It is
+# append-only in content: a new line is added by writing the old bytes and the new line through write_text_atomic.
+# The clock (now) is the local time with its offset, to the second; for tests only, PLAN_TEST_NOW (an ISO 8601 time
+# with an offset) replaces it.
+
+EVENTS_FILE = 'events.jsonl'
+EVENT_KEYS = ('ts', 'event', 'step', 'sha', 'by', 'note')
+EVENT_TYPES = ('start', 'done', 'wait', 'resume', 'force', 'verify')     # done, force and verify so far
+TEST_NOW = 'PLAN_TEST_NOW'
+WORK_STATUS = ('open', 'in_progress', 'waits')     # a step that is not closed
+
+
+def now():
+    """The tool's clock: the local time with its offset, to the second. For tests only, the environment variable
+    PLAN_TEST_NOW (an ISO 8601 time with an offset, such as 2026-01-02T10:00:00+01:00) replaces it (else exit 2)."""
+    fixed = os.environ.get(TEST_NOW)
+    if fixed is None:
+        return datetime.datetime.now().astimezone().replace(microsecond=0)
+    try:
+        t = datetime.datetime.fromisoformat(fixed)
+    except ValueError:
+        t = None
+    if t is None or t.tzinfo is None:
+        raise Fatal(EXIT_USAGE, f'{TEST_NOW}={fixed!r} is no ISO 8601 time with an offset (a hook for tests; unset it '
+                                f'in normal use)')
+    return t
+
+
+def event(kind, step='', sha='', by='', note='', when=None):
+    """One events.jsonl entry, stamped with when (default: now())."""
+    return {'ts': (when or now()).isoformat(), 'event': kind, 'step': step, 'sha': sha, 'by': by, 'note': note}
+
+
+def events_text(plan):
+    """events.jsonl's text as it is ('' when it is missing), ending in a line end; Malformed (exit 2) when it is not
+    UTF-8. A command that writes other files too reads it first, so such a file stops it before any write."""
+    path = plan.path(EVENTS_FILE)
+    old = read_text(path, EVENTS_FILE, raw=True) if os.path.isfile(path) else ''
+    return old + '\n' if old and not old.endswith('\n') else old
+
+
+def append_events(plan, events, old=None):
+    """Add events (event()) as lines at the end of events.jsonl (old: its text from events_text, else read now): the
+    old text and the new lines go through write_text_atomic, so the file only grows and a crash leaves the old file
+    or the new one."""
+    old = events_text(plan) if old is None else old
+    write_text_atomic(plan.path(EVENTS_FILE), old + ''.join(
+        json.dumps({k: e.get(k, '') for k in EVENT_KEYS}, ensure_ascii=False) + '\n' for e in events))
+
+
+def scope_of(plan, sid):
+    """A step's may_change, or None when the step records none (a done-file entry: its scope is not recorded)."""
+    v = plan.entry(sid).get('may_change')
+    return v if is_type('list[str]', v) else None
+
+
+def parallel(*calls):
+    """The results of calls (functions without arguments) run at the same time in threads: for git calls that do not
+    depend on each other (each starts a process and waits). The first exception, in the calls' order, is raised."""
+    with ThreadPoolExecutor(len(calls)) as pool:
+        futures = [pool.submit(c) for c in calls]
+    return [f.result() for f in futures]
+
+
+def plan_revs(plan, sids):
+    """The commits that the steps sids and their dependencies record: what the checks of those steps resolve."""
+    out = []
+    for sid in sids:
+        out.append(recorded_commit(plan, sid))
+        for d in str_list(plan.entry(sid), 'depends_on'):
+            end = plan.resolve_dep(d)[0]
+            out.append(recorded_commit(plan, end) if end else '')
+    return [r for r in dict.fromkeys(out) if r]
+
+
+def commit_where(sha):
+    return f'commit {sha[:7]}'
+
+
+def step_where(plan, sid):
+    """The file that holds a step: its step file, else the done file."""
+    return f'steps/{plan.steps[sid]["_file"]}' if sid in plan.steps else plan.cfg.files['done']
+
+
+class Checks:
+    """The git checks of one plan on its repository (the section's comment). One walk over the integration branch
+    (Git.scan) gives the commits it reaches, their parents and trailers; revisions are resolved in batches and
+    remembered."""
+
+    def __init__(self, plan, git, revs=(), tip=None, scan=None, resolved=None):
+        """revs: revisions to resolve together with the tip (one call); or tip, scan and resolved ({rev: sha}) as a
+        caller found them already."""
+        self.plan, self.git, self.cfg = plan, git, plan.cfg
+        self._resolved = dict(resolved or {}) if tip else dict.fromkeys(r for r in revs if r)
+        self.tip = tip or git.tip(plan.cfg.project['branch'], self._resolved)
+        self.scan = git.scan(self.tip) if scan is None else scan
+        self.rank = {sha: i for i, (sha, _, _) in enumerate(self.scan)}
+        self.parents = {sha: ps for sha, ps, _ in self.scan}
+        self.trailers = {sha: tr for sha, _, tr in self.scan}
+        self.by_tool = {e.get('step') for e in plan.events() if e.get('event') == 'done'}
+
+    def walk(self):
+        return self.tip, self.scan
+
+    def resolve(self, revs):
+        """{rev: full sha or None} (Git.resolve, each revision asked once)."""
+        need = [r for r in dict.fromkeys(revs) if r not in self._resolved]
+        if need:
+            self._resolved.update(self.git.resolve(need))
+        return {r: self._resolved.get(r) for r in revs}
+
+    def on_branch(self, sha):
+        return sha in self.rank
+
+    def ancestor(self, a, b):
+        """True when commit a is b or an ancestor of b (full shas): from the walk when the branch reaches b, else
+        git merge-base --is-ancestor."""
+        if a == b:
+            return True
+        if b not in self.rank:
+            return self.git.is_ancestor(a, b)
+        if a not in self.rank or self.rank[a] > self.rank[b]:
+            return False                   # everything b reaches is on the branch, and parents come first
+        floor, seen, todo = self.rank[a], {b}, [b]
+        while todo:
+            for p in self.parents.get(todo.pop(), ()):
+                if p == a:
+                    return True
+                if p not in seen and self.rank.get(p, -1) > floor:
+                    seen.add(p)
+                    todo.append(p)
+        return False
+
+    def trailers_of(self, sha):
+        """The step ids of a commit's trailers (the walk's, else one git log)."""
+        if sha not in self.trailers:
+            got = self.git.log([sha], walk=False)
+            self.trailers[sha] = got[0].trailers if got else ()
+        return self.trailers[sha]
+
+    def scope(self, sha, sids, changes):
+        """V-SCOPE of one commit whose steps are sids (known ids): (recorded, findings). recorded is False when a step
+        records no may_change (the scope is not recorded: no path is flagged then, but protected paths are)."""
+        cfg, globs, recorded = self.cfg, [], True
+        for s in sids:
+            sc = scope_of(self.plan, s)
+            if sc is None:
+                recorded = False
+            else:
+                globs += sc
+        names, out, seen = and_list(sids), [], set()
+        for ch in changes:
+            for p in ([ch.old] if ch.kind == 'R' and ch.old else []) + [ch.path]:
+                if p in seen:
+                    continue
+                seen.add(p)
+                covered = scope_glob(globs, p, cfg.companions) is not None
+                if any(glob_match(g, p) for g in cfg.git['protected']):
+                    out.append(error('V-SCOPE', commit_where(sha), f'{p}: a protected path ([git] protected)' +
+                                     ('' if covered or not recorded else f'; outside the may_change of {names}'),
+                                     sids[0] if len(sids) == 1 else ''))
+                elif recorded and not covered:
+                    out.append(error('V-SCOPE', commit_where(sha), f'{p}: outside the may_change of {names}',
+                                     sids[0] if len(sids) == 1 else ''))
+        return recorded, out
+
+    def leftovers(self, sids, found=None):
+        """V-LEFTOVER (warnings): the work tree's uncommitted changes (found: Git.leftovers' result, else it runs
+        now) under the may_change of the steps sids (companions count), each once, with the first step that covers
+        it."""
+        out = []
+        globs = [(s, scope_of(self.plan, s) or []) for s in sids]
+        for xy, path, old in self.git.leftovers() if found is None else found:
+            for p in [path] + ([old] if old else []):
+                hit = next((s for s, gs in globs if scope_glob(gs, p, self.cfg.companions)), None)
+                if hit:
+                    out.append(warning('V-LEFTOVER', '', f'{xy.strip() or xy} {p}: uncommitted, under the '
+                                                         f'may_change of {hit}', hit))
+                    break
+        return out
+
+
+def dep_findings(plan, sid, sha='', where='', checks=None):
+    """V-DEPS of step sid closed at sha (a full sha; '' for none, then without ancestry and without git): every
+    dependency is done (a dropped one counts by its replacement; a waiting one is a warning when the step's kind is in
+    [steps] proceed_past_waits), and its recorded commit is in the repository and an ancestor of sha (checks:
+    Checks)."""
+    out, e = [], plan.entry(sid)
+    kind = e.get('kind')
+    for d in str_list(e, 'depends_on'):
+        end, path = plan.resolve_dep(d)
+        if end is None:
+            why = 'names no replaced_by' if len(path) == 1 else f'its replacements lead nowhere ({" → ".join(path)})'
+            out.append(error('V-DEPS', where, f'{sid} depends on {d}, which is dropped and {why}', sid))
+            continue
+        dep = d if end == d else f'{d} (dropped; its replacement {end})'
+        st = plan.status(end)
+        if st == 'waits' and kind in plan.cfg.steps['proceed_past_waits']:
+            out.append(warning('V-DEPS', where, f'{sid} depends on {dep}, which waits; {kind} steps proceed past '
+                                                f'waits', sid))
+        elif st != 'done':
+            out.append(error('V-DEPS', where, f'{sid} depends on {dep}, which is {st}', sid))
+        elif sha and checks is not None:
+            dc = recorded_commit(plan, end)
+            full = checks.resolve([dc])[dc] if dc else None
+            if dc and not full:
+                out.append(error('V-DEPS', where, f'{sid} depends on {dep}, whose commit {dc} is not in the '
+                                                  f'repository', sid))
+            elif full and not checks.ancestor(full, sha):
+                out.append(error('V-DEPS', where, f'{sid} depends on {dep}, whose commit {dc[:7]} is no ancestor of '
+                                                  f'{sha[:7]}', sid))
+    return out
+
+
+def done_checks(plan, sid, fm, sha):
+    """Every finding of done for step sid at sha ('none' or a sha), as Finding records: the errors refuse (exit 3
+    unless --force), the warnings are recorded. Plan rules: the step is done at another commit (E-DONE-CONFLICT), it
+    is dropped (E-DONE-DROPPED), 'none' for a kind that [steps] close_without_commit does not list (E-DONE-NONE).
+    The git checks (with a sha; 'none' needs no repository): V-SHA, V-ANCESTOR and V-DEPS refuse; V-SCOPE and
+    V-TRAILER (and a waiting dependency's V-DEPS) are warnings that go into the change-log line and the event;
+    V-LEFTOVER is a warning on stderr only. fm: the step's front matter as it is now."""
+    rel = f'steps/{plan.steps[sid]["_file"]}'
+    old, status, kind = fm.get('commit'), fm.get('status'), fm.get('kind')
+    out = []
+    if status == 'done' and isinstance(old, str) and old and not same_commit(old, sha):
+        out.append(error('E-DONE-CONFLICT', rel, f'{sid} is done at {old} already; {sha} is another commit', sid))
+    elif status == 'dropped':
+        out.append(error('E-DONE-DROPPED', rel, f'{sid} is dropped', sid))
+    if sha == 'none':
+        if kind not in plan.cfg.steps['close_without_commit']:
+            kinds = ', '.join(plan.cfg.steps['close_without_commit']) or 'none'
+            what = f'a {kind} step' if isinstance(kind, str) and kind else 'a step without a kind'
+            out.append(error('E-DONE-NONE', rel, f'{sid} is {what}; only these kinds close without a commit '
+                                                 f'([steps] close_without_commit): {kinds}', sid))
+        return out + dep_findings(plan, sid, '', rel)
+    git = plan.repo()
+    resolved = dict.fromkeys([sha] + plan_revs(plan, [sid]))
+    tip = git.tip(plan.cfg.project['branch'], resolved)
+    full = resolved[sha]
+    if not full:
+        out.append(error('V-SHA', rel, f'{sha} names no commit in {git.top}', sid))
+        return out + dep_findings(plan, sid, '', rel)
+    scan, changes, left = parallel(lambda: git.scan(tip), lambda: git.changes([full]), git.leftovers)
+    ck = Checks(plan, git, tip=tip, scan=scan, resolved=resolved)
+    where = commit_where(full)
+    if not ck.on_branch(full):
+        out.append(error('V-ANCESTOR', where, f'the integration branch ({plan.cfg.project["branch"] or "HEAD"}) does '
+                                              f'not reach {sha}', sid))
+    out += dep_findings(plan, sid, full, rel, ck)
+    if sid not in ck.trailers_of(full):
+        out.append(warning('V-TRAILER', where, f'carries no "{plan.cfg.git["trailer"]}: {sid}" trailer', sid))
+    recorded, scope = ck.scope(full, [sid], changes[full])
+    out += [f._replace(severity='warning') for f in scope]
+    out += ck.leftovers([sid], left)
+    return out
+
+
+def check_git(plan, only):
+    """check --git: the plan's statuses against the integration branch. A done step whose recorded commit names no
+    commit (V-SHA) or one the branch does not reach (V-ANCESTOR): errors; a step that is not closed (open, in progress,
+    waits) while commits on the branch carry its trailer (V-ORPHAN): a warning. only: the stages of --stage."""
+    ids = [s for s in plan.ordered_step_ids() if s in plan.all_ids() and (not only or in_stages(plan.entry(s), only))]
+    ck = Checks(plan, plan.repo(), [recorded_commit(plan, s) for s in ids])
+    carried = {}
+    for sha, _, trailers in ck.scan:
+        for t in trailers:
+            carried.setdefault(t, []).append(sha)
+    rec = {s: recorded_commit(plan, s) for s in ids}
+    got = ck.resolve([c for c in rec.values() if c])
+    branch = plan.cfg.project['branch'] or 'HEAD'
+    for sid in ids:
+        st, c, where = plan.status(sid), rec[sid], step_where(plan, sid)
+        if st == 'done' and c:
+            if not got[c]:
+                plan.err('V-SHA', where, f'{sid} is done at {c}, which names no commit in {ck.git.top}', sid)
+            elif not ck.on_branch(got[c]):
+                plan.err('V-ANCESTOR', where, f'{sid} is done at {c}, which the integration branch ({branch}) does not '
+                                              f'reach', sid)
+        elif st in WORK_STATUS and carried.get(sid):
+            n = len(carried[sid])
+            plan.warn('V-ORPHAN', where, f'{sid} is {st} in the plan, but '
+                                         f'{"1 commit" if n == 1 else f"{n} commits"} on the integration branch '
+                                         f'{"carries" if n == 1 else "carry"} its trailer: '
+                                         f'{", ".join(x[:7] for x in carried[sid])}', sid)
 
 
 # ---------------------------------------------------------------- queries
@@ -2609,9 +2938,7 @@ def cmd_log(plan, args):
     if args.run is not None:
         run_or_fail(plan, args.run, f'log --run {args.run}')
     elif args.range is not None:
-        a, sep, b = args.range.partition('..')
-        if not sep or b.startswith('.') or not REVISION.fullmatch(a) or not REVISION.fullmatch(b):
-            raise Fatal(EXIT_USAGE, f'log --range {args.range}: give two revisions as A..B, such as main~5..main')
+        a, b = range_or_fail('log --range', args.range)
     git = plan.repo()
     if args.run is not None:
         commits = run_commits(plan, git, args.run)[0]
@@ -2626,20 +2953,166 @@ def cmd_log(plan, args):
     rows, known = commit_steps(plan, commits), plan.all_ids()
     if args.json:
         return json_out('log', plan.cfg.findings, {'run': args.run, 'range': args.range, 'commits': [
-            {'sha': c.sha, 'parents': list(c.parents), 'author_date': c.author_date, 'commit_date': c.commit_date,
-             'subject': c.subject, 'steps': [{'id': s, 'via': via, 'known': s in known} for s, via in steps]}
-            for c, steps in rows]}, EXIT_OK)
+            commit_json(c, steps, known) for c, steps in rows]}, EXIT_OK)
     vias = {'trailer': 0, 'recorded': 0, '': 0}
     for c, steps in rows:
-        names = ', '.join(s if s in known else f'{s} (not in the plan)' for s, _ in steps)
-        via = steps[0][1] if steps else ''
-        vias[via] += 1
-        print(f'{c.sha[:7]}  {c.commit_date[:10]} {c.commit_date[11:16]}  '
-              f'{names + (" (recorded)" if via == "recorded" else "") if steps else "no step"}  {c.subject}')
+        vias[steps[0][1] if steps else ''] += 1
+        print(commit_line(c, steps, known))
     if not args.quiet:
         print(f'{len(rows)} commits: {vias["trailer"]} with a trailer, {vias["recorded"]} by a recorded commit, '
               f'{vias[""]} naming no step')
     return EXIT_OK
+
+
+def range_or_fail(what, rng):
+    """(A, B) of a range A..B given on the command line; Fatal (exit 2) when it is not two revisions."""
+    a, sep, b = rng.partition('..')
+    if not sep or b.startswith('.') or not REVISION.fullmatch(a) or not REVISION.fullmatch(b):
+        raise Fatal(EXIT_USAGE, f'{what} {rng}: give two revisions as A..B, such as main~5..main')
+    return a, b
+
+
+def commit_json(c, steps, known):
+    """A commit in log's and verify's JSON."""
+    return {'sha': c.sha, 'parents': list(c.parents), 'author_date': c.author_date, 'commit_date': c.commit_date,
+            'subject': c.subject, 'steps': [{'id': s, 'via': via, 'known': s in known} for s, via in steps]}
+
+
+def commit_line(c, steps, known):
+    """A commit in log's and verify's text: the short sha, the commit date, its steps (or 'no step'), the subject."""
+    names = ', '.join(s if s in known else f'{s} (not in the plan)' for s, _ in steps)
+    via = steps[0][1] if steps else ''
+    label = names + (' (recorded)' if via == 'recorded' else '') if steps else 'no step'
+    return f'{c.sha[:7]}  {c.commit_date[:10]} {c.commit_date[11:16]}  {label}  {c.subject}'
+
+
+def cmd_verify(plan, args):
+    """The git checks (the section "verify" above; README: verify) of one step's commit (its recorded commit, or
+    --sha), of the commits of run N, or of a range A..B, with every finding but V-LEFTOVER (and a waiting dependency)
+    an error. A pure read; --record adds one verify event to events.jsonl with the summary."""
+    named = [x for x in (args.step, args.run, args.range) if x is not None]
+    if len(named) != 1:
+        raise Fatal(EXIT_USAGE, 'verify: name a step, or --run N, or --range A..B')
+    if args.sha is not None and (args.step is None or not SHA_ARG.fullmatch(args.sha)):
+        raise Fatal(EXIT_USAGE, f'verify --sha {args.sha}: give a step and a commit sha (7 to 64 hex digits, lower '
+                                f'case)')
+    if args.step is not None and args.step not in plan.all_ids():
+        raise Fatal(EXIT_USAGE, f'verify {args.step}: no step file and no {plan.cfg.files["done"]} entry for it')
+    if args.run is not None:
+        run_or_fail(plan, args.run, f'verify --run {args.run}')
+    if args.range is not None:
+        a, b = range_or_fail('verify --range', args.range)
+    by = cli_text(args.by, '--by') or ''
+    git = plan.repo()
+    early_revs = [args.sha] if args.sha else []
+    if args.range is not None:
+        early_revs += [a, b]
+    sids = [args.step] if args.step is not None else plan.runs[args.run].get('steps', []) if args.run is not None \
+        else []
+    ck = Checks(plan, git, early_revs + plan_revs(plan, [s for s in sids if isinstance(s, str)]))
+    known, branch = plan.all_ids(), plan.cfg.project['branch'] or 'HEAD'
+    early, steady, sha = [], set(), None
+    if args.run is not None:
+        what = f'--run {args.run}'
+        commits = run_commits(plan, git, args.run, ck.walk())[0]
+        target = [s for s in plan.runs[args.run].get('steps', []) if s in known]
+    elif args.range is not None:
+        what = f'--range {args.range}'
+        got = ck.resolve([a, b])
+        missing = [r for r in (a, b) if not got[r]]
+        if missing:
+            raise Fatal(EXIT_USAGE, f'verify --range {args.range}: {and_list(missing)} names no commit in {git.top}')
+        commits, target = git.log([got[b]], [got[a]]), None
+    else:
+        what, target = args.step, [args.step]
+        rev = args.sha or recorded_commit(plan, args.step)
+        sha = ck.resolve([rev])[rev] if rev else None
+        if args.sha:                   # the commit to check as this step's, as done would
+            steady.add(args.step)
+            if not sha:
+                early.append(error('V-SHA', step_where(plan, args.step), f'{rev} names no commit in {git.top}',
+                                   args.step))
+        commits = git.log([sha], walk=False) if sha else []
+    rows = commit_steps(plan, commits)
+    if args.step is not None:
+        given = 'given' if args.sha else 'recorded'
+        rows = [(c, steps if any(s == args.step for s, _ in steps) else steps + [(args.step, given)])
+                for c, steps in rows]
+    changes = git.changes([c.sha for c in commits])
+    counts = dict.fromkeys(('commits', 'scope_checked', 'scope_not_recorded', 'no_step'), 0)
+    counts['commits'] = len(rows)
+    listed, off_branch = [], set()
+    for c, steps in rows:
+        cf, where = [], commit_where(c.sha)
+        if not ck.on_branch(c.sha):
+            off_branch.add(c.sha)
+            cf.append(error('V-ANCESTOR', where, f'the integration branch ({branch}) does not reach it'))
+        ids = [s for s, _ in steps if s in known]
+        cf += [error('V-TRAILER', where, f'names {s}, which is not in the plan') for s, _ in steps if s not in known]
+        if not ids:
+            scope = 'merge' if len(c.parents) > 1 else 'no step'
+            if scope == 'no step':
+                counts['no_step'] += 1
+                cf.append(error('V-ORPHAN', where, 'names no step: no trailer, and no step records it'))
+        else:
+            recorded, found = ck.scope(c.sha, ids, changes.get(c.sha, []))
+            cf += found
+            scope = 'checked' if recorded else 'not recorded'
+            counts['scope_checked' if recorded else 'scope_not_recorded'] += 1
+        listed.append((c, steps, scope, cf))
+    if target is None:
+        target = plan.plan_order({s for _, steps in rows for s, _ in steps if s in known})
+        ck.resolve(plan_revs(plan, target))        # one call for every commit the checks below ask for
+    carried = {}
+    for c, _ in rows:
+        for s in c.trailers:
+            carried.setdefault(s, []).append(c.sha)
+    late = list(early)
+    for sid in target:
+        where, st = step_where(plan, sid), plan.status(sid)
+        rev = args.sha if sid in steady else recorded_commit(plan, sid)
+        full = (ck.resolve([rev])[rev] if rev else None) if sid not in steady else sha
+        if rev and not full and sid not in steady:
+            late.append(error('V-SHA', where, f'{sid} records {rev}, which names no commit in {git.top}', sid))
+        elif full and not ck.on_branch(full) and full not in off_branch:
+            off_branch.add(full)
+            late.append(error('V-ANCESTOR', where, f'{sid} records {rev}, which the integration branch ({branch}) does '
+                                                   f'not reach', sid))
+        if full and sid not in ck.trailers_of(full) and (sid in ck.by_tool or sid in steady):
+            late.append(error('V-TRAILER', commit_where(full), f'is the commit of {sid} but carries no '
+                                                                f'"{plan.cfg.git["trailer"]}: {sid}" trailer', sid))
+        if st == 'done' or sid in steady:
+            late += dep_findings(plan, sid, full or '', where, ck)
+        if args.step is None and st in WORK_STATUS and carried.get(sid):
+            n = len(carried[sid])
+            late.append(error('V-ORPHAN', where, f'{sid} is {st} in the plan, but '
+                                                 f'{"1 commit carries" if n == 1 else f"{n} commits carry"} its '
+                                                 f'trailer: {", ".join(x[:7] for x in carried[sid])}', sid))
+    if args.range is None:
+        late += ck.leftovers(target)
+    findings = [f for _, _, _, cf in listed for f in cf] + late
+    errors = sum(f.severity == 'error' for f in findings)
+    code = EXIT_FINDINGS if errors else EXIT_OK
+    summary = (f'{what}: {counts["commits"]} commit{"s" if counts["commits"] != 1 else ""}: '
+               f'{counts["scope_checked"]} scope checked, {counts["scope_not_recorded"]} scope not recorded, '
+               f'{counts["no_step"]} naming no step; {errors} errors, {len(findings) - errors} warnings')
+    if args.record:
+        last = sha or (commits[-1].sha if commits else '')
+        append_events(plan, [event('verify', args.step or '', last, by, summary)])
+    if args.json:
+        return json_out('verify', plan.cfg.findings + findings, {
+            'step': args.step, 'sha': sha, 'run': args.run, 'range': args.range,
+            'commits': [dict(commit_json(c, steps, known), scope=scope) for c, steps, scope, _ in listed],
+            'counts': counts}, code)
+    for c, steps, scope, cf in listed:
+        print(commit_line(c, steps, known) + ('  (scope not recorded)' if scope == 'not recorded' else ''))
+        for f in cf:
+            print(f.line())
+    for f in late:
+        print(f.line())
+    if not args.quiet:
+        print(f'verify {summary}')
+    return code
 
 
 def cmd_run(plan, args):
@@ -3130,25 +3603,13 @@ def cli_text(s, what):
     return LINE_BREAKS.sub(' ', s).strip()
 
 
-def done_refusals(plan, sid, fm, sha):
-    """Why done does not record sha for a step, as error Finding records: the step is done at another commit
-    (E-DONE-CONFLICT), or it is dropped (E-DONE-DROPPED). fm: its front matter as it is now. The one place for the
-    reasons to refuse: verify's (PT-10) go here too."""
-    rel = f'steps/{plan.steps[sid]["_file"]}'
-    old, status = fm.get('commit'), fm.get('status')
-    out = []
-    if status == 'done' and isinstance(old, str) and old and not same_commit(old, sha):
-        out.append(error('E-DONE-CONFLICT', rel, f'{sid} is done at {old} already; {sha} is another commit', sid))
-    elif status == 'dropped':
-        out.append(error('E-DONE-DROPPED', rel, f'{sid} is dropped', sid))
-    return out
-
-
 def cmd_done(plan, args):
     """Mark a step done at a commit (or 'none'): status and commit in its front matter (edit_front_matter) and a line
-    in its change log, written at once (write_text_atomic). The same commit again changes nothing (exit 0). When
-    done_refusals names a reason, nothing is written (exit 3) unless --force REASON records the step anyway, with the
-    reason and the refusals in the change-log line."""
+    in its change log, written at once (write_text_atomic), then a done event in events.jsonl. The same commit again
+    changes nothing (exit 0). done_checks first: when it finds an error, nothing is written (exit 3) unless --force
+    REASON records the step anyway, with the reason and the refusals in the change-log line and a force event before
+    the done event; its warnings (V-SCOPE, V-TRAILER, a waiting dependency) go into the change-log line and the done
+    event's note, and with V-LEFTOVER to stderr."""
     sid, sha = args.step, args.sha
     e = plan.steps.get(sid)
     if e is None:
@@ -3169,16 +3630,30 @@ def cmd_done(plan, args):
         if not args.quiet:
             print(f'{sid}: done at {old} already; nothing changed')
         return EXIT_OK
-    refusals = done_refusals(plan, sid, fm, sha)
+    by = cli_text(args.by, '--by') or ''
+    findings = done_checks(plan, sid, fm, sha)
+    refusals = [f for f in findings if f.severity == 'error']
     if refusals and reason is None:
-        for f in refusals:
+        for f in refusals + [f for f in findings if f.severity != 'error']:
             print(f.line(), file=sys.stderr)
         raise Fatal(EXIT_REFUSED, f'done {sid}: refused, nothing was written (--force REASON records it anyway)')
-    line = f'- {datetime.date.today().isoformat()}: done at {sha}' + (f' ({note})' if note else '')
+    for f in findings:
+        if f.severity != 'error':
+            print(f.line(), file=sys.stderr)
+    recorded = [f for f in findings if f.severity != 'error' and f.code != 'V-LEFTOVER']
+    when, logged = now(), events_text(plan)        # both before any write: a bad clock or log stops done here
+    line = f'- {when.date().isoformat()}: done at {sha}' + (f' ({note})' if note else '')
     if refusals:
         line += f' [forced: {reason}; ' + '; '.join(f'{f.code} {f.msg}' for f in refusals) + ']'
+    if recorded:
+        line += ' [warnings: ' + '; '.join(f'{f.code} {f.msg}' for f in recorded) + ']'
     text = edit_front_matter(text, {'status': 'done', 'commit': sha}, rel)
     write_text_atomic(path, append_change_log(text, line, FM_RE.match(text).start(2)))
+    events = [event('force', sid, sha, by, '; '.join([reason] + [f'{f.code} {f.msg}' for f in refusals]), when)] \
+        if refusals else []
+    events.append(event('done', sid, sha, by, '; '.join(([note] if note else []) +
+                                                        [f'{f.code} {f.msg}' for f in recorded]), when))
+    append_events(plan, events, logged)
     if not args.quiet:
         print(f'{sid}: done at {sha}')
     return EXIT_OK
@@ -3227,8 +3702,8 @@ def cmd_snapshot(plan, args):
 
 COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'done': cmd_done, 'who': cmd_who,
             'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph, 'log': cmd_log,
-            'snapshot': cmd_snapshot}
-READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'affects', 'deps', 'run', 'graph', 'log')     # they have --json
+            'verify': cmd_verify, 'snapshot': cmd_snapshot}
+READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'affects', 'deps', 'run', 'graph', 'log', 'verify')   # with --json
 JSON_HELP = 'print the result as one JSON document (schema plan/1; see README.md)'
 QUIET_HELP = 'leave out summary and confirmation lines (check\'s summary, done\'s and graph --out\'s confirmation)'
 
@@ -3251,6 +3726,9 @@ def parser():
     p.add_argument('--stage', action='append', help='only check the steps of this stage; repeatable')
     p.add_argument('--scan', nargs='*', help='more files to scan for decision mentions (e.g. a run script)')
     p.add_argument('--strict', action='store_true', help='exit 1 on any finding, warnings included (a launch gate)')
+    p.add_argument('--git', action='store_true', help='also compare the steps\' statuses with the project\'s git '
+                                                      'history (done at a commit the branch has; no trailer commits '
+                                                      'for a step that is not done)')
     p = sub.add_parser('ready', parents=read)
     p.add_argument('--all', action='store_true', help='also list the blocked open steps, with their blockers')
     p.add_argument('--run', type=int, metavar='N', help='only the steps of run N')
@@ -3260,8 +3738,10 @@ def parser():
     p.add_argument('step')
     p.add_argument('sha', help='the commit sha (7 to 64 hex digits), or none')
     p.add_argument('--note', default='', help='a note for the change-log line')
-    p.add_argument('--force', metavar='REASON', help='record the step even when done refuses (done at another '
-                                                     'commit, dropped), with this reason in the change-log line')
+    p.add_argument('--force', metavar='REASON', help='record the step even when done refuses (V-SHA, V-ANCESTOR, '
+                                                     'V-DEPS, done at another commit, dropped, none for its kind), '
+                                                     'with this reason in the change-log line and a force event')
+    p.add_argument('--by', metavar='WHO', default='', help='who closes the step, for the event (default: empty)')
     p = sub.add_parser('who', parents=read)
     p.add_argument('path')
     p = sub.add_parser('affects', parents=read)
@@ -3279,6 +3759,15 @@ def parser():
     which.add_argument('--run', type=int, metavar='N', help='the commits of run N: from the earliest commit of its '
                                                             'steps to the latest (README)')
     which.add_argument('--range', metavar='A..B', help='the commits B reaches and A does not, as git log A..B')
+    p = sub.add_parser('verify', parents=read)
+    p.add_argument('step', nargs='?', help='a step: its recorded commit (or --sha)')
+    p.add_argument('--sha', help='check this commit as the step\'s, as done would')
+    which = p.add_mutually_exclusive_group()
+    which.add_argument('--run', type=int, metavar='N', help='the commits of run N (README: the commits of a run)')
+    which.add_argument('--range', metavar='A..B', help='the commits B reaches and A does not, as git log A..B')
+    p.add_argument('--record', action='store_true', help='add a verify event with the summary to events.jsonl (the '
+                                                         'only write verify makes)')
+    p.add_argument('--by', metavar='WHO', default='', help='who verifies, for the event of --record')
     p = sub.add_parser('snapshot', parents=[quiet])
     p.add_argument('label', help='a word for the copy\'s name: .history/<date>-<time>-<label>')
     return ap

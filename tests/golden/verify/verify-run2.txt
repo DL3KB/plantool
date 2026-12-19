@@ -1,0 +1,5 @@
+<c5>  2026-01-03 11:00  T-4  Wire: to the bell
+<c6>  2026-01-03 12:00  REV-1  Run 2: review fixes
+ERROR: steps/T-4.md: V-ORPHAN T-4 is open in the plan, but 1 commit carries its trailer: <c5>
+ERROR: steps/REV-1.md: V-ORPHAN REV-1 is open in the plan, but 1 commit carries its trailer: <c6>
+verify --run 2: 2 commits: 2 scope checked, 0 scope not recorded, 0 naming no step; 2 errors, 0 warnings

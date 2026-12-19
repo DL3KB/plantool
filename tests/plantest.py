@@ -314,10 +314,81 @@ def make_repo(repo, files, message, branch='main', date=GIT_DATE):
     return commit_files(repo, files, message, date)
 
 
+# An invented history for the tests that close steps with done (done verifies the commit first): replayed by
+# tests/replay.py, the work tree checked out. c1 carries the trailer of the fixtures' step T-1, c2 and c3 that of T-2;
+# every path is under src/, the may_change of those steps.
+HISTORY_LOG = """# Three commits for the steps T-1 and T-2 of the fixtures.
+@@commit 1111111111111111111111111111111111111111
+@@parents
+@@author-date 2026-01-02T10:00:00+01:00
+@@commit-date 2026-01-02T10:00:00+01:00
+@@subject The first step
+@@body
+Plan-Step: T-1
+@@end-body
+
+A\tsrc/one.txt
+@@commit 2222222222222222222222222222222222222222
+@@parents 1111111111111111111111111111111111111111
+@@author-date 2026-01-02T11:00:00+01:00
+@@commit-date 2026-01-02T11:00:00+01:00
+@@subject The second step
+@@body
+Plan-Step: T-2
+@@end-body
+
+A\tsrc/two.txt
+@@commit 3333333333333333333333333333333333333333
+@@parents 2222222222222222222222222222222222222222
+@@author-date 2026-01-02T12:00:00+01:00
+@@commit-date 2026-01-02T12:00:00+01:00
+@@subject The second step, a second commit
+@@body
+Plan-Step: T-2
+@@end-body
+
+M\tsrc/two.txt
+"""
+
+
+class History(NamedTuple):
+    repo: Path
+    one: str        # full shas: c1 (T-1), c2 and c3 (T-2)
+    two: str
+    three: str
+
+
+def scratch_history(root):
+    """HISTORY_LOG replayed into root/repo on branch main (one git fast-import), its work tree checked out."""
+    import replay                      # replay imports this module
+    records = replay.parse_log(HISTORY_LOG)
+    shas = replay.replay(records, Path(root) / 'repo', checkout=True)
+    return History(Path(root) / 'repo', *(shas[r.sha] for r in records))
+
+
+def link_plan(plan_dir, repo, recorded=None):
+    """Point a plan copy at a scratch repository: [project] repo = <repo> (absolute) in its plan.toml (an old repo
+    line goes), and each recorded commit old -> new ({old: new}) replaced in its done file."""
+    toml = Path(plan_dir) / 'plan.toml'
+    text = re.sub(r'(?m)^repo = .*\n', '', toml.read_text(encoding='utf-8'))
+    line = f'repo = {json.dumps(str(repo))}\n'
+    text = text.replace('[project]\n', '[project]\n' + line, 1) if '[project]\n' in text else \
+        text + ('' if text.endswith('\n') else '\n') + '[project]\n' + line
+    toml.write_text(text, encoding='utf-8')
+    done = Path(plan_dir) / 'done.toml'
+    if recorded and done.is_file():
+        text = done.read_text(encoding='utf-8')
+        for old, new in recorded.items():
+            text = text.replace(f'"{old}"', f'"{new}"')
+        done.write_text(text, encoding='utf-8')
+    return plan_dir
+
+
 # ---------------------------------------------------------------- the test case
 
 class PlanTestCase(unittest.TestCase):
     maxDiff = None
+    history = None              # HistoryCase: the class's scratch history
 
     def tempdir(self):
         """A new temporary folder, removed after the test."""
@@ -342,6 +413,10 @@ class PlanTestCase(unittest.TestCase):
         """The tool as a separate process (run_plan): for the tests where the command line itself is under test."""
         return run_plan(plan_dir, *args, **kw)
 
+    def linked(self, name, history):
+        """A copy of a fixture pointed at a scratch history (link_plan; T-1 of the done file records its c1)."""
+        return link_plan(self.fixture(name), history.repo, {'a1b2c3d': history.one})
+
     def assertNoTraceback(self, res):
         """No traceback, and no 'internal error' line (plan.py's main() turns an unexpected exception into one)."""
         self.assertNotIn('Traceback (most recent call last)', res.text, res.text)
@@ -364,3 +439,20 @@ class PlanTestCase(unittest.TestCase):
             diff = ''.join(difflib.unified_diff(expected.splitlines(True), actual.splitlines(True),
                                                 f'golden/{rel}', 'actual'))
             self.fail(f'output differs from golden/{rel} (PLAN_UPDATE_GOLDEN=1 rewrites it):\n{diff}')
+
+
+class HistoryCase(PlanTestCase):
+    """A PlanTestCase whose class shares one scratch history (scratch_history, built once in setUpClass):
+    cls.history, and cls.a, cls.b, the short shas of c2 and c3 (T-2's commits)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.history_root = Path(tempfile.mkdtemp(prefix='plantest-history-'))
+        cls.history = scratch_history(cls.history_root)
+        cls.a, cls.b = cls.history.two[:7], cls.history.three[:7]
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.history_root, ignore_errors=True)
+        super().tearDownClass()
