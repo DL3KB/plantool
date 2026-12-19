@@ -22,9 +22,10 @@ The first version as a tool of its own, built from a baseline that checked one p
   `resume`, `events.jsonl`, actual times and the remaining time (`times`), `status` and the decision queue,
   `tests-for`.
 - The plan history in a git repository of the plan's own (`snapshot`, `diff`).
-- Standalone use: `init`, `doctor`, `--version`, and the version and sha256 pin in `plan.toml`.
+- Standalone use: `init`, `doctor`, `--version`, and the version and sha256 pin in `plan.toml`; tested end to end
+  on a new project through the command line, from `init` to `verify` and the remaining time.
 - Agent instructions: `agents-md` prints the block for a project's `AGENTS.md` or `CLAUDE.md` (at most 10 lines), and
   `skill/SKILL.md` is a portable skill with the agents' steps.
 - Safe writes: every write atomic, verified front-matter edits, an idempotent `done`; read commands write nothing.
 
-plan.py sha256: 2a78f9e8d76ab861f7839be0b20073c3e8c4fa496d6f3d557e5b4e13f5800867
+plan.py sha256: 638144ec0518eca5b596b9443e2291346d3dbe01833ecb09fdb440714219aed1

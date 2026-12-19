@@ -2166,8 +2166,11 @@ def cmd_check(plan, args):
         check_step_fields(plan, sid, e, where)
         check_globs(plan, sid, e, where, folders, tree)
         if run_of.get(sid) != e.get('run'):
-            plan.err('E-RUN-MISMATCH', where, f'run = {e.get("run")} but the stages list it in run {run_of.get(sid)}',
-                     sid)
+            n = e.get('run')
+            own = plan.runs.get(n) if is_type('int', n) else None
+            plan.err('E-RUN-MISMATCH', where, f'run = {n} but the stages list it in run {run_of[sid]}' if sid in run_of
+                     else f'run = {n} but run {n} does not list it: add "{sid}" to its steps in stages/{own["_file"]}'
+                     if own else f'run = {n} but the stages have no run {n}, and no run lists it', sid)
         r = plan.runs.get(e.get('run')) if is_type('int', e.get('run')) else None
         if r and r.get('stage') != e.get('stage'):
             plan.err('E-STAGE-MISMATCH', where, f'stage {e.get("stage")} but run {e.get("run")} belongs to '
@@ -5712,7 +5715,10 @@ def cmd_init(args):
             found = locate_plan_dir(None)[0]
         except Fatal:
             found = ''
-        tool = shlex.quote(min(os.path.relpath(os.path.abspath(__file__)), os.path.abspath(__file__), key=len))
+        here = os.path.abspath(__file__)
+        rel = under_cwd(os.path.dirname(here))     # links resolved: on macOS /var is a link to /private/var
+        tool = shlex.quote(os.path.basename(here) if rel == '.' else f'{rel}/{os.path.basename(here)}' if rel else
+                           min(os.path.relpath(here), here, key=len))
         where = '' if found and same_folder(found, path) else f' --plan {shlex.quote(given)}'
         print(f'init: a new plan in {given.rstrip(os.sep) or given}{os.sep}: plan.toml (version {VERSION}, its '
               f'sha256 pinned), decisions.toml, {EXTERNALS_FILE}, stages/order.toml, steps/, {RULES_FILE}')

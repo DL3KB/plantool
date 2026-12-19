@@ -17,7 +17,8 @@ repository of the plan's own with `snapshot` and `diff` (PT-13); `tests-for`, an
 note at the top of the brief (PT-14); `init`, `doctor`, the version with its sha256 pin, CHANGELOG.md and the examples
 (PT-15); `agents-md` and the skill `skill/SKILL.md`, which tell agents how to use the tool (PT-16); decision
 references such as `{D2}`, which `check` validates and `brief` shows with their values (PT-17); the size of what an
-agent reads, in `brief`, with a warning above a limit (PT-18). This file grows with every step.
+agent reads, in `brief`, with a warning above a limit (PT-18); a second project end to end, through the command line,
+as a test (PT-19). This file grows with every step.
 
 ## Run it
 
@@ -85,11 +86,18 @@ and nothing is installed.
    with the size of that read in its last line (below: brief size).
    `examples/minimal/` is a complete small plan: two steps, one decision.
 5. **The first run:** `start T-1`; do the work; commit it with the trailer that names the step (`git commit -m "Count
-   the words" --trailer "Plan-Step: T-1"`); `done T-1 <sha>`, which checks the commit first (below: the git checks);
-   after the run, `verify --run 1` (the gate), `times` and `status`.
-6. **A plan history of its own** (optional): set `[history] vcs = "nested-git"` and, under `[project]`, `repo = ".."`
-   in `plan.toml`; run `snapshot --init-repo start`; add `plan/` to the project's `.gitignore`. `doctor` checks all
-   three (below: the plan history).
+   the words" --trailer "Plan-Step: T-1"`; `--trailer` needs git 2.32 or newer: with an older git, end the message
+   with the paragraph `Plan-Step: T-1`); `done T-1 <sha>`, which checks the commit first (below: the git checks);
+   after the run, `verify --run 1` (the gate), `times` and `status`. A commit that changes a file outside the step's
+   `may_change` is still closed by `done`, with a warning in the step's change-log line; `verify --run 1` reports it
+   as an error, for the orchestrator to judge.
+6. **Keep the plan folder out of the project's commits.** `start` and `done` change the step files and
+   `events.jsonl`. In a step's commit those files lie outside its `may_change` (`V-SCOPE`), and a commit of the plan
+   files alone names no step (`V-ORPHAN`, an error for `verify --run N`). So add `plan/` to the project's
+   `.gitignore`, and keep the plan's history in the plan folder: folder copies (`snapshot <label>` with `vcs =
+   "none"`) or, better, a git repository of its own: set `[history] vcs = "nested-git"` and, under `[project]`, `repo
+   = ".."` in `plan.toml`; run `snapshot --init-repo start`. `doctor` checks the project repository, the plan
+   history and the `.gitignore` entry (below: the plan history).
 7. **Tell the agents:** put the block that `agents-md` prints into the project's `AGENTS.md` (or `CLAUDE.md`), and
    copy and link the skill (below: agent instructions).
 
@@ -906,8 +914,14 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   plan, the folder `init` takes and the ones it refuses, `doctor` on new plans: a project repository, the plan
   history, a changed copy of `plan.py`, the pins, git missing, a plan that does not load; the two examples;
   `agents-md` on a project with a copy of `plan.py`: at most 10 lines, the paths an agent types, the trailer, the
-  placeholders, nothing written; the skill's front matter, three keys, its name, the links); the other modules hold
-  the defect tests by area.
+  placeholders, nothing written; the skill's front matter, three keys, its name, the links), `test_e2e.py` (a second
+  project end to end, the way "Use in a new project" above tells it, every call a process of its own as
+  `python3 -I tools/plan.py ...` in the project's top folder: a scratch repository with the project's copy of
+  `plan.py`, `init`, `[project] repo`, one decision, five steps in two runs with `check` clean after every edit;
+  `ready`, `brief`, `start`, a commit with the trailer, `tests-for`, `done`, `verify --run 1`; a commit outside the
+  step's `may_change`, a warning in `done` and an error in `verify --run 1`; `times --remaining` against ratios
+  computed by hand, `status`, `doctor`, `agents-md`; a step that no run lists yet); the other modules hold the defect
+  tests by area.
 - `tests/golden/`: expected outputs. `PLAN_UPDATE_GOLDEN=1 python3 -I -m unittest discover -s tests` rewrites them;
   a commit that changes goldens lists them in its message.
 - Known defects of the baseline are tests marked `@unittest.expectedFailure`, each naming the step that fixes it;
