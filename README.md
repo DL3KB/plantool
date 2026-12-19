@@ -420,3 +420,7 @@ report on `real-plan/`: lines starting with `#` are comments, every other line i
 `requires_local(name, ...)` (skip unless those parts exist), `read_goldens()` and `load_module(path)`. v0 makes its
 goldens in one process (`run_tool` in `fill_local.py`: the plan is loaded once for the read commands); they equal
 separate command-line runs. Never run a writing command on `real-plan/`: use a temporary copy.
+
+## Licence
+
+MIT; see [LICENSE](LICENSE).
