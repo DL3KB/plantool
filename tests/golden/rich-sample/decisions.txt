@@ -1,0 +1,11 @@
+8 decisions: 5 in force, 1 open, 1 replaced, 1 not ours
+  B1   open          developer     2026-01-14  not answered yet
+  D1   binding       developer     2026-01-05  b  (aliases W1)
+  D2   binding       developer     2026-01-05  a+c
+  D3   superseded    developer     2026-01-05  a  (replaced by D4)
+  D4   binding       developer     2026-01-12  b
+  LC1  binding       developer     2026-01-12  Q1 a, Q2 b
+  N1   info          developer     2026-01-14  go
+  X1   orchestrator  orchestrator  2026-01-12  one tide table in data.md
+open decisions, oldest first:
+  B1  since 2026-01-14 (50 days)  blocks no step

@@ -1,0 +1,11 @@
+[[stage]]
+id = "S2"
+title = "The lantern shop"
+needs = ["shop-open"]
+
+[[run]]
+id = 4
+stage = "S2"
+title = "Lanterns for the shop"
+steps = ["T-11", "T-12", "REV-4"]
+review = ["behaviour"]

@@ -501,7 +501,9 @@ class ReadCommandsNeverWrite(PlanTestCase):
         calls = [('check',), ('check', '--scan', script), ('ready',), ('ready', '--all'), ('run', '1'), ('run', '2'),
                  ('who', 'Assets/Beacon/Gulls/Gull.cs'), ('affects', 'D4'), ('affects', 'OC-1'), ('affects', 'T-3'),
                  ('deps', 'T-4'), ('graph', '--out', outside / 'graph'), ('times', '--source', 'events'),
-                 ('times', '--source', 'events', '--by-kind', '--remaining', '--json')]
+                 ('times', '--source', 'events', '--by-kind', '--remaining', '--json'),
+                 ('status', '--source', 'events'), ('status', '--source', 'events', '--run', '2', '--json'),
+                 ('decisions',), ('decisions', '--open', '--json')]
         calls += [('brief', p.stem) for p in sorted((plan / 'steps').iterdir())]
         for args in calls:
             with self.subTest(args=args):

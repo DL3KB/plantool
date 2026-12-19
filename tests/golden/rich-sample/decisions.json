@@ -1,0 +1,117 @@
+{
+  "schema": "plan/1",
+  "command": "decisions",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "open": false,
+    "decisions": [
+      {
+        "id": "B1",
+        "value": "not answered yet",
+        "status": "open",
+        "means": "open",
+        "date": "2026-01-14",
+        "decided_by": "developer",
+        "superseded_by": null,
+        "aliases": [],
+        "topic": null,
+        "meaning": "Asked: does the pier get a bell (a) or not (b)? Until it is answered no step adds one."
+      },
+      {
+        "id": "D1",
+        "value": "b",
+        "status": "binding",
+        "means": "in_force",
+        "date": "2026-01-05",
+        "decided_by": "developer",
+        "superseded_by": null,
+        "aliases": ["W1"],
+        "topic": "How the lamps light up",
+        "meaning": "Lamps glow softly (b) instead of blinking (a)."
+      },
+      {
+        "id": "D2",
+        "value": "a+c",
+        "status": "binding",
+        "means": "in_force",
+        "date": "2026-01-05",
+        "decided_by": "developer",
+        "superseded_by": null,
+        "aliases": [],
+        "topic": "When the fog comes",
+        "meaning": "Fog rolls in at dusk (a) and at night (c), not at noon (b)."
+      },
+      {
+        "id": "D3",
+        "value": "a",
+        "status": "superseded",
+        "means": "replaced",
+        "date": "2026-01-05",
+        "decided_by": "developer",
+        "superseded_by": "D4",
+        "aliases": [],
+        "topic": null,
+        "meaning": "Gulls sit on the lighthouse roof (a). Replaced by D4."
+      },
+      {
+        "id": "D4",
+        "value": "b",
+        "status": "binding",
+        "means": "in_force",
+        "date": "2026-01-12",
+        "decided_by": "developer",
+        "superseded_by": null,
+        "aliases": [],
+        "topic": null,
+        "meaning": "Gulls sit on the pier (b), not on the roof (a)."
+      },
+      {
+        "id": "LC1",
+        "value": "Q1 a, Q2 b",
+        "status": "binding",
+        "means": "in_force",
+        "date": "2026-01-12",
+        "decided_by": "developer",
+        "superseded_by": null,
+        "aliases": [],
+        "topic": "Look checkpoint 1: the lamp's size (Q1) and colour (Q2)",
+        "meaning": "Keep the lamp's size as drawn (Q1 a); make its colour warmer (Q2 b)."
+      },
+      {
+        "id": "N1",
+        "value": "go",
+        "status": "info",
+        "means": "not_ours",
+        "date": "2026-01-14",
+        "decided_by": "developer",
+        "superseded_by": null,
+        "aliases": [],
+        "topic": null,
+        "meaning": "The sound team's go for their own plan, recorded so its id is not taken for one of this plan's."
+      },
+      {
+        "id": "X1",
+        "value": "one tide table in data.md",
+        "status": "orchestrator",
+        "means": "in_force",
+        "date": "2026-01-12",
+        "decided_by": "orchestrator",
+        "superseded_by": null,
+        "aliases": [],
+        "topic": null,
+        "meaning": "The tide times live in one table in data.md; steps refer to it instead of copying times."
+      }
+    ],
+    "queue": [
+      {
+        "id": "B1",
+        "since": "2026-01-14",
+        "age": 50,
+        "steps": [],
+        "topic": null
+      }
+    ]
+  }
+}

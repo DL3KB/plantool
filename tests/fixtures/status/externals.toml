@@ -1,0 +1,32 @@
+# What the plan waits for outside itself: a delivery that has not come (start), the kiln (met), an approval that only
+# gates one step, and the shop's own plan, which the second stage needs.
+
+[[external]]
+id = "paint"
+title = "The paint delivery"
+kind = "resource"
+status = "open"
+mode = "start"
+since = "2026-03-02"
+
+[[external]]
+id = "kiln"
+title = "The kiln"
+kind = "resource"
+status = "met"
+mode = "start"
+met_on = "2026-03-01"
+
+[[external]]
+id = "glass-ok"
+title = "Approval of the frosted glass"
+kind = "approval"
+status = "open"
+mode = "gate"
+
+[[external]]
+id = "shop-open"
+title = "The shop's own plan: its counter"
+kind = "plan"
+status = "open"
+mode = "start"

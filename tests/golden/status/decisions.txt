@@ -1,0 +1,12 @@
+6 decisions: 3 in force, 2 open, 1 replaced
+  D1  binding       developer     2026-02-27  b  (aliases W1)
+  D2  superseded    developer     2026-02-27  a  (replaced by D3)
+  D3  binding       developer     2026-02-28  b
+  Q1  open          developer     2026-03-01  not answered yet
+  Q2  open          developer     2026-03-04  not answered yet
+  X1  orchestrator  orchestrator  2026-03-02  one parts list in data.md
+open decisions, oldest first:
+  Q1  since 2026-03-01 (4 days)  blocks T-7, T-9, T-11
+      The handle's metal: brass (a) or tin (b)
+  Q2  since 2026-03-04 (1 day)  blocks no step
+      A second coat of paint

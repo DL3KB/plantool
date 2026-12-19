@@ -1,0 +1,11 @@
+status on 2026-03-05; actual times by events
+  run 1  S1  1 done, 1 open  2-4 h  remaining unknown, no reference for T-2
+  run 2  S1  1 done, 3 open (1 waits)  4-8 h  remaining unknown, no reference for T-3, T-5, REV-1
+  run 3  S2  0 done, 1 open  1-2 h  remaining unknown, no reference for PACK
+next run 1 (S1): Three lantern models
+  ready: T-2
+  gate model-blue (open): T-2
+open decisions, oldest first:
+  Q2  since 2026-02-03 (30 days)  blocks T-3
+last recorded verify: none
+remaining: 5 open steps, 5-10 h estimated; no reference: build (T-2, T-3, T-5, 3-6 h); review (REV-1, 1-2 h); package (PACK, 1-2 h)

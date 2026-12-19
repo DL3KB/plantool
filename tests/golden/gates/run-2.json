@@ -21,6 +21,7 @@
         "kind": "build",
         "status": "waits",
         "hours": [1.0, 2.0],
+        "commit": null,
         "fields": {},
         "ready": false,
         "blockers": [
@@ -41,6 +42,7 @@
         "kind": "build",
         "status": "done",
         "hours": [1.0, 2.0],
+        "commit": "5d6e7f8",
         "fields": {},
         "ready": false,
         "blockers": [],
@@ -55,6 +57,7 @@
         "kind": "build",
         "status": "open",
         "hours": [1.0, 2.0],
+        "commit": null,
         "fields": {},
         "ready": false,
         "blockers": [
@@ -75,6 +78,7 @@
         "kind": "review",
         "status": "open",
         "hours": [1.0, 2.0],
+        "commit": null,
         "fields": {},
         "ready": true,
         "blockers": [],

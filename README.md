@@ -11,8 +11,9 @@ the mention grammar (PT-4); readiness with typed blockers, the externals registr
 `done`, unique snapshot names and clean errors for malformed files (PT-7); the output contract (`--json` on every read
 command, the exit codes, `--strict`, `--quiet`) and the typed graph on demand (PT-8); the git layer, the project
 repository, the commits of a run and `log` (PT-9); `verify`, the gated `done`, `check --git` and `events.jsonl`
-(PT-10); `start` and actual times against the estimates with `times` (PT-11). Status and history come with the next
-steps; this file grows with every step.
+(PT-10); `start` and actual times against the estimates with `times` (PT-11); `status`, the decision register and
+queue with `decisions`, and each step's commit in `run --json` for a run script (PT-12). The plan history comes with
+the next steps; this file grows with every step.
 
 ## Run it
 
@@ -20,8 +21,9 @@ steps; this file grows with every step.
 
 Python 3.11 or newer (`tomllib`); nothing to install. Under an older Python, `plan.py` stops at once with exit 4 and
 `plan.py needs Python 3.11+, found 3.9.6` (the file compiles under 3.9 so that this message can appear). The commands
-that read git (`log`, `verify`, `check --git`, `done` with a commit sha, and `times` when a done step has no events
-or with `--source git`) need git 2.22 or newer on `PATH` (below: the git link); the others never start git.
+that read git (`log`, `verify`, `check --git`, `done` with a commit sha, and `times` and `status` when a done step
+has no events or with `--source git`) need git 2.22 or newer on `PATH` (below: the git link); the others never start
+git.
 
 - **The plan folder:** `--plan DIR`, else `$PLAN_DIR`, else the nearest folder upwards from the working directory that
   holds a `plan.toml`, else `../plan` next to the folder that holds `plan.py` when that holds a `plan.toml` (a
@@ -109,12 +111,14 @@ bad pattern or malformed TOML stops every command with one line on stderr and ex
 | `graph [--mermaid] [--out DIR]` | the typed graph, derived on every call and never stored (below): each node with the edges that start at it, then the counts; `--mermaid`: one Mermaid flowchart per stage; `--out DIR` writes `DIR/graph.json` (what `--json` prints) and `DIR/graph.md` (what `--mermaid` prints) instead and says so. Without `--out` it writes nothing |
 | `log [--run N \| --range A..B]` | commits of the project repository, parents before children, one line each: the short sha, the commit date, its steps and its subject, then a summary line (`N commits: N with a trailer, N by a recorded commit, N naming no step`). A commit's steps are its trailer's values (`[git] trailer`; a trailer may list several ids, separated by commas; an id the plan does not have says `(not in the plan)`), else the steps that record it as their commit (the step file's `commit`, else the done file's; an abbreviation names the commit it starts; marked `(recorded)`), else `no step`. `--run N`: the commits of run N (below); `--range A..B`: what B reaches and A does not, as `git log A..B` (two revisions, each a sha, a branch, `HEAD~2`, ...); neither: the plan's commits, from the earliest commit a step names to the integration branch's tip. A run the plan does not have, a range that is not `A..B` or names no commit, an unknown branch: exit 2; git or the repository missing, or a git call failing: exit 4. Reads only |
 | `times [--run N] [--by-kind] [--remaining] [--source events\|git]` | actual times against the estimates (below: actual times). Without `--by-kind` and `--remaining`: a line naming the source, then each run's done steps (plan order), one line each: id, kind, the actual minutes, the estimate (`hours`), the ratio and where the time comes from (`events`, `git (includes waiting)`, or `no time: <why>`); the run's span (`span N min, <start> → <end>`, `(includes waiting)` when a step's time comes from git); then the gaps between runs (`gap run 1 → run 2: N min`) and a summary line (`N done steps: N with a time (N by events, N by git), N without`). `--by-kind`: per kind (the `[steps] kinds` order, then the others; `no kind` last) the number of steps with a ratio, the median ratio and its range, or `no reference`. `--remaining`: per run with an open step (open, in progress or waits) and in total, the open steps, their estimated hours and the remaining hours with their range, the steps whose kind has no reference and the steps without an estimate. `--run N`: only run N's steps, span, open steps and the kinds of its done steps (no gaps; the remaining time still uses every done step's ratio; without `--run` the kinds of the open steps are listed too). `--source events` or `git`: only that source; default: events, else git. An unknown run or source exits 2; git missing when a step needs it exits 4. Reads only |
+| `status [--run N] [--source events\|git]` | what the orchestrator reads before a run (below: status and the decision queue): a line `status on <today>; actual times by <source>`; one line per run (`run N  <stage>  N done[, N dropped][, N open (N in progress, N waits)]  <estimate>`, then the actual time of its done steps against their estimates, `actual N min against N h: ratio N` (`(includes waiting)` when a time comes from git), and for a run with open steps `remaining N h (low-high h)`, naming the steps without a reference or estimate); the next run, `next run N (<stage>): <title>` (`--run N`: `run N ...`, that run instead), with its ready steps (`ready: ...` or `none`), its steps in progress since their start event, and one line per thing that holds its steps back, each followed by those steps: `decision D, open since <date> (N days)`, `external X (<status>)`, `prerequisite „<need>“ (no status)`, `T-9 waits (on <id>: <note>)`, `dependency T-4 (run N) is <status>`, then `gate X (<status>)`; or `next run: none` when no run has a step that is open, in progress or waits; the open decisions (below); `last recorded verify: <time>  <its summary> (by <who>)` or `none`; `remaining: ...` as `times --remaining` totals it. `--source` as for `times`. An unknown run exits 2. Reads only |
+| `decisions [--open]` | the decision register: a count by what the statuses mean, then one line per decision in natural id order (id, status, who decided, date, value; `(replaced by D4)`, `(aliases W1)`); then the question queue, `open decisions, oldest first:`, one line per open decision (`D7  since <date> (N days)  blocks T-3, T-5` or `blocks no step`; `no date` when its date does not read), its `topic` below it. `--open`: only the queue. Reads only |
 | `snapshot <label>` | copies the plan folder (without `.history/`, `graph/`, `archive/`) to `.history/<date>-<time>-<label>`, or with `-2`, `-3` ... added when that name is taken; prints the copy's path. The copy is made under a hidden temporary name and then renamed, so no snapshot replaces another and a crash leaves no half copy under a snapshot's name |
 
 **Exit codes:** 0 ok (also `ready` with nothing ready); 1 findings (`check` found an error, or with `--strict` any
 finding; `brief` or `affects` met an ambiguous alias; `affects` or `deps` of an unknown id); 2 usage or configuration
-error (argparse's errors among them; `brief` or `start` of a step without a step file, `run`, `ready --run` or
-`times --run` of an unknown run;
+error (argparse's errors among them; `brief` or `start` of a step without a step file, `run`, `ready --run`,
+`times --run` or `status --run` of an unknown run;
 `--json` on a command that changes state; `check --stage` of a stage the plan does not have; a `--plan` or `PLAN_DIR`
 folder that does not exist; `log`'s usage errors and a plan folder with its own `.git` but no `[project] repo`), and a
 malformed file (below); 3 refused state change (`start` or `done` refused, or a front-matter edit that would change
@@ -136,8 +140,8 @@ Results go to stdout, diagnostics to stderr: the configuration's warnings (excep
 its findings), a refused or failed command's messages. `brief`, `ready`, `run` and `who` keep the baseline's text
 layout and only add lines.
 
-**`--json`** on `check`, `ready`, `brief`, `run`, `who`, `deps`, `affects`, `graph`, `log`, `verify` and `times` prints one JSON
-document
+**`--json`** on `check`, `ready`, `brief`, `run`, `who`, `deps`, `affects`, `graph`, `log`, `verify`, `times`, `status`
+and `decisions` prints one JSON document
 whenever the command exits 0 or 1:
 
     {"schema": "plan/1", "command": "ready", "ok": true, "errors": [], "warnings": [], "data": {...}}
@@ -165,13 +169,15 @@ no value; a blocker, note or gate is `{"kind", "id", "reason"}`):
 | `check` | `{"counts": {"step_files", "done_entries", "decisions", "externals", "runs", "sections": {<id>: n}}, "mentions", "suppressions"}` |
 | `ready` | `{"steps": [step + "ready", "blockers", "notes", "gates"]}`, in plan order |
 | `brief` | `{"step": step + "commit", "preamble", "fields": {<project field>: value}, "needs", "blockers", "notes", "gates", "depends_on": [{"id", "title", "status", "commit"}], "decisions": [{"name", "id", "value", "status", "date", "decided_by", "meaning"}], "sections": [{"section", "field", "number", "text"}], "may_change", "tests", "stop_rules", "brief_sections": [{"field", "heading", "value"}], "text", "dependents"}` |
-| `run` | `{"run": {"id", "stage", "title", "review", "look"}, "steps": [step + "fields", "ready", "blockers", "notes", "gates"], "hours": [low, high]}` |
+| `run` | `{"run": {"id", "stage", "title", "review", "look"}, "steps": [step + "commit", "fields", "ready", "blockers", "notes", "gates"], "hours": [low, high]}`: a run script's input (the steps in the run's order, the `run = true` fields, the review lenses); `commit` is the step's `commit` as the plan holds it (null when empty), so a script that resumes a run builds on the done steps |
 | `who` | `{"path", "steps": [step + "via"]}` |
 | `deps` | `{"step", "upstream": [step], "downstream": [step]}` |
 | `affects` | `{"id", "type": "decision", "external", "section" or "step", "target": {...}, "steps": [step]}` |
 | `graph` | `{"nodes": [...], "edges": [{"from", "to", "type"}]}` |
 | `log` | `{"run", "range", "commits": [{"sha", "parents", "author_date", "commit_date", "subject", "steps": [{"id", "via": "trailer" or "recorded", "known"}]}]}`: `run` and `range` as given (else null), commits parents before children, dates in strict ISO 8601 with their offset, a commit's steps in its trailer's order (recorded ones in plan order), `known` false for an id the plan does not have |
 | `verify` | `{"step", "sha", "run", "range", "commits": [log's commit + "scope": "checked", "not recorded", "no step" or "merge"], "counts": {"commits", "scope_checked", "scope_not_recorded", "no_step"}}`: `step`, `run` and `range` as given, `sha` the full sha a step's check used (else null); a step's commit lists the step with `via` `"given"` when `--sha` named it and the commit does not carry its trailer |
+| `status` | `{"today", "source", "run", "runs": [{"id", "stage", "title", "steps": [ids], "counts": {"open", "in_progress", "waits", "done", "dropped", "other"}, "hours": [low, high], "actual": {"steps", "minutes", "estimate", "ratio", "includes_waiting"}}], "next": {"id", "stage", "title", "ready": [ids], "in_progress": [{"id", "since"}], "decisions": [{"id", "since", "age", "steps"}], "externals": [{"id", "title", "status", "steps"}], "waiting": [{"id", "on", "note", "steps"}], "dependencies": [{"id", "status", "run", "steps"}], "gates": [{"id", "title", "status", "steps"}]}, "decisions": [Q], "last_verify": {"ts", "event", "step", "sha", "by", "note"}, "remaining": {"runs": [R], "total": R}}` with Q as in `decisions` and R as in `times`: `today` the clock's date, `source` and `run` as given (else null); a run's `counts` by status (`other`: no step file or entry, or a status that is not one of the five), `hours` the sum of its steps' estimates (null without one), `actual` null when no done step of it has a time and an estimate; `next` null when no run is next; each list of `next` in natural id order, its `steps` the run's steps it holds back, in plan order; `last_verify` the last `verify` event (null without one), its values as the file holds them |
+| `decisions` | `{"open", "decisions": [{"id", "value", "status", "means", "date", "decided_by", "superseded_by", "aliases", "topic", "meaning"}], "queue": [Q]}` with Q = `{"id", "since", "age", "steps", "topic"}`: `open` as given; the register in natural id order (with `--open` the open decisions only), its fields as decisions.toml holds them, `means` what the status means (`in_force`, `open`, `replaced`, `not_ours`; null for a status `[decisions] status` does not name) and `decided_by` who decided (below); the queue oldest first (`since` the date as ISO text, null when it does not read, and then last; `age` whole days from it to today; `steps` the steps it blocks, in plan order) |
 | `times` | `{"source", "run", "steps": [{"id", "run", "kind", "status", "hours", "start", "end", "minutes", "source", "includes_waiting", "ratio", "note"}], "runs": [{"id", "start", "end", "minutes", "includes_waiting", "steps"}], "gaps": [{"from", "to", "minutes"}], "kinds": [{"kind", "steps", "median", "low", "high"}], "remaining": {"runs": [R], "total": R}}` with R = `{"id", "steps", "hours", "remaining": {"median", "low", "high"}, "no_reference": [{"kind", "steps", "hours"}], "no_estimate"}`: every section whatever the flags (they choose the text's sections); `source` and `run` as given (else null); the done steps in plan order (`hours` null without an estimate; `minutes`, `start`, `end`, `source` and `ratio` null without a time, `note` saying why); a run's `steps` is how many of its steps have a time; times in ISO 8601 with their offset; minutes whole, ratios and hours rounded to 2 decimals, the same numbers the text shows |
 
 ## The graph
@@ -201,7 +207,8 @@ the steps they depend on (a class per status), an arrow from each dependency, an
   `os.replace`; the new file keeps the old one's permissions. A reader, or a crash, sees the old file or the new one,
   never a part (a crash may leave the hidden temporary file behind; nothing reads it). `convert/notes.py` writes the
   same way.
-- **Read commands write nothing:** `check`, `ready`, `brief`, `run`, `who`, `affects`, `deps`, `log`, `times`, `verify` (and
+- **Read commands write nothing:** `check`, `ready`, `brief`, `run`, `who`, `affects`, `deps`, `log`, `times`, `status`,
+  `decisions`, `verify` (and
   git runs read only, without optional locks; `verify --record` adds one line to `events.jsonl`) and `graph`, which
   writes its two files only where `--out` says. There is no plan-wide lock: one writer at a time.
 - **Front-matter edits are verified.** A step file is text that people edit, and `tomllib` cannot write TOML, so an
@@ -291,7 +298,8 @@ the offset, to the second), `event` (`start`, `done`, `wait`, `resume`, `force`,
 new lines go through the atomic write, so the file only grows and a crash leaves the old file or the new one. `done`
 writes a `done` event (after a `force` event when it was forced); `start` a `start` event (after a `force` event when
 it was forced); `verify --record` a `verify` event. Its clock is
-the local time with its offset; the change-log line's date comes from the same clock. A file that is not JSON Lines
+the local time with its offset; the change-log line's date comes from the same clock, and so does today, from which
+`status` and `decisions` count the ages of open decisions. A file that is not JSON Lines
 stops the commands that read it (`verify`, `check --git`, `done` with a sha) with one line and exit 2.
 
 ### Actual times and the remaining time
@@ -321,6 +329,34 @@ highest ratio times that midpoint; the sums per run and in total are those of th
 kind none of whose done steps has a ratio has **no reference**: its open steps are listed apart with their hours, and
 so are open steps without an estimate. The reference always comes from every done step of the plan, also with
 `--run N`.
+
+## Status and the decision queue
+
+`status` is what the orchestrator reads before a run; `run N --json` then hands the run's steps to a run script.
+
+- **Per run**: its steps by status, the sum of their estimates, the **actual time** of its done steps against their
+  estimates (the minutes of the done steps that have both a time and an estimate, as `times` measures them, against
+  the midpoints of their hours: `ratio = minutes / (sum of midpoints × 60)`) and, while it has open steps, their
+  remaining time (as `times --remaining` gives it per run).
+- **The next run** is the first run in plan order with a step that is open, in progress or waits; `--run N` describes
+  run N instead. A run with a step left open on purpose (it waits for an answer) stays the next run, and status
+  says why; `status --run N` or `run N` show the run after it. For the next run, status lists its ready steps,
+  its steps in progress (since the start event of their open round of work, from `events.jsonl`), and what holds its
+  steps back, from their readiness (below): the open **decisions** (with their date and age; a step that waits on
+  one counts too), the start **externals**
+  that are not met and the needs that name no external, the **waiting** steps (its own steps that wait, with their
+  `wait` table's `on` and `note`, and the dependencies that wait), and the **dependencies** outside the run that are
+  not done (a dependency inside the run that is open, in progress or waits only orders the run); then its **gates**.
+  Each with the steps of the run it holds back.
+- **The question queue**: the open decisions (status meaning `open`), oldest first (by `date`, then natural id order;
+  a decision whose date does not read comes last), each with its **age** in whole days from its date to today, and
+  the **steps it blocks**: the steps that are open, in progress or wait and name it in `decisions` (directly or by an
+  alias), or wait on it (`wait.on`). `decisions` prints it under the register, with each decision's `topic`.
+- **The last recorded verify**: the last `verify` event in `events.jsonl` (`verify --record`).
+- **The remaining time**: the total of `times --remaining`, with the same reference and numbers.
+
+`status` reads git exactly when `times` would (a done step without a round of events that records a commit; `--source
+events` never does). Today is the date of the tool's clock, which `PLAN_TEST_NOW` sets in tests.
 
 ## Readiness: blockers, notes and gates
 
@@ -493,7 +529,13 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
   progress and its event, a no-op the second time, refused for a blocker, a waiting dependency, a done or dropped
   step, forced with its event, usage errors; `times`: events, else git, the gap that includes waiting, a shared commit,
   spans, gaps, kinds, the remaining time with a kind without reference, `--run`, `--source` without git, goldens in
-  text and JSON; `start` then `done` timed by the events), on one replayed invented history per class.
+  text and JSON; `start` then `done` timed by the events), on one replayed invented history per class, and
+  `test_status.py` (`status`: the next run and what holds it back, another run with `--run`, a dependency outside the
+  run, a run left with nothing open, no run at all, the actual time against the estimates, the remaining time equal to
+  `times`', the last recorded verify, git only when a time needs it; `decisions`: the register and the queue, oldest
+  first, ages by the clock, a waiting step held by its wait, a date that does not read; each step's commit in `run
+  --json`; goldens in text and JSON; identical bytes on shuffled copies; and `status` on the replayed history of
+  `test_times.py`).
 - `test_config.py` (plan.toml, lookup, schema, display, the finding record), `test_mentions.py` (the decision
   register, the mention grammar, ignore directives, text fields), `test_blockers.py` (readiness, externals, gates,
   notes, the schedule checks, cycles, and `ready` against a brute-force definition on 200 seeded random plans),
@@ -542,6 +584,7 @@ Run from the repository root; `unittest` only; the suite stays under 60 s.
 | `rich-sample` | five steps, eight decisions, one stage, project fields, a numbered-sections file, scanned files, a brief preamble; invented content | a valid plan (0 errors, 0 warnings) for goldens |
 | `git-link` | two runs of five steps and a done entry, commits recorded as invented shas, `repo = "../repo"`; the tests replay an invented log next to it | (v1) `log`: trailers, recorded commits, a merge, a fix commit for two steps, the commits of each run |
 | `times` | three runs: a done entry without kind and hours on the log's root commit, done steps of four kinds with different estimates, a docs step done without a commit, an `events.jsonl` with synthetic start and done events (and a start of the step in progress), an open run with a kind no done step has; the tests replay an invented log over three days | (v1) `start`, and `times` by events, by git and both |
+| `status` | four runs in two stages: two done runs and a done step timed by events (`events.jsonl`, with two `verify` events), a next run with a ready step behind an open gate, a step named by an open decision, one in progress, one that waits on that decision, one that needs an open start external and depends on the waiting one, a review; a second stage that needs an open start external, with a step that depends on the next run and one of a kind no done step has; a register with an alias, a replaced decision and two open ones | (v1) `status` and `decisions` without git |
 | `verify` | two runs: a done entry without `may_change`, a step whose commit adds a file and a folder with their sidecars, one whose commit renames a file into its scope, one whose commit has no trailer, touches a protected path and adds a file outside its scope, an open step behind it, a waiting step, a review that proceeds past it, a docs step that may close without a commit; `[git] companions` and `protected`; the tests replay an invented log (with a commit that names no step and a side line the branch does not reach) | (v1) the git checks of `done`, `verify` and `check --git` |
 
 ## Local data: tests/local/
@@ -568,7 +611,8 @@ Written by hand and never touched by the tool: `real.plan.toml` (the real plan's
 tests pass it with `--config`, so `real-plan/` stays as the tool wrote it), `real-plan.expected` (the findings v1 must
 report on `real-plan/`: lines starting with `#` are comments, every other line is one `ERROR:` or `warning:` line of
 `check` exactly as printed, with its reason in the comment lines directly above it) and the local test modules
-(`test_*.py`), which assert the real plan's facts. In `tests/plantest.py`: the paths
+(`test_*.py`), which assert the real plan's facts, and their goldens in `tests/local/golden/` (which
+`PLAN_UPDATE_GOLDEN=1` rewrites, as it does the tracked ones). In `tests/plantest.py`: the paths
 (`REAL_PLAN`, `REAL_COMMITS`, `RUN_SCRIPTS`, `V0_PY`, `V0_GOLDEN`, `REAL_TOML`, `REAL_EXPECTED`),
 `requires_local(name, ...)` (skip unless those parts exist), `read_goldens()` and `load_module(path)`. v0 makes its
 goldens in one process (`run_tool` in `fill_local.py`: the plan is loaded once for the read commands); they equal

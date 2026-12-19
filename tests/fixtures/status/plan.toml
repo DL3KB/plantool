@@ -1,0 +1,13 @@
+# plantool configuration of this fixture: status and the decision queue (tests/test_status.py). Every done step is
+# timed by its events in events.jsonl or records no commit, so status needs no git here.
+[ids]
+step = ['T-\d+', 'REV-\d+']
+
+[steps]
+kinds = ["build", "review", "docs", "refresh"]
+proceed_past_waits = ["review"]
+close_without_commit = ["docs"]
+
+[decisions]
+status = { binding = "in_force", orchestrator = "in_force", open = "open", superseded = "replaced", info = "not_ours" }
+decided_by = { orchestrator = "orchestrator" }

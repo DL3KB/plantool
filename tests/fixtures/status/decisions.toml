@@ -1,0 +1,48 @@
+# The decisions of the status fixture: two open questions (one holds three steps back, one none), a replaced one.
+
+[[decision]]
+id = "D1"
+value = "b"
+status = "binding"
+meaning = "The lanterns hang from hooks (b), not from chains (a)."
+date = "2026-02-27"
+aliases = ["W1"]
+topic = "How the lanterns hang"
+
+[[decision]]
+id = "D2"
+value = "a"
+status = "superseded"
+meaning = "Tin frames (a). Replaced by D3."
+date = "2026-02-27"
+superseded_by = "D3"
+
+[[decision]]
+id = "D3"
+value = "b"
+status = "binding"
+meaning = "Copper frames (b), not tin (a)."
+date = "2026-02-28"
+
+[[decision]]
+id = "Q1"
+value = "not answered yet"
+status = "open"
+meaning = "Asked: brass handles (a) or tin handles (b)? The handle's metal decides the hinge."
+date = "2026-03-01"
+topic = "The handle's metal: brass (a) or tin (b)"
+
+[[decision]]
+id = "Q2"
+value = "not answered yet"
+status = "open"
+meaning = "Asked: a second coat of paint (a) or one coat (b)?"
+date = "2026-03-04"
+topic = "A second coat of paint"
+
+[[decision]]
+id = "X1"
+value = "one parts list in data.md"
+status = "orchestrator"
+meaning = "The parts live in one list; steps refer to it."
+date = "2026-03-02"

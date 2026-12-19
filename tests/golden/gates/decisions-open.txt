@@ -1,0 +1,2 @@
+open decisions, oldest first:
+  Q2  since 2026-02-03 (30 days)  blocks T-3

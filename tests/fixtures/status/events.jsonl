@@ -1,0 +1,17 @@
+{"ts": "2026-03-02T09:00:00+01:00", "event": "start", "step": "T-1", "sha": "", "by": "agent", "note": ""}
+{"ts": "2026-03-02T09:45:20+01:00", "event": "done", "step": "T-1", "sha": "1111111", "by": "agent", "note": ""}
+{"ts": "2026-03-02T10:00:10+01:00", "event": "start", "step": "T-2", "sha": "", "by": "agent", "note": ""}
+{"ts": "2026-03-02T10:24:50+01:00", "event": "done", "step": "T-2", "sha": "2222222", "by": "agent", "note": ""}
+{"ts": "2026-03-02T10:30:00+01:00", "event": "start", "step": "REV-1", "sha": "", "by": "agent", "note": ""}
+{"ts": "2026-03-02T11:15:00+01:00", "event": "done", "step": "REV-1", "sha": "3333333", "by": "agent", "note": ""}
+{"ts": "2026-03-02T11:30:00+01:00", "event": "verify", "step": "", "sha": "3333333", "by": "orchestrator", "note": "--run 1: 3 commits: 3 scope checked, 0 scope not recorded, 0 naming no step; 0 errors, 0 warnings"}
+{"ts": "2026-03-03T09:00:00+01:00", "event": "start", "step": "T-3", "sha": "", "by": "agent", "note": ""}
+{"ts": "2026-03-03T10:00:00+01:00", "event": "done", "step": "T-3", "sha": "4444444", "by": "agent", "note": ""}
+{"ts": "2026-03-03T10:05:00+01:00", "event": "start", "step": "T-4", "sha": "", "by": "agent", "note": ""}
+{"ts": "2026-03-03T10:20:00+01:00", "event": "done", "step": "T-4", "sha": "none", "by": "agent", "note": ""}
+{"ts": "2026-03-03T10:30:00+01:00", "event": "start", "step": "REV-2", "sha": "", "by": "agent", "note": ""}
+{"ts": "2026-03-03T11:30:00+01:00", "event": "done", "step": "REV-2", "sha": "5555555", "by": "agent", "note": ""}
+{"ts": "2026-03-03T11:45:00+01:00", "event": "verify", "step": "", "sha": "5555555", "by": "orchestrator", "note": "--run 2: 2 commits: 2 scope checked, 0 scope not recorded, 0 naming no step; 0 errors, 0 warnings"}
+{"ts": "2026-03-04T09:00:00+01:00", "event": "start", "step": "T-5", "sha": "", "by": "agent", "note": ""}
+{"ts": "2026-03-04T09:30:00+01:00", "event": "done", "step": "T-5", "sha": "6666666", "by": "agent", "note": ""}
+{"ts": "2026-03-04T09:40:00+01:00", "event": "start", "step": "T-8", "sha": "", "by": "agent", "note": ""}

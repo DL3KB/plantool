@@ -1,0 +1,217 @@
+{
+  "schema": "plan/1",
+  "command": "status",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "today": "2026-03-05",
+    "source": null,
+    "run": null,
+    "runs": [
+      {
+        "id": 1,
+        "stage": "S1",
+        "title": "The first lantern",
+        "steps": ["T-1", "T-2", "REV-1"],
+        "counts": {
+          "open": 0,
+          "in_progress": 0,
+          "waits": 0,
+          "done": 3,
+          "dropped": 0,
+          "other": 0
+        },
+        "hours": [2.5, 4.5],
+        "actual": {
+          "steps": 3,
+          "minutes": 114,
+          "estimate": 3.5,
+          "ratio": 0.54,
+          "includes_waiting": false
+        }
+      },
+      {
+        "id": 2,
+        "stage": "S1",
+        "title": "The second lantern",
+        "steps": ["T-3", "T-4", "REV-2"],
+        "counts": {
+          "open": 0,
+          "in_progress": 0,
+          "waits": 0,
+          "done": 3,
+          "dropped": 0,
+          "other": 0
+        },
+        "hours": [3.5, 5.5],
+        "actual": {
+          "steps": 3,
+          "minutes": 135,
+          "estimate": 4.5,
+          "ratio": 0.5,
+          "includes_waiting": false
+        }
+      },
+      {
+        "id": 3,
+        "stage": "S1",
+        "title": "The third lantern",
+        "steps": ["T-5", "T-6", "T-7", "T-8", "T-9", "T-10", "REV-3"],
+        "counts": {
+          "open": 4,
+          "in_progress": 1,
+          "waits": 1,
+          "done": 1,
+          "dropped": 0,
+          "other": 0
+        },
+        "hours": [7.0, 9.5],
+        "actual": {
+          "steps": 1,
+          "minutes": 30,
+          "estimate": 1.0,
+          "ratio": 0.5,
+          "includes_waiting": false
+        }
+      },
+      {
+        "id": 4,
+        "stage": "S2",
+        "title": "Lanterns for the shop",
+        "steps": ["T-11", "T-12", "REV-4"],
+        "counts": {
+          "open": 3,
+          "in_progress": 0,
+          "waits": 0,
+          "done": 0,
+          "dropped": 0,
+          "other": 0
+        },
+        "hours": [2.0, 5.5],
+        "actual": null
+      }
+    ],
+    "next": {
+      "id": 3,
+      "stage": "S1",
+      "title": "The third lantern",
+      "ready": ["T-6"],
+      "in_progress": [
+        {
+          "id": "T-8",
+          "since": "2026-03-04T09:40:00+01:00"
+        }
+      ],
+      "decisions": [
+        {
+          "id": "Q1",
+          "since": "2026-03-01",
+          "age": 4,
+          "steps": ["T-7", "T-9"]
+        }
+      ],
+      "externals": [
+        {
+          "id": "paint",
+          "title": "The paint delivery",
+          "status": "open",
+          "steps": ["T-10"]
+        }
+      ],
+      "waiting": [
+        {
+          "id": "T-9",
+          "on": "Q1",
+          "note": "the hinge waits for the handle's metal",
+          "steps": ["T-10"]
+        }
+      ],
+      "dependencies": [],
+      "gates": [
+        {
+          "id": "glass-ok",
+          "title": "Approval of the frosted glass",
+          "status": "open",
+          "steps": ["T-6"]
+        }
+      ]
+    },
+    "decisions": [
+      {
+        "id": "Q1",
+        "since": "2026-03-01",
+        "age": 4,
+        "steps": ["T-7", "T-9", "T-11"],
+        "topic": "The handle's metal: brass (a) or tin (b)"
+      },
+      {
+        "id": "Q2",
+        "since": "2026-03-04",
+        "age": 1,
+        "steps": [],
+        "topic": "A second coat of paint"
+      }
+    ],
+    "last_verify": {
+      "ts": "2026-03-03T11:45:00+01:00",
+      "event": "verify",
+      "step": "",
+      "sha": "5555555",
+      "by": "orchestrator",
+      "note": "--run 2: 2 commits: 2 scope checked, 0 scope not recorded, 0 naming no step; 0 errors, 0 warnings"
+    },
+    "remaining": {
+      "runs": [
+        {
+          "id": 3,
+          "steps": ["T-6", "T-7", "T-8", "T-9", "T-10", "REV-3"],
+          "hours": [6.0, 8.5],
+          "remaining": {
+            "median": 3.59,
+            "low": 3.23,
+            "high": 3.94
+          },
+          "no_reference": [],
+          "no_estimate": []
+        },
+        {
+          "id": 4,
+          "steps": ["T-11", "T-12", "REV-4"],
+          "hours": [2.0, 5.5],
+          "remaining": {
+            "median": 1.61,
+            "low": 1.47,
+            "high": 1.75
+          },
+          "no_reference": [
+            {
+              "kind": "refresh",
+              "steps": ["T-12"],
+              "hours": [0.5, 1.0]
+            }
+          ],
+          "no_estimate": []
+        }
+      ],
+      "total": {
+        "id": null,
+        "steps": ["T-6", "T-7", "T-8", "T-9", "T-10", "REV-3", "T-11", "T-12", "REV-4"],
+        "hours": [8.0, 14.0],
+        "remaining": {
+          "median": 5.19,
+          "low": 4.7,
+          "high": 5.69
+        },
+        "no_reference": [
+          {
+            "kind": "refresh",
+            "steps": ["T-12"],
+            "hours": [0.5, 1.0]
+          }
+        ],
+        "no_estimate": []
+      }
+    }
+  }
+}

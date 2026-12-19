@@ -25,6 +25,11 @@ Commands (python3 -I plan.py <command> -h for details):
   log [--run N | --range A..B]          commits with the steps they name (trailer) or that record them; read only
   times [--run N] [--by-kind] [--remaining] [--source events|git]   actual minutes against the estimates, per step,
                                         kind and run; the remaining time from the kinds' median ratios
+  status [--run N] [--source events|git]   per run its steps by status, actual time and remaining time; the next run
+                                        (or run N), what holds it back and its gates; the open decisions with their
+                                        age; the last recorded verify; the remaining time
+  decisions [--open]                    the decision register and the question queue (open decisions, oldest first,
+                                        with their age and the steps they block)
   snapshot <label>                      copy the plan into .history/ before edits (a unique name)
 Output: results on stdout, diagnostics on stderr. --json (before or after the command) gives the read commands' result
 as one JSON document, {"schema": "plan/1", "command", "ok", "errors", "warnings", "data"}; --quiet leaves out
@@ -3123,7 +3128,8 @@ def cmd_verify(plan, args):
 def cmd_run(plan, args):
     """A run's steps in its order, with kind, status, hours, title and the fields [fields] shows in runs; below each
     step that is not done or dropped its blockers, notes and gates; the hours, the review lenses, the look
-    checkpoint."""
+    checkpoint. --json is a run script's input: each step also with its commit (a script that resumes the run builds
+    on the done ones), ready, blockers, notes and gates."""
     r = run_or_fail(plan, args.n, f'run {args.n}')
     shown = [f for f, spec in plan.cfg.fields.items() if spec['run']]
     rows, lo, hi = [], 0.0, 0.0
@@ -3137,7 +3143,7 @@ def cmd_run(plan, args):
         return json_out('run', plan.cfg.findings, {
             'run': {'id': args.n, 'stage': r.get('stage'), 'title': r.get('title'), 'review': r.get('review', []),
                     'look': r.get('look')},
-            'steps': [dict(step_json(plan, s), fields={f: e.get(f) for f in shown},
+            'steps': [dict(step_json(plan, s), commit=e.get('commit') or None, fields={f: e.get(f) for f in shown},
                            ready=plan.status(s) == 'open' and not plan.blockers(s), **readiness_json(plan, s, closed))
                       for s, e, h, closed in rows],
             'hours': [lo, hi]}, EXIT_OK)
@@ -3604,11 +3610,14 @@ def clock_text(iso, day=''):
     return iso[11:16] if iso[:10] == day else f'{iso[:10]} {iso[11:16]}'
 
 
-def remaining_line(label, r):
+def remaining_text(r):
+    """A remaining-time entry (remaining_of) as text: the open steps, their estimate, the remaining hours with their
+    range (for the steps whose kind has a reference), the steps without a reference by kind, those without an
+    estimate."""
     n = len(r['steps'])
     if not n:
-        return f'  {label:8} no open step'
-    line = f'  {label:8} {n} open step{"" if n == 1 else "s"}, {hours_text(r["hours"])} estimated'
+        return 'no open step'
+    line = f'{n} open step{"" if n == 1 else "s"}, {hours_text(r["hours"])} estimated'
     rem = r['remaining']
     if n - len(r['no_estimate']) - sum(len(x['steps']) for x in r['no_reference']):
         line += f': {num(rem["median"])} h ({num(rem["low"])}-{num(rem["high"])} h)'
@@ -3618,6 +3627,10 @@ def remaining_line(label, r):
     if r['no_estimate']:
         line += f'; no estimate: {", ".join(r["no_estimate"])}'
     return line
+
+
+def remaining_line(label, r):
+    return f'  {label:8} {remaining_text(r)}'
 
 
 def cmd_times(plan, args):
@@ -3673,6 +3686,326 @@ def cmd_times(plan, args):
         for r in data['remaining']['runs']:
             out.append(remaining_line(f'run {r["id"]}', r))
         out.append(remaining_line('total', data['remaining']['total']))
+    print('\n'.join(out))
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- status: the runs, the next run, the decision queue
+#
+# status is what the orchestrator reads before a run: per run its steps by status, its estimate, the actual time of
+# its done steps against their estimates and the remaining time of its open ones (both from times); the next run (the
+# first run in plan order with a step that is open, in progress or waits; --run N names another) with its ready steps,
+# its steps in progress and what holds it back (open decisions with their age, start externals not met, waiting steps,
+# dependencies outside the run; a dependency inside it only orders the run), and its gates; the question queue (the
+# open decisions, oldest first, with their age and the steps they hold back); the last recorded verify (events.jsonl)
+# and the remaining time. decisions lists the register and the queue. Ages count in whole days from today, the date of
+# the tool's clock (now(); PLAN_TEST_NOW sets it for tests).
+
+def day_of(v):
+    """A decision's date (a TOML date or ISO text such as 2026-03-01) as a date, else None."""
+    if isinstance(v, datetime.datetime):
+        return v.date()
+    if isinstance(v, datetime.date):
+        return v
+    if isinstance(v, str):
+        for read in (datetime.date.fromisoformat, lambda s: datetime.datetime.fromisoformat(s).date()):
+            try:
+                return read(v.strip())
+            except ValueError:
+                pass
+    return None
+
+
+def days_text(n):
+    return f'{n} day' + ('' if n in (1, -1) else 's')
+
+
+def wait_of(e):
+    """A step's wait table as (on, note), each a text or None."""
+    w = e.get('wait')
+    w = w if isinstance(w, dict) else {}
+    return tuple(w.get(k) if isinstance(w.get(k), str) and w.get(k) else None for k in ('on', 'note'))
+
+
+def open_decisions(plan):
+    """The decisions whose status means open, in natural id order."""
+    return [d for d in sorted(plan.decisions, key=natural_key)
+            if plan.cfg.meaning(plan.decisions[d].get('status')) == 'open']
+
+
+def decision_holds(plan):
+    """{decision id: [steps]}: the steps that are open, in progress or wait and that a decision holds back (a decision
+    blocker of their readiness, or a wait on it), in plan order."""
+    out = {}
+    for sid in plan.ordered_step_ids():
+        st = plan.status(sid)
+        if st not in WORK_STATUS:
+            continue
+        ids = [b.id for b in plan.blockers(sid) if b.kind == 'decision']
+        on = wait_of(plan.entry(sid))[0]
+        if st == 'waits' and on is not None:
+            ids.append(plan.aliases.get(on, on))
+        for d in dict.fromkeys(ids):
+            out.setdefault(d, []).append(sid)
+    return out
+
+
+def decision_queue(plan, today):
+    """The question queue: the open decisions, oldest first (by date, then natural id order; a decision whose date does
+    not read comes last), each {id, since, age, steps, topic}: since its date, age the days from it to today, steps the
+    steps it holds back (decision_holds), topic its topic field."""
+    holds, out = decision_holds(plan), []
+    for did in open_decisions(plan):
+        e = plan.decisions[did]
+        day, topic = day_of(e.get('date')), e.get('topic')
+        out.append({'id': did, 'since': day.isoformat() if day else None, 'age': (today - day).days if day else None,
+                    'steps': holds.get(did, []), 'topic': topic if isinstance(topic, str) and topic else None})
+    return sorted(out, key=lambda q: (q['since'] is None, q['since'] or '', natural_key(q['id'])))
+
+
+def decision_json(plan, did):
+    """A decision of the register as decisions --json gives it: its fields as the plan holds them, what its status
+    means (in_force, open, replaced, not_ours; null for a status [decisions] status does not name) and who decided."""
+    e = plan.decisions[did]
+    return {'id': did, 'value': e.get('value'), 'status': e.get('status'), 'means': plan.cfg.meaning(e.get('status')),
+            'date': e.get('date'), 'decided_by': plan.decided_by(did), 'superseded_by': e.get('superseded_by'),
+            'aliases': e.get('aliases', []), 'topic': e.get('topic'), 'meaning': e.get('meaning')}
+
+
+def queue_lines(queue, topics=False):
+    """The question queue as text: one line per open decision (its date and age, the steps it blocks), with
+    topics its topic on a line below."""
+    if not queue:
+        return ['open decisions: none']
+    w = max(len(q['id']) for q in queue)
+    out = ['open decisions, oldest first:']
+    for q in queue:
+        since = f'since {q["since"]} ({days_text(q["age"])})' if q['since'] else 'no date'
+        out.append(f'  {q["id"]:{w}}  {since}  blocks {", ".join(q["steps"]) or "no step"}')
+        if topics and q['topic']:
+            out.append(f'  {"":{w}}  {" ".join(q["topic"].split())}')
+    return out
+
+
+def cmd_decisions(plan, args):
+    """The decision register (each decision with its status, who decided, its date and value; --open: only the open
+    ones) and the question queue (decision_queue)."""
+    queue = decision_queue(plan, now().date())
+    ids = open_decisions(plan) if args.open else sorted(plan.decisions, key=natural_key)
+    if args.json:
+        return json_out('decisions', plan.cfg.findings, {'open': args.open, 'decisions': [
+            decision_json(plan, d) for d in ids], 'queue': queue}, EXIT_OK)
+    out = []
+    if not args.open:
+        means = [plan.cfg.meaning(plan.decisions[d].get('status')) for d in ids]
+        words = (('in_force', 'in force'), ('open', 'open'), ('replaced', 'replaced'), ('not_ours', 'not ours'),
+                 (None, 'of a status the configuration does not name'))
+        counts = ', '.join(f'{means.count(m)} {word}' for m, word in words if means.count(m))
+        out.append(f'{len(ids)} decision{"" if len(ids) == 1 else "s"}' + (f': {counts}' if counts else ''))
+        rows = []
+        for d in ids:
+            e = plan.decisions[d]
+            extra = f'  (replaced by {plan.replaced_by_text(d)})' if plan.is_replaced(d) else ''
+            if is_type('list[str]', e.get('aliases')) and e['aliases']:
+                extra += f'  (aliases {", ".join(e["aliases"])})'
+            rows.append((d, str(e.get('status', '')), plan.decided_by(d), str(e.get('date', '')) or '-',
+                         ' '.join(str(e.get('value', '')).split()) + extra))
+        widths = [max((len(r[i]) for r in rows), default=0) for i in range(4)]
+        out += ['  ' + '  '.join(f'{x:{w}}' for x, w in zip(r[:4], widths)) + f'  {r[4]}' for r in rows]
+    print('\n'.join(out + queue_lines(queue, topics=True)))
+    return EXIT_OK
+
+
+def open_rounds(plan):
+    """{step: the ts of the first start event after its last done event}: the steps whose round of work is open."""
+    out = {}
+    for e in plan.events():
+        sid = e.get('step')
+        if not isinstance(sid, str) or not sid:
+            continue
+        if e.get('event') == 'start':
+            out.setdefault(sid, e.get('ts'))
+        elif e.get('event') == 'done':
+            out.pop(sid, None)
+    return out
+
+
+def next_run_data(plan, r, today):
+    """What status says about a run (the next one, or --run N): its ready steps, its steps in progress (since their
+    start event), and its steps' blockers grouped by what blocks them: open decisions (with their date and age; a step
+    that waits on one counts, as in the queue), start externals that are not met and needs without status, waiting
+    steps (the run's own, and dependencies that wait), dependencies outside the run that are not done (one inside it
+    that is open, in progress or waits only orders the run), and the gates; each entry with the run's steps it holds,
+    in plan order, the entries in natural id order."""
+    ids = [s for s in dict.fromkeys(r.get('steps', [])) if isinstance(s, str)]
+    members = set(ids)
+    active = [s for s in ids if plan.status(s) in WORK_STATUS]
+    started = open_rounds(plan) if any(plan.status(s) == 'in_progress' for s in active) else {}
+    groups = {k: {} for k in ('decision', 'external', 'waits', 'dep', 'gate')}
+    for s in active:
+        rd = plan.readiness(s)
+        items = list(rd.blockers + rd.gates)
+        if plan.status(s) == 'waits':
+            groups['waits'].setdefault(s, [])
+            on = wait_of(plan.entry(s))[0]
+            did = plan.aliases.get(on, on) if on else None
+            if did in plan.decisions and plan.cfg.meaning(plan.decisions[did].get('status')) == 'open':
+                items.append(Blocker('decision', did, f'{s} waits on {did}'))       # as the queue counts it
+        for b in items:
+            if b.kind == 'dep' and b.id in members and plan.status(b.id) in WORK_STATUS:
+                continue
+            held = groups[b.kind].setdefault(b.id, [])
+            if s not in held:
+                held.append(s)
+    run_of = {}
+    for x in plan.runs_in_order():
+        for s in x.get('steps', []):
+            if isinstance(s, str):
+                run_of.setdefault(s, x['id'])
+
+    def entries(kind, fields):
+        return [dict({'id': i}, **fields(i), steps=groups[kind][i]) for i in sorted(groups[kind], key=natural_key)]
+
+    def decision(i):
+        q = day_of(plan.decisions[i].get('date')) if i in plan.decisions else None
+        return {'since': q.isoformat() if q else None, 'age': (today - q).days if q else None}
+
+    def external(i):
+        x = plan.externals.get(i) or {}
+        title, st = x.get('title'), x.get('status')
+        return {'title': title if isinstance(title, str) else None, 'status': st if isinstance(st, str) else None}
+
+    def waiting(i):
+        on, note = wait_of(plan.entry(i))
+        return {'on': on, 'note': note}
+
+    return {'id': r['id'], 'stage': r.get('stage'), 'title': r.get('title'),
+            'ready': [s for s in active if plan.status(s) == 'open' and not plan.blockers(s)],
+            'in_progress': [{'id': s, 'since': started.get(s) if isinstance(started.get(s), str) else None}
+                            for s in active if plan.status(s) == 'in_progress'],
+            'decisions': entries('decision', decision), 'externals': entries('external', external),
+            'waiting': entries('waits', waiting),
+            'dependencies': entries('dep', lambda i: {'status': plan.status(i), 'run': run_of.get(i)}),
+            'gates': entries('gate', external)}
+
+
+def status_data(plan, source=None, run=None):
+    """The data of status (the section above): today, the times source and the run as given, the runs (each with its
+    step ids, their counts by status, its estimate and the actual time of its timed done steps against their
+    estimates), next (next_run_data of the next run, or of run N; None when no run has a step that is open, in
+    progress or waits), the question queue, the last verify event, and the remaining time as times gives it."""
+    today = now().date()
+    times = times_data(plan, source)
+    rows = {x['id']: x for x in times['steps']}
+    runs, nxt = [], None
+    for r in plan.runs_in_order():
+        ids = [s for s in dict.fromkeys(r.get('steps', [])) if isinstance(s, str)]
+        counts = dict.fromkeys(STEP_STATUS + ('other',), 0)
+        for s in ids:
+            st = plan.status(s)
+            counts[st if st in counts else 'other'] += 1
+        ests = [e for e in (estimate_of(plan.entry(s)) for s in ids) if e]
+        timed = [rows[s] for s in ids if s in rows and rows[s]['minutes'] is not None and rows[s]['hours']]
+        actual = None
+        if timed:
+            minutes, mid = sum(x['minutes'] for x in timed), sum(sum(x['hours']) / 2 for x in timed)
+            actual = {'steps': len(timed), 'minutes': minutes, 'estimate': rounded(mid),
+                      'ratio': rounded(minutes / (mid * 60)),
+                      'includes_waiting': any(x['includes_waiting'] for x in timed)}
+        runs.append({'id': r['id'], 'stage': r.get('stage'), 'title': r.get('title'), 'steps': ids, 'counts': counts,
+                     'hours': [rounded(sum(e[0] for e in ests)), rounded(sum(e[1] for e in ests))] if ests else None,
+                     'actual': actual})
+        if nxt is None and (r['id'] == run if run is not None else any(plan.status(s) in WORK_STATUS for s in ids)):
+            nxt = next_run_data(plan, r, today)
+    last = None
+    for e in plan.events():
+        if e.get('event') == 'verify':
+            last = e
+    return {'today': today.isoformat(), 'source': source, 'run': run, 'runs': runs, 'next': nxt,
+            'decisions': decision_queue(plan, today),
+            'last_verify': {k: last.get(k, '') for k in EVENT_KEYS} if last else None,
+            'remaining': times['remaining']}
+
+
+def run_status_line(r, rem):
+    """A run's line in status: its id, stage, steps by status, estimate, actual time against the estimate and, with
+    open steps, the remaining time (rem: its remaining_of entry, or None)."""
+    c = r['counts']
+    work = c['open'] + c['in_progress'] + c['waits']
+    parts = [f'{c["done"]} done'] + ([f'{c["dropped"]} dropped'] if c['dropped'] else [])
+    if work:
+        detail = ', '.join(f'{c[k]} {word}' for k, word in (('in_progress', 'in progress'), ('waits', 'waits')) if c[k])
+        parts.append(f'{work} open' + (f' ({detail})' if detail else ''))
+    if c['other']:
+        parts.append(f'{c["other"]} without a known status')
+    line = f'  run {r["id"]}  {r["stage"] if isinstance(r["stage"], str) else "-"}  {", ".join(parts)}  ' \
+           f'{hours_text(r["hours"])}'
+    a = r['actual']
+    if a:
+        line += f'  actual {a["minutes"]} min against {num(a["estimate"])} h: ratio {num(a["ratio"])}' + \
+                (' (includes waiting)' if a['includes_waiting'] else '')
+    if rem and rem['steps']:
+        unref = {s for x in rem['no_reference'] for s in x['steps']}
+        unref = [s for s in rem['steps'] if s in unref]                    # plan order
+        ref = len(rem['steps']) - len(unref) - len(rem['no_estimate'])
+        x = rem['remaining']
+        line += f'  remaining {num(x["median"])} h ({num(x["low"])}-{num(x["high"])} h)' if ref else \
+            '  remaining unknown'
+        for what, ids in (('no reference', unref), ('no estimate', rem['no_estimate'])):
+            line += f', {what} for {", ".join(ids)}' if ids else ''
+    return line
+
+
+def cmd_status(plan, args):
+    """What the orchestrator reads before a run (status_data): one line per run, the next run (or run N) and what
+    holds it back, the question queue, the last recorded verify and the remaining time. --source as for times."""
+    if args.run is not None:
+        run_or_fail(plan, args.run, f'status --run {args.run}')
+    data = status_data(plan, args.source, args.run)
+    if args.json:
+        return json_out('status', plan.cfg.findings, data, EXIT_OK)
+    rem = {x['id']: x for x in data['remaining']['runs']}
+    out = [f'status on {data["today"]}; actual times by {args.source or "events, else git"}']
+    out += [run_status_line(r, rem.get(r['id'])) for r in data['runs']] or ['  no runs']
+    n = data['next']
+    if n is None:
+        out.append('next run: none (no run has a step that is open, in progress or waits)')
+    else:
+        what = 'run' if args.run is not None else 'next run'
+        out.append(f'{what} {n["id"]} ({n["stage"] if isinstance(n["stage"], str) else "-"}): '
+                   f'{n["title"] if isinstance(n["title"], str) else ""}'.rstrip())
+        out.append(f'  ready: {", ".join(n["ready"]) or "none"}')
+        if n['in_progress']:
+            out.append('  in progress: ' + '; '.join(
+                f'{x["id"]} (since {clock_text(x["since"])})' if parse_time(x['since']) else f'{x["id"]} (no start '
+                                                                                             f'event)'
+                for x in n['in_progress']))
+        held = []
+        for x in n['decisions']:
+            since = f', open since {x["since"]} ({days_text(x["age"])})' if x['since'] else ''
+            held.append((f'decision {x["id"]}{since}', x['steps']))
+        for x in n['externals']:
+            held.append((f'external {x["id"]} ({x["status"]})' if x['status'] else f'prerequisite „{x["id"]}“ (no '
+                                                                                    f'status)', x['steps']))
+        for x in n['waiting']:
+            why = ': '.join(t for t in (x['on'], x['note']) if t)
+            held.append((f'{x["id"]} waits' + (f' (on {why})' if why else ''), x['steps']))
+        for x in n['dependencies']:
+            where = f' (run {x["run"]})' if x['run'] is not None else ''
+            held.append((f'dependency {x["id"]}{where} is {x["status"].replace("_", " ")}', x['steps']))
+        for x in n['gates']:
+            held.append((f'gate {x["id"]} ({x["status"]})' if x['status'] else f'gate „{x["id"]}“ (no status)',
+                         x['steps']))
+        out += [f'  {label}: {", ".join(steps)}' if steps else f'  {label}' for label, steps in held]
+    out += queue_lines(data['decisions'])
+    v = data['last_verify']
+    if v:
+        ts = v['ts'] if isinstance(v['ts'], str) else ''
+        when = clock_text(ts) if parse_time(ts) else str(v['ts'])
+        out.append(f'last recorded verify: {when}  {v["note"]}' + (f' (by {v["by"]})' if v['by'] else ''))
+    else:
+        out.append('last recorded verify: none')
+    out.append(f'remaining: {remaining_text(data["remaining"]["total"])}')
     print('\n'.join(out))
     return EXIT_OK
 
@@ -4079,9 +4412,10 @@ def cmd_snapshot(plan, args):
 
 COMMANDS = {'check': cmd_check, 'ready': cmd_ready, 'brief': cmd_brief, 'start': cmd_start, 'done': cmd_done,
             'who': cmd_who, 'affects': cmd_affects, 'deps': cmd_deps, 'run': cmd_run, 'graph': cmd_graph,
-            'log': cmd_log, 'verify': cmd_verify, 'times': cmd_times, 'snapshot': cmd_snapshot}
+            'log': cmd_log, 'verify': cmd_verify, 'times': cmd_times, 'status': cmd_status,
+            'decisions': cmd_decisions, 'snapshot': cmd_snapshot}
 READ_COMMANDS = ('check', 'ready', 'brief', 'who', 'affects', 'deps', 'run', 'graph', 'log', 'verify',
-                 'times')                                                                            # with --json
+                 'times', 'status', 'decisions')                                                     # with --json
 JSON_HELP = 'print the result as one JSON document (schema plan/1; see README.md)'
 QUIET_HELP = 'leave out summary and confirmation lines (check\'s summary, done\'s and graph --out\'s confirmation)'
 
@@ -4160,6 +4494,13 @@ def parser():
     p.add_argument('--source', choices=TIME_SOURCES, help='take actual times only from events.jsonl (start to done) '
                                                           'or only from git (the gap from the commit before); '
                                                           'default: events, else git')
+    p = sub.add_parser('status', parents=read)
+    p.add_argument('--run', type=int, metavar='N', help='describe run N instead of the next run (the first run with a '
+                                                        'step that is open, in progress or waits)')
+    p.add_argument('--source', choices=TIME_SOURCES, help='take actual times only from events.jsonl or only from git, '
+                                                          'as times does; default: events, else git')
+    p = sub.add_parser('decisions', parents=read)
+    p.add_argument('--open', action='store_true', help='only the open decisions (the question queue)')
     p = sub.add_parser('snapshot', parents=[quiet])
     p.add_argument('label', help='a word for the copy\'s name: .history/<date>-<time>-<label>')
     return ap

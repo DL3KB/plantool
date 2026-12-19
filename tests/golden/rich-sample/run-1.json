@@ -21,6 +21,7 @@
         "kind": "build",
         "status": "done",
         "hours": [2.0, 3.0],
+        "commit": "1a2b3c4",
         "fields": {
           "scenes": "none"
         },
@@ -37,6 +38,7 @@
         "kind": "build",
         "status": "done",
         "hours": [1.5, 2.5],
+        "commit": "5d6e7f8",
         "fields": {
           "scenes": "Assets/Scenes/Harbor.unity: one FogVolume object, no other change"
         },
@@ -53,6 +55,7 @@
         "kind": "review",
         "status": "done",
         "hours": [1.0, 1.5],
+        "commit": "9e8d7c6",
         "fields": {
           "scenes": "none"
         },

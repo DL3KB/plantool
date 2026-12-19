@@ -33,7 +33,9 @@ CALLS = [(('ready',), (0,)), (('ready', '--all'), (0,)), (('ready', '--all', '--
          (('affects', 'D4'), (0, 1)), (('affects', 'D3', '--json'), (0, 1)), (('affects', 'parts'), (0, 1)),
          (('affects', 'OC-1', '--json'), (0, 1)), (('affects', 'T-0'), (0, 1)), (('graph',), (0,)),
          (('graph', '--json'), (0,)), (('graph', '--mermaid'), (0,)), (('times', '--source', 'events'), (0,)),
-         (('times', '--source', 'events', '--by-kind', '--remaining'), (0,))]
+         (('times', '--source', 'events', '--by-kind', '--remaining'), (0,)), (('status', '--source', 'events'), (0,)),
+         (('status', '--source', 'events', '--json'), (0,)), (('decisions',), (0,)),
+         (('decisions', '--open', '--json'), (0,))]
 CALLS += [(('brief', s), (0, 1, 2)) for s in ('T-1', 'T-2', 'REV-1', 'T-3', 'T-4')]
 CALLS += [(('brief', 'T-3', '--json'), (0, 1, 2)), (('brief', 'T-4', '--json'), (0, 1, 2))]
 CHECKS = [(('check',), (0, 1)), (('check', '--json'), (0, 1))]

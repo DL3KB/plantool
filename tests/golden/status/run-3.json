@@ -1,0 +1,185 @@
+{
+  "schema": "plan/1",
+  "command": "run",
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "data": {
+    "run": {
+      "id": 3,
+      "stage": "S1",
+      "title": "The third lantern",
+      "review": ["behaviour", "scope", "the glass"],
+      "look": null
+    },
+    "steps": [
+      {
+        "id": "T-5",
+        "title": "The third frame",
+        "stage": "S1",
+        "run": 3,
+        "kind": "build",
+        "status": "done",
+        "hours": [1.0, 1.0],
+        "commit": "6666666",
+        "fields": {},
+        "ready": false,
+        "blockers": [],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "T-6",
+        "title": "The frosted glass",
+        "stage": "S1",
+        "run": 3,
+        "kind": "build",
+        "status": "open",
+        "hours": [1.0, 2.0],
+        "commit": null,
+        "fields": {},
+        "ready": true,
+        "blockers": [],
+        "notes": [],
+        "gates": [
+          {
+            "kind": "gate",
+            "id": "glass-ok",
+            "reason": "glass-ok is open"
+          }
+        ]
+      },
+      {
+        "id": "T-7",
+        "title": "The handle",
+        "stage": "S1",
+        "run": 3,
+        "kind": "build",
+        "status": "open",
+        "hours": [0.5, 1.5],
+        "commit": null,
+        "fields": {},
+        "ready": false,
+        "blockers": [
+          {
+            "kind": "decision",
+            "id": "Q1",
+            "reason": "decision Q1 is open (since 2026-03-01)"
+          }
+        ],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "T-8",
+        "title": "The hooks",
+        "stage": "S1",
+        "run": 3,
+        "kind": "build",
+        "status": "in_progress",
+        "hours": [2.0, 2.0],
+        "commit": null,
+        "fields": {},
+        "ready": false,
+        "blockers": [],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "T-9",
+        "title": "The hinge",
+        "stage": "S1",
+        "run": 3,
+        "kind": "build",
+        "status": "waits",
+        "hours": [0.5, 0.5],
+        "commit": null,
+        "fields": {},
+        "ready": false,
+        "blockers": [
+          {
+            "kind": "decision",
+            "id": "Q1",
+            "reason": "decision Q1 is open (since 2026-03-01)"
+          }
+        ],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "T-10",
+        "title": "The paint",
+        "stage": "S1",
+        "run": 3,
+        "kind": "build",
+        "status": "open",
+        "hours": [1.0, 1.0],
+        "commit": null,
+        "fields": {},
+        "ready": false,
+        "blockers": [
+          {
+            "kind": "dep",
+            "id": "T-6",
+            "reason": "dependency T-6 is open"
+          },
+          {
+            "kind": "waits",
+            "id": "T-9",
+            "reason": "dependency T-9 waits (on Q1)"
+          },
+          {
+            "kind": "external",
+            "id": "paint",
+            "reason": "external paint is open"
+          }
+        ],
+        "notes": [],
+        "gates": []
+      },
+      {
+        "id": "REV-3",
+        "title": "Review of run 3",
+        "stage": "S1",
+        "run": 3,
+        "kind": "review",
+        "status": "open",
+        "hours": [1.0, 1.5],
+        "commit": null,
+        "fields": {},
+        "ready": false,
+        "blockers": [
+          {
+            "kind": "dep",
+            "id": "T-6",
+            "reason": "dependency T-6 is open"
+          },
+          {
+            "kind": "dep",
+            "id": "T-7",
+            "reason": "dependency T-7 is open"
+          },
+          {
+            "kind": "dep",
+            "id": "T-8",
+            "reason": "dependency T-8 is in progress"
+          },
+          {
+            "kind": "dep",
+            "id": "T-10",
+            "reason": "dependency T-10 is open"
+          }
+        ],
+        "notes": [
+          {
+            "kind": "waits",
+            "id": "T-9",
+            "reason": "dependency T-9 waits (on Q1); review steps proceed past waits"
+          }
+        ],
+        "gates": []
+      }
+    ],
+    "hours": [7.0, 9.5]
+  }
+}
